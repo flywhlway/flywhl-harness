@@ -114,7 +114,7 @@ export function mountRuns(root, app) {
       renderTable();
     }));
     $$("tr[data-sid]", box).forEach((tr) => {
-      const open = () => app.navigate("#/s/" + tr.dataset.sid);
+      const open = () => app.navigate(app.link("/s/" + tr.dataset.sid));
       tr.onclick = open;
       tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
     });
@@ -169,7 +169,7 @@ export function mountApprovals(root, app) {
     }
     for (const a of items) {
       const card = approvalCard(a, { sid: null, showSource: true, onResolved: () => { card.remove(); app.refreshApprovals(); load(true); loadStats(); } });
-      const link = h("a", { class: "btn ghost sm", href: "#/s/" + a.session_id, html: `${icon("external", "sm")}打开会话` });
+      const link = h("a", { class: "btn ghost sm", href: app.link("/s/" + a.session_id), html: `${icon("external", "sm")}打开会话` });
       $(".approval-foot", card).prepend(link);
       list.append(card);
     }

@@ -1,11 +1,13 @@
 // flywhl Agent 控制台入口：应用外壳、路由、侧边栏、全局快捷键与命令面板。
 // 页面只是事件流的一个消费者：会话视图订阅 SSE，列表页定时刷新，所有状态以服务端为准。
-import { api } from "./lib/api.js";
+// 多项目：#/p/<项目>/… 进入某个项目，旧的 #/s/<会话>、#/runs 等落在默认项目（-w 指定的目录）上。
+import { api, setScope } from "./lib/api.js";
 import { $, copyText, esc, fmt, h, isTyping, modKey, store } from "./lib/dom.js";
 import { icon } from "./lib/icons.js";
 import { MODES, RUN_STATUS } from "./lib/meta.js";
-import { announce, dialog, flashCopied, installTooltips, notify, openMenu, openPalette, promptDialog, setTitleCount, toast } from "./lib/ui.js";
+import { announce, dialog, flashCopied, installTooltips, notify, openMenu, openPalette, promptDialog, setTitle, setTitleCount, toast } from "./lib/ui.js";
 import { mountApprovals, mountRuns, mountTools } from "./views/pages.js";
+import { addProjectDialog, fetchProjects, manageProjects, openSwitcher, renderSwitcher } from "./views/projects.js";
 import { mountSession } from "./views/session.js";
 import { mountSettings } from "./views/settings.js";
 
@@ -15,7 +17,12 @@ const app = {
   sessions: [],
   archived: [],
   showArchived: false,
-  approvals: 0,
+  approvals: 0,         // 当前项目待审批数
+  approvalsTotal: 0,    // 所有已打开项目的待审批总数（侧边栏角标）
+  pid: null,            // 当前项目
+  defaultPid: null,     // 默认项目：旧路由都落在它上面
+  projects: [],
+  home: null,
   view: null,
   prefs: new Proxy(store.get("flywhl-prefs", {}), { set(t, k, v) { t[k] = v; store.set("flywhl-prefs", t); return true; } }),
   navigate(hash, state = {}) {
@@ -28,6 +35,11 @@ const app = {
   exportSession: (sid) => exportSession(sid),
   archiveSession: (sid, archived) => archiveSession(sid, archived),
   notify: (title, opts) => { if (app.prefs.notify) notify(title, opts); },
+  /** 当前项目里的页面地址：默认项目沿用旧格式（#/s/<会话>），其余项目带 #/p/<项目> 前缀 */
+  link: (path = "/") => linkFor(app.pid, path),
+  openProject: (pid) => { closeNav(); app.navigate(linkFor(pid || app.defaultPid, "/")); },
+  refreshProjects: () => loadProjects(),
+  reloadProject: () => { app.pid = null; route(); },   // 项目的 Harness 重建后：重新取信息、会话与审批
 };
 window.flywhl = app;   // 便于在浏览器控制台里观察状态（学习与调试用）
 let navState = {};
@@ -40,10 +52,15 @@ function applyTheme(t) {
   renderFoot();
 }
 
+function linkFor(pid, path = "/") {
+  return !pid || pid === app.defaultPid ? "#" + path : `#/p/${encodeURIComponent(pid)}${path}`;
+}
+
 // ====================================================================== 侧边栏
 function renderSidebarStatic() {
+  $("#project-switch").onclick = (e) => openSwitcher(app, e.currentTarget);
   $("#new-session").innerHTML = `${icon("compose")}新建会话`;
-  $("#new-session").onclick = () => { closeNav(); app.navigate("#/"); };
+  $("#new-session").onclick = () => { closeNav(); app.navigate(app.link("/")); };
   $("#open-palette").innerHTML = `${icon("search")}<span class="grow">搜索或执行命令</span><span class="kbd">${modKey}</span><span class="kbd">K</span>`;
   $("#open-palette").setAttribute("aria-label", `打开命令面板（${modKey} + K）`);
   $("#open-palette").onclick = palette;
@@ -59,13 +76,20 @@ function renderSidebarStatic() {
   });
 }
 
+/** 审批入口：当前项目有待审批就进当前项目；只有别的项目有时，直接进那个项目的审批页 */
+function approvalsHref() {
+  if (app.approvals || !app.approvalsTotal) return app.link("/approvals");
+  const other = app.projects.find((p) => p.id !== app.pid && p.pending_approvals);
+  return other ? linkFor(other.id, "/approvals") : app.link("/approvals");
+}
+
 function renderNav() {
   const r = currentRoute();
   const items = [
-    { href: "#/runs", label: "运行记录", icon: "activity", page: "runs" },
-    { href: "#/approvals", label: "审批", icon: "shieldCheck", page: "approvals", count: app.approvals },
-    { href: "#/tools", label: "工具", icon: "wrench", page: "tools" },
-    { href: "#/settings", label: "环境与安全", icon: "shield", page: "settings" },
+    { href: app.link("/runs"), label: "运行记录", icon: "activity", page: "runs" },
+    { href: approvalsHref(), label: "审批", icon: "shieldCheck", page: "approvals", count: app.approvalsTotal },
+    { href: app.link("/tools"), label: "工具", icon: "wrench", page: "tools" },
+    { href: app.link("/settings"), label: "环境与安全", icon: "shield", page: "settings" },
   ];
   $("#nav").innerHTML = items.map((it) => `<a href="${it.href}"${r.page === it.page ? ' aria-current="page"' : ""}>${icon(it.icon)}<span>${it.label}</span>${it.count ? `<span class="count" aria-label="${it.count} 个待审批">${it.count}</span>` : ""}</a>`).join("");
 }
@@ -83,7 +107,7 @@ function renderSessions() {
     const st = s.active_run ? "running" : s.last_run?.status || "";
     const tone = { running: "brand pulse", waiting_human: "warning", completed: "success", failed: "danger", paused: "", interrupted: "warning" }[st] ?? "";
     const label = st ? RUN_STATUS[st]?.label || st : "未运行";
-    return `<li><a href="#/s/${encodeURIComponent(s.id)}"${r.sid === s.id ? ' aria-current="page"' : ""} title="${esc(s.title)}">
+    return `<li><a href="${app.link("/s/" + encodeURIComponent(s.id))}"${r.sid === s.id ? ' aria-current="page"' : ""} title="${esc(s.title)}">
       <span class="dot ${tone}" aria-hidden="true"></span><span class="t">${esc(s.title)}</span><span class="s">${esc(label)} · ${esc(fmt.ago(s.updated_at))}</span></a>
       <button class="sess-more" type="button" data-sess-menu="${esc(s.id)}" aria-haspopup="menu" aria-expanded="false" aria-label="会话操作：${esc(s.title)}">${icon("more", "sm")}</button></li>`;
   }).join("");
@@ -118,11 +142,21 @@ function toggleArchived(on = !app.showArchived) {
   loadSessions();
 }
 
+/** 项目清单：切换器、审批角标（所有已打开项目的待审批总数）都用它 */
+async function loadProjects() {
+  try { app.projects = await fetchProjects(); } catch { return; }
+  app.approvalsTotal = app.projects.reduce((n, p) => n + (p.pending_approvals || 0), 0);
+  renderSwitcher(app);
+  renderNav();
+}
+
 let seenApprovals = null;   // 已经见过的审批：只为新出现的发桌面通知（首次加载不通知）
 async function loadApprovals() {
+  const before = app.approvalsTotal;
   let list;
-  try { list = await api.get("/api/approvals"); } catch { return; }
+  try { [list] = await Promise.all([api.get("/api/approvals"), loadProjects()]); } catch { return; }
   const n = list.length;
+  app.approvalsTotal = Math.max(app.approvalsTotal, n);   // 两个请求之间刚出现的审批：至少算上当前项目的
   if (n > app.approvals) announce(`有 ${n} 个操作等待审批`);   // 数量增加时播报完整的一句话，而不是单独的数字
   const fresh = seenApprovals ? list.filter((a) => !seenApprovals.has(a.id)) : [];
   seenApprovals = new Set(list.map((a) => a.id));
@@ -130,11 +164,11 @@ async function loadApprovals() {
     const a = fresh[0];
     app.notify(fresh.length > 1 ? `${fresh.length} 个操作等待审批` : "有操作等待你的审批", {
       body: `${a.session_title ? a.session_title + "：" : ""}${a.tool} · ${a.summary}`, tag: "flywhl-approval",
-      onClick: () => app.navigate(a.session_id ? "#/s/" + a.session_id : "#/approvals"),
+      onClick: () => app.navigate(app.link(a.session_id ? "/s/" + a.session_id : "/approvals")),
     });
   }
-  setTitleCount(n);
-  if (n !== app.approvals) { app.approvals = n; renderNav(); }
+  setTitleCount(app.approvalsTotal);
+  if (n !== app.approvals || before !== app.approvalsTotal) { app.approvals = n; renderNav(); }
 }
 
 // ====================================================================== 会话操作（页头菜单、侧边栏菜单、命令面板共用）
@@ -169,8 +203,8 @@ async function archiveSession(sid, archived = true) {
   if (archived) {
     const wasOpen = currentRoute().sid === sid;   // 归档正在看的会话会回到开始页；撤销时再带回来
     toast("可以在侧边栏「已归档」里找回。", { title: "会话已归档", tone: "success",
-      action: { label: "撤销", run: async () => { if (await archiveSession(sid, false) && wasOpen) app.navigate("#/s/" + sid); } } });
-    if (wasOpen) app.navigate("#/");
+      action: { label: "撤销", run: async () => { if (await archiveSession(sid, false) && wasOpen) app.navigate(app.link("/s/" + sid)); } } });
+    if (wasOpen) app.navigate(app.link("/"));
   } else toast("会话回到了最近会话列表。", { title: "已取消归档", tone: "success" });
   return true;
 }
@@ -188,20 +222,53 @@ function sessionMenu(anchor, s) {
 
 // ====================================================================== 路由
 function currentRoute() {
-  const p = location.hash.replace(/^#/, "") || "/";
+  let p = location.hash.replace(/^#/, "") || "/";
+  let pid = app.defaultPid;
+  const pm = p.match(/^\/p\/([^/?]+)(\/.*)?$/);
+  if (pm) { pid = decodeURIComponent(pm[1]); p = pm[2] || "/"; }
   const m = p.match(/^\/s\/([^/?]+)/);
-  if (m) return { page: "session", sid: decodeURIComponent(m[1]) };
-  if (p.startsWith("/runs")) return { page: "runs" };
-  if (p.startsWith("/approvals")) return { page: "approvals" };
-  if (p.startsWith("/tools")) return { page: "tools" };
-  if (p.startsWith("/settings")) return { page: "settings" };
-  return { page: "new" };
+  if (m) return { pid, page: "session", sid: decodeURIComponent(m[1]) };
+  if (p.startsWith("/runs")) return { pid, page: "runs" };
+  if (p.startsWith("/approvals")) return { pid, page: "approvals" };
+  if (p.startsWith("/tools")) return { pid, page: "tools" };
+  if (p.startsWith("/settings")) return { pid, page: "settings" };
+  return { pid, page: "new" };
 }
 
-function route() {
+/** 进入一个项目：接口前缀、项目信息、会话列表、审批都换成它的。打不开（目录没了、数据目录冲突）时留在原项目并说明原因 */
+async function enterProject(pid) {
+  const prev = app.pid;
+  setScope(pid === app.defaultPid ? "" : pid);
+  let info;
+  try { info = await api.get("/api/info"); }
+  catch (e) {
+    setScope(prev && prev !== app.defaultPid ? prev : "");
+    setTitle("无法打开项目 · flywhl harness");
+    $("#main").innerHTML = `<div class="empty-state" style="height:100%"><span class="ic">${icon("alert", "lg")}</span><h3>无法打开这个项目</h3><p>${esc(e.message)}</p><a class="btn" href="${linkFor(prev || app.defaultPid, "/")}">${icon("undo")}回到之前的项目</a></div>`;
+    return false;
+  }
+  app.pid = pid;
+  app.info = info;
+  for (const k of Object.keys(app.toolFx)) delete app.toolFx[k];
+  for (const t of info.tools) app.toolFx[t.name] = t.effect;
+  app.sessions = []; app.archived = []; app.approvals = 0; seenApprovals = null;
+  renderFoot();
+  renderSwitcher(app);
+  await Promise.all([loadSessions(), loadApprovals()]);
+  return true;
+}
+
+let routeSeq = 0;
+async function route() {
+  const seq = ++routeSeq;
   const r = currentRoute();
   const state = navState;
   navState = {};
+  if (r.pid !== app.pid) {
+    app.view?.dispose?.();   // 先停掉旧项目的视图（SSE、轮询），再换接口前缀
+    app.view = null;
+    if (!(await enterProject(r.pid)) || seq !== routeSeq) { renderNav(); return; }
+  }
   app.view?.dispose?.();
   const main = $("#main");
   if (r.page === "session") app.view = mountSession(main, app, r.sid, state);
@@ -210,7 +277,7 @@ function route() {
   else if (r.page === "tools") app.view = mountTools(main, app);
   else if (r.page === "settings") app.view = mountSettings(main, app);
   else app.view = mountSession(main, app, null);
-  if (r.sid) store.set("flywhl-last-session", r.sid);
+  if (r.sid && r.pid === app.defaultPid) store.set("flywhl-last-session", r.sid);
   renderNav();
   renderSessions();
   closeNav();
@@ -222,11 +289,13 @@ function palette() {
   openPalette(() => {
     const v = app.view;
     const cmds = [
-      { group: "操作", label: "新建会话", icon: "compose", run: () => app.navigate("#/") },
-      { group: "前往", label: "运行记录", icon: "activity", keywords: "runs history", run: () => app.navigate("#/runs") },
-      { group: "前往", label: "审批", icon: "shieldCheck", hint: app.approvals ? `${app.approvals} 个待处理` : "", keywords: "approvals", run: () => app.navigate("#/approvals") },
-      { group: "前往", label: "工具", icon: "wrench", keywords: "tools", run: () => app.navigate("#/tools") },
-      { group: "前往", label: "环境与安全", icon: "shield", keywords: "settings security config sandbox token", run: () => app.navigate("#/settings") },
+      { group: "操作", label: "新建会话", icon: "compose", run: () => app.navigate(app.link("/")) },
+      { group: "操作", label: "添加项目…", icon: "plus", keywords: "project add folder", run: () => addProjectDialog(app) },
+      { group: "操作", label: "管理项目…", icon: "layers", keywords: "project manage trust", run: () => manageProjects(app) },
+      { group: "前往", label: "运行记录", icon: "activity", keywords: "runs history", run: () => app.navigate(app.link("/runs")) },
+      { group: "前往", label: "审批", icon: "shieldCheck", hint: app.approvalsTotal ? `${app.approvalsTotal} 个待处理` : "", keywords: "approvals", run: () => app.navigate(approvalsHref()) },
+      { group: "前往", label: "工具", icon: "wrench", keywords: "tools", run: () => app.navigate(app.link("/tools")) },
+      { group: "前往", label: "环境与安全", icon: "shield", keywords: "settings security config sandbox token", run: () => app.navigate(app.link("/settings")) },
       { group: "前往", label: app.showArchived ? "显示最近会话" : "显示已归档会话", icon: "archive", keywords: "archived", run: () => toggleArchived() },
     ];
     if (v?.sid) {
@@ -240,7 +309,8 @@ function palette() {
     }
     for (const t of THEMES) cmds.push({ group: "外观", label: `主题：${t.label}`, icon: t.icon, keywords: "theme", run: () => applyTheme(t.id) });
     cmds.push({ group: "帮助", label: "键盘快捷键", icon: "keyboard", keywords: "shortcut help", run: shortcutsHelp });
-    for (const s of app.sessions.slice(0, 50)) cmds.push({ group: "会话", label: s.title, icon: "chat", hint: fmt.ago(s.updated_at), run: () => app.navigate("#/s/" + s.id) });
+    for (const p of app.projects.slice(0, 20)) if (p.id !== app.pid) cmds.push({ group: "切换项目", label: p.name, icon: "folder", hint: p.pending_approvals ? `${p.pending_approvals} 个待审批` : "", keywords: `project ${p.root}`, run: () => app.openProject(p.id) });
+    for (const s of app.sessions.slice(0, 50)) cmds.push({ group: "会话", label: s.title, icon: "chat", hint: fmt.ago(s.updated_at), run: () => app.navigate(app.link("/s/" + s.id)) });
     return cmds;
   });
 }
@@ -260,7 +330,7 @@ function focusApproval() {
     btn.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
     btn.focus({ preventScroll: true });
     announce("已定位到待审批操作，按 Enter 批准，Tab 切换到其他选项");
-  } else if (app.approvals) app.navigate("#/approvals");
+  } else if (app.approvalsTotal) app.navigate(approvalsHref());
   else toast("当前没有等待审批的操作。");
 }
 
@@ -297,7 +367,9 @@ async function boot() {
     return;
   }
   for (const t of app.info.tools) app.toolFx[t.name] = t.effect;
+  app.defaultPid = app.pid = app.info.projects?.default || null;
   renderFoot();
+  renderSwitcher(app);
   await Promise.all([loadSessions(), loadApprovals()]);
   if (!location.hash) {     // 首次打开：回到上次的会话
     const last = store.get("flywhl-last-session");

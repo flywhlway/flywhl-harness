@@ -1,5 +1,5 @@
 // 检查器：观察一次 Run 的内部——概览（状态、预算、状态流转）、上下文、事件流、历史（分支与快照）。
-import { api } from "../lib/api.js";
+import { api, apiUrl } from "../lib/api.js";
 import { $, $$, copyText, debounce, esc, fmt, h, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { RUN_STATUS, TERMINAL, eventGroup, statusBadge } from "../lib/meta.js";
@@ -223,7 +223,7 @@ function renderOverview(p, V, app) {
           ${x.status === "failed" ? `<button class="btn sm" type="button" data-resume="${esc(x.id)}">${icon("retry", "sm")}重试</button>` : ""}
           ${["paused", "interrupted"].includes(x.status) ? `<button class="btn sm" type="button" data-resume="${esc(x.id)}">${icon("play", "sm")}继续运行</button>` : ""}
           ${TERMINAL.has(x.status) ? `<button class="btn sm" type="button" data-replay="${esc(x.id)}" data-tip="用录制的模型输出重放，不调用模型、不执行任何副作用">${icon("rewind", "sm")}确定性回放</button>` : ""}
-          <a class="btn sm ghost" href="/api/runs/${encodeURIComponent(x.id)}/trajectory" target="_blank" rel="noopener">${icon("external", "sm")}轨迹 JSON</a>
+          <a class="btn sm ghost" href="${esc(apiUrl(`/api/runs/${encodeURIComponent(x.id)}/trajectory`))}" target="_blank" rel="noopener">${icon("external", "sm")}轨迹 JSON</a>
         </span></li>`).join("") || `<li class="muted" style="font-size:var(--fs-sm);padding:8px 10px">还没有运行</li>`}</ul>
     </div>`;
 

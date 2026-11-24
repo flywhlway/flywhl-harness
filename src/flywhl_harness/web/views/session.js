@@ -1,7 +1,7 @@
 // 会话工作区：页头（状态、权限模式、运行控制）+ 时间线 + 输入区 + 检查器。
 // 数据流：初次渲染来自会话时间线（持久化状态）；运行中的增量来自 SSE（带 seq，按 seq 去重，可断线续传）；
 // Run 结束时再以持久化状态重绘一次，保证页面与数据库一致。
-import { api } from "../lib/api.js";
+import { api, apiUrl } from "../lib/api.js";
 import { $, $$, copyText, esc, fmt, h, isTyping, modKey, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { ACTIVE, DEMO_TEMPLATES, EVENT_TYPES, MODES, REAL_TEMPLATES, RUN_STATUS, TERMINAL, WEB_LEVELS, modeOf, statusBadge, webLevel, webRank } from "../lib/meta.js";
@@ -19,7 +19,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
   const ctx = {
     get sid() { return V.sid; },
     toolFx: app.toolFx,
-    openSession: (id) => { app.navigate("#/s/" + id); toast("这是子代理的隔离会话：它看不到父会话的历史，只收到了任务简报。", { title: "子代理会话" }); },
+    openSession: (id) => { app.navigate(app.link("/s/" + id)); toast("这是子代理的隔离会话：它看不到父会话的历史，只收到了任务简报。", { title: "子代理会话" }); },
     onResolved: (a) => { removeApproval(a.call_id); app.refreshApprovals(); },
     onSubApproval: (d, card) => attachApproval(d, card),
   };
@@ -304,7 +304,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
         const s = await api.post("/api/sessions", { title: text.slice(0, 40), ...(wi?.available ? { capabilities: { web: want } } : {}) });
         if (s.capabilities && s.capabilities.web !== want) toast(s.capabilities.reason || "已按配置上限调整。", { title: `联网已调整为「${webLevel(s.capabilities.web).label}」`, tone: "warning" });
         input.value = "";
-        app.navigate("#/s/" + s.id, { pendingPrompt: text });
+        app.navigate(app.link("/s/" + s.id), { pendingPrompt: text });
         return;
       }
       if (V.running && V.run) {
@@ -363,7 +363,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
   function connect(runId, after) {
     disconnect();
     V.lastSeq = after || 0;
-    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?after=${V.lastSeq}`);
+    const es = new EventSource(apiUrl(`/api/runs/${encodeURIComponent(runId)}/events?after=${V.lastSeq}`));
     V.es = es;
     for (const t of EVENT_TYPES) es.addEventListener(t, (e) => onEvent(JSON.parse(e.data)));
     es.onopen = () => setConn("live");
@@ -457,7 +457,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
       const m = RUN_STATUS[d.status];
       announce(`运行结束：${m ? m.label : d.status}`);
       const sid = V.sid;
-      app.notify(`运行结束：${m ? m.label : d.status}`, { body: V.detail?.session?.title || "", tag: "flywhl-run-" + sid, onClick: () => app.navigate("#/s/" + sid) });
+      app.notify(`运行结束：${m ? m.label : d.status}`, { body: V.detail?.session?.title || "", tag: "flywhl-run-" + sid, onClick: () => app.navigate(app.link("/s/" + sid)) });
       await reload();
       V.run = V.detail.runs.find((r) => r.id === V.run?.id) || V.run;
       setRunning(false);
@@ -582,7 +582,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     catch (e) {
       inner.innerHTML = "";
       inner.append(h("div", { class: "empty-state", html: `<span class="ic">${icon("alert", "lg")}</span><h3>无法打开这个会话</h3><p>${esc(e.message)}</p>` }));
-      const back = h("a", { class: "btn", href: "#/" }, "返回开始页");
+      const back = h("a", { class: "btn", href: app.link("/") }, "返回开始页");
       inner.firstElementChild.append(back);
       return;
     }
