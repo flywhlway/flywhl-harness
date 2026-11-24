@@ -38,8 +38,9 @@ from .config import (HarnessConfig, TrustRequest, flywhl_home, is_workspace_trus
 from .events import E, Event
 from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
-from .policy.permissions import auto_approve_rule, outside_rule
+from .policy.permissions import outside_rule
 from .runtime.manager import Harness
+from .runtime.projects import ServeOverrides
 from .tools.confine import OFF_HINT, Confinement
 from .tools.mcp import MCPError
 
@@ -208,32 +209,17 @@ def confirm_workspace(args: argparse.Namespace, cfg: HarnessConfig) -> None:
         pass
 
 
-def _config(args: argparse.Namespace) -> HarnessConfig:
-    cfg = HarnessConfig.load(getattr(args, "config", None), trust=confirm_trust(args),
-                             workspace=getattr(args, "workspace", None),
-                             provider=getattr(args, "provider", None), model=getattr(args, "model", None))
-    if getattr(args, "mode", None):
-        cfg.permissions.mode = args.mode
-    if getattr(args, "yes", False):
-        cfg.permissions.on_ask = "allow"
-    if getattr(args, "sandbox", None):
-        cfg.permissions.sandbox = args.sandbox
-    if getattr(args, "net_allow", None):   # 给了白名单主机就是要白名单：没写 --network 时按 allowlist
-        cfg.permissions.network_allow = [*cfg.permissions.network_allow, *args.net_allow]
-        cfg.permissions.sandbox_network = "allowlist"
-    if getattr(args, "network", None):
-        cfg.permissions.sandbox_network = args.network
-    if getattr(args, "approve", None):
-        if cfg.permissions.on_ask == "allow":
-            raise SystemExit("--approve 不能和 --yes（或配置里的 on_ask = \"allow\"）一起用：后者已经放行所有需要审批的操作")
-        for r in args.approve:
-            try:
-                auto_approve_rule(r)
-            except ValueError as e:
-                raise SystemExit(f"--approve：{e}") from None
-        cfg.permissions.auto_approve = [*cfg.permissions.auto_approve, *args.approve]
-        cfg.permissions.on_ask = "deny"     # 给了自动批准规则就是无人值守：其余需要审批的一律拒绝
-    return cfg
+def _config(args: argparse.Namespace, *, declined: list[TrustRequest] | None = None) -> HarnessConfig:
+    """``declined`` 收集没被信任的项目配置请求（serve 把它交给控制台，在页面上确认）。"""
+    ov = ServeOverrides.from_args(args)
+    ask = confirm_trust(args)
+    trust = ask if declined is None else (lambda req: ask(req) or declined.append(req) or False)
+    cfg = HarnessConfig.load(getattr(args, "config", None), trust=trust,
+                             workspace=getattr(args, "workspace", None), **ov.load_kwargs())
+    try:
+        return ov.apply(cfg)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
 
 
 def _print_sandbox(h: Harness) -> None:
