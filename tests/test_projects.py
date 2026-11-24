@@ -239,6 +239,7 @@ def _factory(cfg: HarnessConfig) -> Harness:
 def _pool(tmp_path: Path, **kw) -> HarnessPool:
     default = make_harness(_proj(tmp_path / "ws", ""), [])
     kw.setdefault("factory", _factory)
+    kw.setdefault("overrides", ServeOverrides())
     pool = HarnessPool(default, **kw)
     pool.start()
     return pool
@@ -354,4 +355,54 @@ async def test_workspace_trust_decides_the_taint_of_new_sessions(tmp_path):
     record_workspace_trust(proj)
     assert pool.describe(p)["trusted"]
     assert "tainted" not in h.create_session("after").meta
+    await pool.aclose()
+
+
+async def test_pool_without_overrides_serves_only_the_default_project(tmp_path):
+    """没拿到命令行覆盖项的池不打开别的项目：否则 --mode plan、--network deny 只管得住默认项目。"""
+    pool = _pool(tmp_path, overrides=None)
+    p = pool.registry.add(_proj(tmp_path / "a", ""))
+    assert await pool.get(pool.default_id) is pool.default
+    with pytest.raises(ProjectError, match="命令行覆盖项"):
+        await pool.get(p.id)
+
+
+class _SpyHarness(Harness):
+    resumes: list[bool] = []
+
+    async def recover(self, auto_resume: bool = True) -> list[str]:
+        type(self).resumes.append(auto_resume)
+        return []
+
+
+async def test_untrusted_projects_do_not_auto_resume_runs_from_their_own_db(tmp_path):
+    """会话库就在项目目录里，克隆来的仓库可以自带一份：没信任过的项目只标记中断，不自动继续。"""
+    _SpyHarness.resumes = []
+    pool = _pool(tmp_path, factory=lambda cfg: _SpyHarness(cfg, provider=ScriptedProvider([]), model="scripted"))
+    a = pool.registry.add(_proj(tmp_path / "a", ""))
+    b = pool.registry.add(_proj(tmp_path / "b", ""))
+    record_workspace_trust(tmp_path / "b")
+    ha = await pool.get(a.id)
+    await pool.get(b.id)
+    assert _SpyHarness.resumes == [False, True]
+    assert not pool.may_resume(ha)
+    record_workspace_trust(tmp_path / "a")     # 信任之后，下一轮恢复循环就会自动继续
+    assert pool.may_resume(ha)
+    await pool.aclose()
+
+
+async def test_nested_project_data_dirs_are_read_only_for_the_outer_project(tmp_path):
+    outer = _proj(tmp_path / "outer", "")
+    inner = _proj(outer / "libs" / "inner", "")
+    pool = _pool(tmp_path)
+    po = pool.add(outer)
+    h = await pool.get(po.id)
+    inner_data = str(inner.resolve() / ".flywhl")
+    assert inner_data not in h.confinement.protected
+    pool.add(inner)                      # 登记即生效，不用等内层项目打开
+    boxes = [h.confinement, h.tools.get("bash").confinement, h.tools.get("write").confinement]
+    assert all(inner_data in b.protected for b in boxes)
+    assert str(Path(h.data_dir).resolve()) not in h.confinement.protected[1:]   # 自己的数据目录本来就在，不重复加
+    hi = await pool.get(pool.registry.get(project_id(inner)).id)
+    assert str(Path(h.data_dir).resolve()) not in hi.confinement.protected   # 外层的数据目录不在内层的工作区里
     await pool.aclose()

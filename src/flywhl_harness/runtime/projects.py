@@ -6,7 +6,11 @@
   配置按项目根查找，未信任的高危项照常过滤（``HarnessConfig.load(project_root=...)``）；命令行覆盖项
   （``ServeOverrides``）对每个项目都生效。同时打开的项目有上限，超过时按 LRU 关闭，只关没有活动 Run 的；
 - **数据目录冲突**：用户配置里 ``data_dir`` 写成绝对路径（或设了 ``FLYWHL_DATA_DIR``）时，各项目会共用同一个会话库，
-  两个 Harness 的恢复循环会互相接管对方的 Run。所以打开时发现数据目录与已打开的项目相同，直接拒绝。
+  两个 Harness 的恢复循环会互相接管对方的 Run。所以打开时发现数据目录与已打开的项目相同，直接拒绝；
+- **会话库来自项目目录**：克隆来的仓库可以自带一份 ``.flywhl/harness.db``，里面的“运行中”记录一恢复就会接着执行。
+  所以没信任过的项目打开时只把中断的运行标成 interrupted，不自动继续，要人在页面上点“继续”；
+- **嵌套项目**：项目可以嵌套，外层项目的 Agent 却不能改写内层项目的会话库。已登记项目的数据目录落在别的项目工作区里时，
+  加进外层项目的只读清单（bash 沙箱与文件工具的人工门共用这份清单）。
 
 默认项目（``flywhl serve -w`` 指定的目录）的 Harness 由调用方创建、由应用的 lifespan 管理生命周期，池只引用它：
 它的配置从启动目录查找，与以前一样。
@@ -336,6 +340,13 @@ def list_dirs(path: str | None, *, hidden: bool = False) -> dict[str, Any]:
             "dirs": names[:DIRS_LIMIT], "truncated": len(names) > DIRS_LIMIT}
 
 
+def _protect(h: Harness, path: str) -> None:
+    """把 ``path`` 加进 Harness 的只读清单：hook / MCP 用的那份与 bash、write、edit 共用的那份都要加。"""
+    for box in (h.confinement, *(getattr(t, "confinement", None) for t in h.tools)):
+        if box is not None and path not in box.protected:
+            box.protected.append(path)
+
+
 def _hidden_dir(p: Path) -> bool:
     fhome = flywhl_home().resolve()
     return sensitivity(f"{p}/x") == "deny" or p == fhome or fhome in p.parents
@@ -352,7 +363,10 @@ class _Open:
 
 
 class HarnessPool:
-    """``factory`` 用配置建 Harness（测试里换成脚本化模型）。默认项目的 Harness 由调用方管理生命周期，这里只引用。"""
+    """``factory`` 用配置建 Harness（测试里换成脚本化模型）。默认项目的 Harness 由调用方管理生命周期，这里只引用。
+
+    ``overrides`` 是 serve 的命令行覆盖项，没有命令行参数时也要显式给一个空的 ``ServeOverrides()``。不给（None）时
+    池只服务默认项目，不按需打开别的：否则 ``--mode plan``、``--network deny`` 这类收紧只管得住默认项目。"""
 
     def __init__(self, default: Harness, registry: ProjectRegistry | None = None, *,
                  overrides: ServeOverrides | None = None, factory: Callable[[HarnessConfig], Harness] | None = None,
@@ -360,7 +374,7 @@ class HarnessPool:
         self.registry = registry or ProjectRegistry()
         self.default = default
         self.default_id = project_id(default.workspace_root)
-        self.overrides = overrides or ServeOverrides()
+        self.overrides = overrides
         self.factory = factory or Harness
         self.max_open = max(1, max_open)
         self.auto_recover = auto_recover
@@ -376,6 +390,13 @@ class HarnessPool:
         """serve 启动时：把默认项目登记进清单（目录本身不能当项目时只留在内存里）。"""
         if (p := self.registry.ensure(self.default.workspace_root)) is not None:
             self._default_record = p
+        self._guard_nested()
+
+    def add(self, path: str | Path, name: str | None = None) -> Project:
+        """登记一个项目（不打开）。已打开的外层项目马上把它的数据目录设为只读。"""
+        project = self.registry.add(path, name)
+        self._guard_nested()
+        return project
 
     def default_project(self) -> Project:
         return self.registry.get(self.default_id) or self._default_record
@@ -445,11 +466,13 @@ class HarnessPool:
     def load_config(self, root: Path) -> tuple[HarnessConfig, TrustRequest | None]:
         """按项目根加载配置：未信任的高危项被丢掉，等待信任的那一份请求一并返回（不弹确认、不写信任记录）。"""
         pending: list[TrustRequest] = []
-        cfg = HarnessConfig.load(project_root=root, trust=lambda req: pending.append(req) or False,
-                                 **self.overrides.load_kwargs())
-        return self.overrides.apply(cfg), (pending[0] if pending else None)
+        ov = self.overrides or ServeOverrides()
+        cfg = HarnessConfig.load(project_root=root, trust=lambda req: pending.append(req) or False, **ov.load_kwargs())
+        return ov.apply(cfg), (pending[0] if pending else None)
 
     async def _open_project(self, project: Project) -> _Open:
+        if self.overrides is None:
+            raise ProjectError("这个控制台只服务启动时 -w 指定的项目：没有拿到命令行覆盖项，不能按需打开别的项目")
         try:
             root = check_project_root(project.root)
         except ProjectError as e:
@@ -469,8 +492,8 @@ class HarnessPool:
         try:
             await h.start()
             if self.auto_recover:
-                await h.recover(auto_resume=True)
-                task = asyncio.create_task(h.recovery_loop())   # 之后周期性接管心跳过期的 Run
+                await h.recover(auto_resume=self.may_resume(h))
+                task = asyncio.create_task(self._recovery_loop(h))   # 之后周期性接管心跳过期的 Run
         except BaseException:
             if task is not None:
                 task.cancel()
@@ -480,7 +503,31 @@ class HarnessPool:
         entry = _Open(project, h, task, time.monotonic(), pending)
         self._open[project.id] = entry
         self.registry.touch(project.id)
+        self._guard_nested()
         return entry
+
+    @staticmethod
+    def may_resume(h: Harness) -> bool:
+        """中断的运行能不能自动继续：只在项目被信任过时。没信任过的，会话库可能是仓库自带的。"""
+        return h.workspace_trusted(h.workspace_root)
+
+    async def _recovery_loop(self, h: Harness) -> None:
+        """与 ``Harness.recovery_loop`` 相同，只是每一轮按当前的信任状态决定要不要自动继续。"""
+        while True:
+            await asyncio.sleep(max(5.0, h.config.stale_after_seconds))
+            with contextlib.suppress(Exception):
+                await h.recover(auto_resume=self.may_resume(h))
+
+    def _guard_nested(self) -> None:
+        """落在某个已打开项目工作区里的、别的项目的数据目录，加进这个项目的只读清单。没打开的项目按默认位置
+        ``<根>/.flywhl`` 算。清单是 bash 沙箱与文件工具人工门共用的同一份列表，原地追加，下一条命令就生效。"""
+        dirs = {Path(h.data_dir).resolve() for _, h in self.harnesses()}
+        dirs |= {Path(p.root).resolve() / ".flywhl" for p in self.registry.list()}
+        for _, h in self.harnesses():
+            own, ws = Path(h.data_dir).resolve(), h.workspace_root
+            for d in dirs:
+                if d != own and ws in d.parents:
+                    _protect(h, str(d))
 
     async def _make_room(self) -> None:
         while len(self._open) + 1 >= self.max_open:   # +1 是默认项目

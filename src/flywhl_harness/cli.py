@@ -40,7 +40,7 @@ from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
 from .policy.permissions import outside_rule
 from .runtime.manager import Harness
-from .runtime.projects import ServeOverrides
+from .runtime.projects import HarnessPool, ServeOverrides
 from .tools.confine import OFF_HINT, Confinement
 from .tools.mcp import MCPError
 
@@ -352,7 +352,8 @@ async def cmd_serve(args: argparse.Namespace) -> int:
     if refusal:   # 先于加载配置：参数不对时不要弹信任确认，也不要建数据库
         print(_c("red", refusal), file=sys.stderr)
         return 2
-    cfg = _config(args)
+    declined: list[TrustRequest] = []   # 没信任的项目配置：控制台的项目信息里给出，可以在页面上确认
+    cfg = _config(args, declined=declined)
     confirm_workspace(args, cfg)
     h = Harness(cfg)
     reachers = console_reachers(h.confinement, args.port, cfg.hooks, cfg.mcp_servers) if args.no_token else []
@@ -360,7 +361,10 @@ async def cmd_serve(args: argparse.Namespace) -> int:
         print(_c("red", no_token_refusal(args.port, reachers)), file=sys.stderr)
         return 2
     token = None if args.no_token else (args.token or server_token())
-    app = create_app(h, token=token, allowed_hosts=console_hosts(args.host, allow))
+    # 之后在控制台里打开的项目同样套用这次的命令行覆盖项（--mode、--sandbox、--network、--yes、--approve……）
+    pool = HarnessPool(h, overrides=ServeOverrides.from_args(args),
+                       default_config_trust=declined[0] if declined else None)
+    app = create_app(h, token=token, allowed_hosts=console_hosts(args.host, allow), pool=pool)
     url = console_url(args.host, args.port, token)
     print(_c("bold", f"flywhl-harness {__version__}") + f"  {url}  "
           + _c("dim", f"({h.provider.name}/{h.model}，工作区 {h.workspace_root})"))

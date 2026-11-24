@@ -632,7 +632,7 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     """``allowed_hosts`` 追加到回环地址之外的可信主机名，不接受 ``"*"``。
 
     ``harness`` 是默认项目，接口挂在 ``/api``；其余项目由 ``pool`` 按需打开，接口挂在 ``/api/p/{pid}``。
-    不给 ``pool`` 时按用户目录下的项目清单建一个，命令行覆盖项为空。"""
+    不给 ``pool`` 时只服务默认项目（``/api/p/<默认项目>`` 也能用）：池里没有命令行覆盖项，不能替别的项目套用。"""
     hosts = set(LOOPBACK_HOSTS) | {x.lower() for x in allowed_hosts}
     if "*" in hosts:
         raise ValueError("allowed_hosts 不接受 \"*\"：Host 白名单不能关闭，请写出具体的主机名或 IP")
