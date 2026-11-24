@@ -390,12 +390,12 @@ class HarnessPool:
         """serve 启动时：把默认项目登记进清单（目录本身不能当项目时只留在内存里）。"""
         if (p := self.registry.ensure(self.default.workspace_root)) is not None:
             self._default_record = p
-        self._guard_nested()
+        self.refresh_guards()
 
     def add(self, path: str | Path, name: str | None = None) -> Project:
         """登记一个项目（不打开）。已打开的外层项目马上把它的数据目录设为只读。"""
         project = self.registry.add(path, name)
-        self._guard_nested()
+        self.refresh_guards()
         return project
 
     def default_project(self) -> Project:
@@ -440,7 +440,8 @@ class HarnessPool:
         h = self.opened(project.id)
         pending = self.config_trust(project.id)
         trusted = h.workspace_trusted(project.root) if h is not None else is_workspace_trusted(project.root)
-        return {**project.to_dict(), "default": project.id == self.default_id, "open": h is not None,
+        registered = project.id != self.default_id or self.registry.get(project.id) is not None
+        return {**project.to_dict(), "default": project.id == self.default_id, "registered": registered, "open": h is not None,
                 "trusted": trusted, "active_runs": self.active_runs(h) if h is not None else 0,
                 "pending_approvals": len(h.store.list_approvals("pending")) if h is not None else 0,
                 "terminals": 0, "warnings": list(pending.risky) if pending else [],
@@ -503,7 +504,7 @@ class HarnessPool:
         entry = _Open(project, h, task, time.monotonic(), pending)
         self._open[project.id] = entry
         self.registry.touch(project.id)
-        self._guard_nested()
+        self.refresh_guards()
         return entry
 
     @staticmethod
@@ -518,7 +519,7 @@ class HarnessPool:
             with contextlib.suppress(Exception):
                 await h.recover(auto_resume=self.may_resume(h))
 
-    def _guard_nested(self) -> None:
+    def refresh_guards(self) -> None:
         """落在某个已打开项目工作区里的、别的项目的数据目录，加进这个项目的只读清单。没打开的项目两处都算：
         默认位置 ``<根>/.flywhl``，以及按它的配置算出的数据目录（信任过的项目配置可以改 ``data_dir``）。
         清单是 bash 沙箱与文件工具人工门共用的同一份列表，原地追加，下一条命令就生效。"""

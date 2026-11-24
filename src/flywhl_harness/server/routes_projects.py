@@ -124,6 +124,7 @@ def projects_router(pool: HarnessPool) -> APIRouter:
         if body.digest != req.digest:
             raise HTTPException(409, "配置文件在你查看之后变了：请刷新后重新查看要信任的内容")
         record_trust(req)
+        pool.refresh_guards()   # 信任过的配置可能改了 data_dir：外层项目的只读清单跟着更新（没打开的项目也一样）
         if h is not None:
             try:
                 await pool.reload(pid)

@@ -252,3 +252,20 @@ async def test_dirs_lists_only_home_subdirectories(tmp_path):
         assert ".ssh" not in (await c.get("/api/dirs", params={"hidden": "true"})).json()["dirs"]
         assert (await c.get("/api/dirs", params={"path": "/"})).status_code == 400
         assert (await c.get("/api/dirs", params={"path": "~/.ssh"})).status_code == 400
+
+
+async def test_trusting_an_unopened_inner_config_updates_the_outer_guards(tmp_path):
+    _, pool, app = _app(tmp_path)
+    outer = _dir(tmp_path / "outer")
+    inner = _dir(outer / "inner", {"flywhl.toml": 'data_dir = "state"\n'})
+    async with _client(app) as c:
+        po = (await c.post("/api/projects", json={"path": str(outer)})).json()
+        pi = (await c.post("/api/projects", json={"path": str(inner)})).json()
+        await c.get(f"/api/p/{po['id']}/info")
+        h = pool.opened(po["id"])
+        assert str(inner.resolve() / "state") not in h.confinement.protected
+        _, req = pool.load_config(inner.resolve())
+        resp = await c.post(f"/api/projects/{pi['id']}/trust-config", json={"digest": req.digest})
+        assert resp.status_code == 200 and pool.opened(pi["id"]) is None
+        assert str(inner.resolve() / "state") in h.confinement.protected
+    await pool.aclose()
