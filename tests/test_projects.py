@@ -406,3 +406,15 @@ async def test_nested_project_data_dirs_are_read_only_for_the_outer_project(tmp_
     hi = await pool.get(pool.registry.get(project_id(inner)).id)
     assert str(Path(h.data_dir).resolve()) not in hi.confinement.protected   # 外层的数据目录不在内层的工作区里
     await pool.aclose()
+
+
+async def test_nested_project_with_a_custom_data_dir_is_protected_before_it_opens(tmp_path):
+    outer = _proj(tmp_path / "outer", "")
+    inner = _proj(outer / "inner", 'data_dir = "state"\n')
+    pool = _pool(tmp_path)
+    h = await pool.get(pool.add(outer).id)
+    _, req = pool.load_config(inner.resolve())
+    record_trust(req)                    # data_dir 要信任才生效
+    pool.add(inner)
+    assert {str(inner.resolve() / ".flywhl"), str(inner.resolve() / "state")} <= set(h.confinement.protected)
+    await pool.aclose()

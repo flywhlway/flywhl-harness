@@ -58,6 +58,7 @@ from ..policy.supply_chain import mcp_argv, mcp_base, referenced_files, unpinned
 from ..runtime.capabilities import clamp
 from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
+from .routes_projects import projects_info, projects_router
 from ..runtime.state import TERMINAL, RunStatus
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -256,9 +257,10 @@ def _web_settings(h: Harness) -> dict[str, Any] | None:
             "mcp_tools": sum(1 for t in h.tools if t.name.startswith("mcp__"))}
 
 
-def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str]) -> APIRouter:
+def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
+                info_extra: Callable[[Harness], dict[str, Any]] | None = None) -> APIRouter:
     """会话、运行、审批、快照等接口。同一份路由挂两次：``/api``（默认项目）与 ``/api/p/{pid}``（按项目），
-    ``dep`` 决定这次请求落在哪个 Harness 上。"""
+    ``dep`` 决定这次请求落在哪个 Harness 上。``info_extra`` 给 ``/info`` 追加字段（项目概况）。"""
     r = APIRouter()
 
     # ------------------------------------------------------------------ 信息
@@ -274,6 +276,7 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str]) 
             "tools": [{"name": t.name, "description": t.description, "effect": str(t.effect)} for t in h.tools],
             "budget": h.config.budget.__dict__, "worker_id": h.worker_id,
             "capabilities": {"web": _web_info(h)},
+            **(info_extra(h) if info_extra is not None else {}),
         }
 
     @r.get("/settings")
@@ -714,8 +717,12 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
         except ValueError as e:   # 目录没了、数据目录冲突、项目配置自相矛盾
             raise HTTPException(409, str(e)) from None
 
-    app.include_router(_api_router(default_harness, token=token, hosts=hosts), prefix="/api")
-    app.include_router(_api_router(project_harness, token=token, hosts=hosts), prefix="/api/p/{pid}")
+    def extra(x: Harness) -> dict[str, Any]:
+        return {"projects": projects_info(projects, x)}
+
+    app.include_router(_api_router(default_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api")
+    app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api/p/{pid}")
+    app.include_router(projects_router(projects), prefix="/api")
 
     # ------------------------------------------------------------------ 静态资源
     @app.get("/")

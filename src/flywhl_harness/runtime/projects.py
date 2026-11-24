@@ -519,10 +519,16 @@ class HarnessPool:
                 await h.recover(auto_resume=self.may_resume(h))
 
     def _guard_nested(self) -> None:
-        """落在某个已打开项目工作区里的、别的项目的数据目录，加进这个项目的只读清单。没打开的项目按默认位置
-        ``<根>/.flywhl`` 算。清单是 bash 沙箱与文件工具人工门共用的同一份列表，原地追加，下一条命令就生效。"""
+        """落在某个已打开项目工作区里的、别的项目的数据目录，加进这个项目的只读清单。没打开的项目两处都算：
+        默认位置 ``<根>/.flywhl``，以及按它的配置算出的数据目录（信任过的项目配置可以改 ``data_dir``）。
+        清单是 bash 沙箱与文件工具人工门共用的同一份列表，原地追加，下一条命令就生效。"""
         dirs = {Path(h.data_dir).resolve() for _, h in self.harnesses()}
-        dirs |= {Path(p.root).resolve() / ".flywhl" for p in self.registry.list()}
+        for p in self.registry.list():
+            root = Path(p.root).resolve()
+            dirs.add(root / ".flywhl")
+            if self.opened(p.id) is None:
+                with contextlib.suppress(Exception):   # 配置写坏了：打开时再报错，这里只少保护一处自定义位置
+                    dirs.add(data_dir_of(self.load_config(root)[0]))
         for _, h in self.harnesses():
             own, ws = Path(h.data_dir).resolve(), h.workspace_root
             for d in dirs:
