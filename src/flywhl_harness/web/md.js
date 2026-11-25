@@ -1,17 +1,28 @@
-// 极简 Markdown 渲染：代码块、行内代码、标题、列表、表格、引用、粗斜体、链接。
+// 极简 Markdown 渲染：代码块、行内代码、标题、列表、表格、引用、粗斜体、链接、图片。
 // 先转义再渲染，杜绝模型输出里的 HTML 注入。
+// 图片和站内链接只在调用方给了解析函数时才生效（工作台的 Markdown 预览把相对路径换成项目文件地址）；
+// 模型输出不给解析函数，图片语法只显示替代文字，不会让页面去请求任何地址。
 import { icon } from "./lib/icons.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-function inline(s) {
-  const codes = [];
+function inline(s, opts = {}) {
+  const codes = [], marks = [];
   s = s.replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+  // 图片与相对链接先换成占位符：地址要按原文解析，不能拿转义过的文本去拼
+  s = s.replace(/!\[([^\]]*)\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)/g, (_, alt, src) => {
+    const url = opts.image?.(src);
+    return `\u0001${marks.push(url ? `<img src="${esc(url)}" alt="${esc(alt)}" loading="lazy">` : `<span class="md-img-alt">${esc(alt || src)}</span>`) - 1}\u0001`;
+  });
+  if (opts.link) s = s.replace(/\[([^\]]+)\]\((?!https?:)([^)\s]+)\)/g, (all, text, href) => {
+    const target = opts.link(href);
+    return target ? `\u0001${marks.push(`<a href="#" data-open-path="${esc(target)}">${esc(text)}</a>`) - 1}\u0001` : all;
+  });
   s = esc(s)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[+i])}</code>`);
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[+i])}</code>`).replace(/\u0001(\d+)\u0001/g, (_, i) => marks[+i]);
 }
 
 // ====================================================================== 代码高亮
@@ -76,12 +87,13 @@ function codeBlock(code, lang) {
     + `<pre><code class="lang-${esc(lang)}">${highlight(code, lang)}</code></pre></div>`;
 }
 
-export function md(src) {
+/** opts.image(src) → 图片地址或 null；opts.link(href) → 站内路径或 null（渲染成 data-open-path，由调用方处理点击） */
+export function md(src, opts = {}) {
   const lines = String(src ?? "").replace(/\r/g, "").split("\n");
   const out = [];
   let i = 0;
   const para = [];
-  const flush = () => { if (para.length) { out.push(`<p>${inline(para.join("\n")).replace(/\n/g, "<br>")}</p>`); para.length = 0; } };
+  const flush = () => { if (para.length) { out.push(`<p>${inline(para.join("\n"), opts).replace(/\n/g, "<br>")}</p>`); para.length = 0; } };
   while (i < lines.length) {
     const ln = lines[i];
     const fence = ln.match(/^\s*(`{3,})\s*([\w+#.-]*)/);
@@ -97,7 +109,7 @@ export function md(src) {
       continue;
     }
     const hd = ln.match(/^(#{1,4})\s+(.*)$/);
-    if (hd) { flush(); out.push(`<h${hd[1].length}>${inline(hd[2])}</h${hd[1].length}>`); i++; continue; }
+    if (hd) { flush(); out.push(`<h${hd[1].length}>${inline(hd[2], opts)}</h${hd[1].length}>`); i++; continue; }
     if (/^\s*\|.*\|\s*$/.test(ln) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
       flush();
       const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
@@ -105,8 +117,8 @@ export function md(src) {
       i += 2;
       const rows = [];
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
-      out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${rows
-        .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+      out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c, opts)}</th>`).join("")}</tr></thead><tbody>${rows
+        .map((r) => `<tr>${r.map((c) => `<td>${inline(c, opts)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
       continue;
     }
     const li = ln.match(/^\s*([-*]|\d+\.)\s+(.*)$/);
@@ -117,13 +129,13 @@ export function md(src) {
       while (i < lines.length) {
         const m = lines[i].match(/^\s*([-*]|\d+\.)\s+(.*)$/);
         if (!m) break;
-        items.push(`<li>${inline(m[2])}</li>`);
+        items.push(`<li>${inline(m[2], opts)}</li>`);
         i++;
       }
       out.push(`<${ordered ? "ol" : "ul"}>${items.join("")}</${ordered ? "ol" : "ul"}>`);
       continue;
     }
-    if (ln.startsWith(">")) { flush(); out.push(`<blockquote>${inline(ln.replace(/^>\s?/, ""))}</blockquote>`); i++; continue; }
+    if (ln.startsWith(">")) { flush(); out.push(`<blockquote>${inline(ln.replace(/^>\s?/, ""), opts)}</blockquote>`); i++; continue; }
     if (/^\s*(---|\*\*\*)\s*$/.test(ln)) { flush(); out.push("<hr>"); i++; continue; }
     if (!ln.trim()) { flush(); i++; continue; }
     para.push(ln);
