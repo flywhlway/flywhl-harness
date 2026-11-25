@@ -1,0 +1,4 @@
+# 预打包的第三方前端库：压缩过的生成物，diff 里只显示“二进制文件已变更”，审阅看 MANIFEST.json 的版本与哈希
+src/flywhl_harness/web/vendor/**/*.js -diff linguist-generated
+src/flywhl_harness/web/vendor/*.js -diff linguist-generated
+scripts/vendor/package-lock.json linguist-generated
