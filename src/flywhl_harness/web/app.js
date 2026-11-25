@@ -1,6 +1,7 @@
 // flywhl Agent 控制台入口：应用外壳、路由、侧边栏、全局快捷键与命令面板。
 // 页面只是事件流的一个消费者：会话视图订阅 SSE，列表页定时刷新，所有状态以服务端为准。
 // 多项目：#/p/<项目>/… 进入某个项目，旧的 #/s/<会话>、#/runs 等落在默认项目（-w 指定的目录）上。
+// 工作台（文件、编辑、预览）是 …/ide：每个项目的工作台常驻，切到别的页面只是隐藏。
 import { api, setScope } from "./lib/api.js";
 import { $, copyText, esc, fmt, h, isTyping, modKey, store } from "./lib/dom.js";
 import { icon } from "./lib/icons.js";
@@ -10,6 +11,7 @@ import { mountApprovals, mountRuns, mountTools } from "./views/pages.js";
 import { addProjectDialog, fetchProjects, manageProjects, openSwitcher, renderSwitcher } from "./views/projects.js";
 import { mountSession } from "./views/session.js";
 import { mountSettings } from "./views/settings.js";
+import { mountWorkbench } from "./ide/shell.js";
 
 const app = {
   info: null,
@@ -86,6 +88,7 @@ function approvalsHref() {
 function renderNav() {
   const r = currentRoute();
   const items = [
+    { href: app.link("/ide"), label: "工作台", icon: "folder", page: "ide" },
     { href: app.link("/runs"), label: "运行记录", icon: "activity", page: "runs" },
     { href: approvalsHref(), label: "审批", icon: "shieldCheck", page: "approvals", count: app.approvalsTotal },
     { href: app.link("/tools"), label: "工具", icon: "wrench", page: "tools" },
@@ -232,6 +235,10 @@ function currentRoute() {
   if (p.startsWith("/approvals")) return { pid, page: "approvals" };
   if (p.startsWith("/tools")) return { pid, page: "tools" };
   if (p.startsWith("/settings")) return { pid, page: "settings" };
+  if (p === "/ide" || p.startsWith("/ide?") || p.startsWith("/ide/")) {
+    const q = Object.fromEntries(new URLSearchParams(p.split("?")[1] || ""));
+    return { pid, page: "ide", query: q };
+  }
   return { pid, page: "new" };
 }
 
@@ -271,7 +278,8 @@ async function route() {
   }
   app.view?.dispose?.();
   const main = $("#main");
-  if (r.page === "session") app.view = mountSession(main, app, r.sid, state);
+  if (r.page === "ide") app.view = mountWorkbench(app, r.pid, r.query);
+  else if (r.page === "session") app.view = mountSession(main, app, r.sid, state);
   else if (r.page === "runs") app.view = mountRuns(main, app);
   else if (r.page === "approvals") app.view = mountApprovals(main, app);
   else if (r.page === "tools") app.view = mountTools(main, app);
@@ -292,12 +300,15 @@ function palette() {
       { group: "操作", label: "新建会话", icon: "compose", run: () => app.navigate(app.link("/")) },
       { group: "操作", label: "添加项目…", icon: "plus", keywords: "project add folder", run: () => addProjectDialog(app) },
       { group: "操作", label: "管理项目…", icon: "layers", keywords: "project manage trust", run: () => manageProjects(app) },
+      { group: "前往", label: "工作台", icon: "folder", keywords: "ide files editor workbench", run: () => app.navigate(app.link("/ide")) },
       { group: "前往", label: "运行记录", icon: "activity", keywords: "runs history", run: () => app.navigate(app.link("/runs")) },
       { group: "前往", label: "审批", icon: "shieldCheck", hint: app.approvalsTotal ? `${app.approvalsTotal} 个待处理` : "", keywords: "approvals", run: () => app.navigate(approvalsHref()) },
       { group: "前往", label: "工具", icon: "wrench", keywords: "tools", run: () => app.navigate(app.link("/tools")) },
       { group: "前往", label: "环境与安全", icon: "shield", keywords: "settings security config sandbox token", run: () => app.navigate(app.link("/settings")) },
       { group: "前往", label: app.showArchived ? "显示最近会话" : "显示已归档会话", icon: "archive", keywords: "archived", run: () => toggleArchived() },
     ];
+    if (v?.workbench) cmds.push(...v.commands());
+    else cmds.push({ group: "工作台", label: "按名字打开文件…", icon: "fileSearch", keywords: "quick open file", run: () => { app.navigate(app.link("/ide")); setTimeout(() => app.view?.workbench?.quick.open(), 50); } });
     if (v?.sid) {
       const s = app.sessions.find((x) => x.id === v.sid) || app.archived.find((x) => x.id === v.sid);
       cmds.push({ group: "当前会话", label: "显示或隐藏检查器", icon: "panel", hint: `${modKey} \\`, run: () => v.toggleInspector() });
@@ -318,7 +329,11 @@ function palette() {
 function shortcutsHelp() {
   const rows = [[`${modKey} K`, "打开命令面板"], ["/", "聚焦输入框"], ["Enter", "发送 / 插话"], ["Shift Enter", "换行"],
     ["↑ ↓", "输入框为空时翻阅发送过的任务"], ["A", "跳到第一个待审批操作（再按 Enter 批准）"],
-    [`${modKey} \\`, "显示或隐藏检查器"], [`${modKey} Enter`, "对话框中确认"], ["Esc", "关闭菜单、对话框与面板"]];
+    [`${modKey} \\`, "显示或隐藏检查器（工作台里：向右拆分编辑区）"], [`${modKey} Enter`, "对话框中确认"], ["Esc", "关闭菜单、对话框与面板"],
+    [`${modKey} ⇧ P`, "命令面板（同 ⌘K）"], [`${modKey} P`, "工作台：按名字打开文件，输入 :行号 跳到行"], [`${modKey} ⇧ F`, "工作台：在文件中搜索"],
+    [`${modKey} B`, "工作台：显示或收起侧面板"], [`${modKey} W / ⌥ W`, "工作台：关闭标签（浏览器占用 ⌘W 时用 ⌥W）"],
+    [`${modKey} ⇧ T / ⌥ ⇧ T`, "工作台：重新打开刚关闭的标签"], ["⌃ Tab / ⌥ ]", "工作台：按最近使用切换标签"],
+    ["F2", "文件树：重命名"], [`${modKey} ⌫`, "文件树：删除（可撤销）"], [`${modKey} Z`, "文件树：撤销删除"], ["Space / Enter", "文件树：预览 / 打开并固定"]];
   const body = h("div", { html: `<table class="table" style="font-size:var(--fs-sm)"><tbody>${rows.map(([k, d]) => `<tr><td style="width:40%">${k.split(" ").map((x) => `<span class="kbd">${esc(x)}</span>`).join(" ")}</td><td>${esc(d)}</td></tr>`).join("")}</tbody></table>` });
   dialog({ title: "键盘快捷键", iconName: "keyboard", body, confirmText: "知道了", hideCancel: true });
 }
@@ -337,7 +352,8 @@ function focusApproval() {
 function installShortcuts() {
   document.addEventListener("keydown", (e) => {
     const mod = e.metaKey || e.ctrlKey;
-    if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); }
+    if (app.view?.workbench?.onGlobalKey(e)) { e.preventDefault(); e.stopPropagation(); return; }
+    if (mod && (e.key.toLowerCase() === "k" || (e.shiftKey && e.key.toLowerCase() === "p"))) { e.preventDefault(); palette(); }
     else if (mod && e.key === "\\") { e.preventDefault(); app.view?.toggleInspector?.(); }
     else if (e.key === "/" && !isTyping(e) && !mod) { e.preventDefault(); app.view?.focusComposer?.(); }
     else if (e.key.toLowerCase() === "a" && !mod && !e.altKey && !e.shiftKey && !isTyping(e) && !$(".dialog-backdrop, .popover")) { e.preventDefault(); focusApproval(); }
