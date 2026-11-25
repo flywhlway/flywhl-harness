@@ -58,7 +58,7 @@ from ..policy.supply_chain import mcp_argv, mcp_base, referenced_files, unpinned
 from ..runtime.capabilities import clamp
 from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
-from .routes_files import events_router, files_router
+from .routes_files import events_router, files_router, session_files_router
 from .routes_projects import projects_info, projects_router
 from ..runtime.watch import FileEvents
 from ..runtime.state import TERMINAL, RunStatus
@@ -733,6 +733,8 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     app.include_router(files_router(default_harness), prefix="/api/fs")
     app.include_router(files_router(project_harness), prefix="/api/p/{pid}/fs")
     app.include_router(events_router(file_events), prefix="/api")
+    app.include_router(session_files_router(default_harness), prefix="/api")
+    app.include_router(session_files_router(project_harness), prefix="/api/p/{pid}")
 
     # ------------------------------------------------------------------ 静态资源
     @app.get("/")
