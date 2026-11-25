@@ -58,7 +58,9 @@ from ..policy.supply_chain import mcp_argv, mcp_base, referenced_files, unpinned
 from ..runtime.capabilities import clamp
 from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
+from .routes_files import events_router, files_router
 from .routes_projects import projects_info, projects_router
+from ..runtime.watch import FileEvents
 from ..runtime.state import TERMINAL, RunStatus
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -267,6 +269,7 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
     @r.get("/info")
     async def info(h: Harness = Depends(dep)) -> dict[str, Any]:
         mi = h.model_info
+        more = info_extra(h) if info_extra is not None else {}
         return {
             "version": __version__, "provider": h.provider.name, "model": h.model,
             "model_info": {"context_window": h.config.context.context_window or mi.context_window,
@@ -275,8 +278,8 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
             "workspace": str(h.workspace_root), "mode": h.config.permissions.mode,
             "tools": [{"name": t.name, "description": t.description, "effect": str(t.effect)} for t in h.tools],
             "budget": h.config.budget.__dict__, "worker_id": h.worker_id,
-            "capabilities": {"web": _web_info(h)},
-            **(info_extra(h) if info_extra is not None else {}),
+            **more,
+            "capabilities": {"web": _web_info(h), **more.get("capabilities", {})},
         }
 
     @r.get("/settings")
@@ -642,6 +645,7 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     if pool is not None and pool.default is not harness:
         raise ValueError("pool 的默认项目必须就是 harness")
     projects = pool or HarnessPool(harness, auto_recover=auto_recover)
+    file_events = FileEvents(projects)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -656,10 +660,12 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
         yield
         if loop_task:
             loop_task.cancel()
+        await file_events.aclose()   # 先停变更推送：watcher 不再盯着即将关闭的项目
         await projects.aclose()   # 按需打开的项目先关：同样在安全点暂停
         await harness.aclose()  # 活动 Run 在安全点暂停，重启后自动继续
 
     app = FastAPI(title="flywhl-harness", version=__version__, lifespan=lifespan)
+    app.state.projects, app.state.file_events = projects, file_events
     h = harness
 
     @app.middleware("http")
@@ -718,11 +724,15 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
             raise HTTPException(409, str(e)) from None
 
     def extra(x: Harness) -> dict[str, Any]:
-        return {"projects": projects_info(projects, x)}
+        return {"projects": projects_info(projects, x),
+                "capabilities": {"files": {"enabled": True, "watch": file_events.mode}}}
 
     app.include_router(_api_router(default_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api")
     app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api/p/{pid}")
     app.include_router(projects_router(projects), prefix="/api")
+    app.include_router(files_router(default_harness), prefix="/api/fs")
+    app.include_router(files_router(project_harness), prefix="/api/p/{pid}/fs")
+    app.include_router(events_router(file_events), prefix="/api")
 
     # ------------------------------------------------------------------ 静态资源
     @app.get("/")

@@ -97,6 +97,7 @@ def projects_router(pool: HarnessPool) -> APIRouter:
         if not body.confirm:
             raise HTTPException(400, "需要 confirm: true：确认这些文件是你自己或你信得过的人写的")
         record_workspace_trust(p.root)
+        pool.emit(pid, "trust")
         return pool.describe(p)
 
     @r.post("/projects/{pid}/trust-config")
@@ -111,6 +112,7 @@ def projects_router(pool: HarnessPool) -> APIRouter:
                 raise HTTPException(409, "digest 与启动时加载的配置不一致：请刷新后重新查看")
             record_trust(req)
             pool.default_config_trust = None
+            pool.emit(pid, "trust-config")
             return {**pool.describe(p), "restart_required": True}
         h = pool.opened(pid)
         if h is not None and pool.busy(h):
@@ -132,6 +134,7 @@ def projects_router(pool: HarnessPool) -> APIRouter:
                 raise HTTPException(409, str(e)) from None
             except ValueError as e:
                 raise HTTPException(409, f"已记下信任，但重新打开项目失败：{e}") from None
+        pool.emit(pid, "trust-config")
         return {**pool.describe(p), "restart_required": False}
 
     @r.get("/dirs")

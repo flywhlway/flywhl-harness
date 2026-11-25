@@ -381,6 +381,8 @@ class HarnessPool:
         self.default_config_trust = default_config_trust
         self._open: dict[str, _Open] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # 项目事件（open / close / trust / trust-config）的订阅者：控制台的变更推送把它们转给页面
+        self.listeners: list[Callable[[str, str], None]] = []
         now = time.time()
         root = default.workspace_root
         self._default_record = Project(self.default_id, root.name or str(root), str(root), now, now)
@@ -505,7 +507,13 @@ class HarnessPool:
         self._open[project.id] = entry
         self.registry.touch(project.id)
         self.refresh_guards()
+        self.emit(project.id, "open")
         return entry
+
+    def emit(self, pid: str, event: str) -> None:
+        for fn in list(self.listeners):
+            with contextlib.suppress(Exception):   # 订阅者出错不能影响项目本身的打开与关闭
+                fn(pid, event)
 
     @staticmethod
     def may_resume(h: Harness) -> bool:
@@ -553,6 +561,7 @@ class HarnessPool:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await entry.loop_task
         await entry.harness.aclose()
+        self.emit(pid, "close")
 
     async def reload(self, pid: str) -> Harness:
         """配置信任之后重建这个项目的 Harness。有活动 Run 时抛 ``ProjectBusy``。"""
