@@ -170,8 +170,11 @@ class Trash:
         return out
 
     def restore(self, tid: str, *, conflict: str, check: Callable[[str], tuple[str, Path]],
-                only: list[str] | None = None) -> list[dict[str, Any]]:
-        """按 manifest 放回原处。``check`` 是结构操作的路径校验（返回规范化路径和目标）；同名已存在时按 conflict 处理。"""
+                only: list[str] | None = None,
+                guard: Callable[[Path, Path, str], None] | None = None) -> list[dict[str, Any]]:
+        """按 manifest 放回原处。``check`` 是结构操作的路径校验（返回规范化路径和目标）；同名已存在时按 conflict 处理。
+
+        ``guard(src, dest, label)`` 在换名恢复时核对目录里的凭证文件到了新名字下仍受保护（不通过就抛错，条目留在回收站）。"""
         if conflict not in ("rename", "fail"):
             raise TrashError(400, "invalid", 'conflict 只能是 "rename" 或 "fail"')
         base = self._entry_dir(tid)
@@ -191,6 +194,8 @@ class Trash:
                     if conflict == "fail":
                         raise TrashError(409, "exists", f"{rel} 已存在")
                     dest = free_name(dest)
+                    if guard is not None:
+                        guard(src, dest, rel)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 move(src, dest, limit=self.exdev_limit, rename=self.rename)
                 results.append({"path": orig, "ok": True, "to": dest.relative_to(self.root).as_posix()})

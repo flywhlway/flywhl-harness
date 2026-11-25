@@ -238,6 +238,63 @@ def _app(tmp_path: Path):
     return h, pool, create_app(h, auto_recover=False, pool=pool), ws
 
 
+async def test_renaming_or_copying_a_dir_cannot_strip_credential_protection(proj):
+    """拒绝清单按路径匹配：整目录换名后，里面的凭证文件不能因此变得可读。"""
+    (proj / ".aws").mkdir()
+    (proj / ".aws" / "credentials").write_text("[default]")
+    (proj / "etc").mkdir()
+    (proj / "etc" / "shadow").write_text("root:*")
+    (proj / "dest").mkdir()
+    svc = _svc(proj)
+    for path, to in ((".aws", "aws"), ("etc", "e")):
+        with pytest.raises(FileError) as e:
+            await svc.rename(path, to)
+        assert e.value.code == "sensitive_inside" and (proj / path).is_dir()
+    with pytest.raises(FileError) as e:
+        await svc._copy_one(".aws", ".aws", overwrite=False)   # 同目录复制会起名 “.aws copy”
+    assert e.value.code == "sensitive_inside" and not (proj / ".aws copy").exists()
+    out = await svc.move([".aws"], "dest")   # 换个上级目录、名字不变：仍受保护，放行
+    assert out["ok"] and svc._sensitive("dest/.aws/credentials") == "deny"
+    with pytest.raises(FileError):
+        svc.read("dest/.aws/credentials")
+    (proj / "tests").mkdir()
+    (proj / "tests" / "id_rsa_fixture").write_text("x")
+    assert (await svc.rename("tests", "t2"))["ok"]   # 文件名本身命中：换目录名不影响
+
+
+async def test_restore_with_rename_keeps_credentials_protected(proj):
+    (proj / ".config" / "gcloud").mkdir(parents=True)
+    (proj / ".config" / "gcloud" / "token.json").write_text("{}")
+    svc = _svc(proj)
+    tid = (await svc.delete([".config"]))["trash_id"]
+    (proj / ".config").mkdir()
+    res = await svc.trash_restore(tid, conflict="rename")   # 会恢复成 “.config (restored)/gcloud/…”
+    assert not res["ok"] and res["results"][0]["code"] == "sensitive_inside"
+    assert not (proj / ".config (restored)").exists() and svc.trash_list()["entries"][0]["id"] == tid
+    os.rmdir(proj / ".config")
+    assert (await svc.trash_restore(tid))["ok"] and (proj / ".config" / "gcloud" / "token.json").exists()
+
+
+async def test_subtree_guard_fails_closed_past_the_limit(proj, monkeypatch):
+    monkeypatch.setattr("flywhl_harness.runtime.files.GUARD_LIMIT", 3)
+    (proj / "big").mkdir()
+    for i in range(5):
+        (proj / "big" / f"f{i}").write_text("")
+    with pytest.raises(FileError) as e:
+        await _svc(proj).rename("big", "big2")
+    assert e.value.status == 413 and (proj / "big").is_dir()
+
+
+async def test_copy_overwrite_checks_before_touching_the_target(proj):
+    (proj / "a").mkdir()
+    (proj / "a" / "a").mkdir()
+    (proj / "a" / "a" / "keep.txt").write_text("k")
+    svc = _svc(proj)
+    with pytest.raises(FileError):
+        await svc._copy_one("a", "a/a", overwrite=True)   # 复制进自己里面：拒绝，且不能先把已有目标挪进回收站
+    assert (proj / "a" / "a" / "keep.txt").read_text() == "k" and svc.trash_list()["entries"] == []
+
+
 async def test_upload_limits_over_http(tmp_path):
     h, pool, app, ws = _app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:

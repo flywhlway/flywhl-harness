@@ -94,6 +94,38 @@ def _worse(a: str | None, b: str | None) -> str | None:
     return "deny" if "deny" in (a, b) else "ask" if "ask" in (a, b) else None
 
 
+def _denied(p: Path) -> bool:
+    """凭证档：按文件判，也按目录判（``.aws/`` 本身命中 ``*/.aws/*``）。"""
+    s = str(p)
+    return sensitivity_fast(s) == "deny" or sensitivity_fast(s + "/") == "deny"
+
+
+GUARD_LIMIT = 200_000   # 整体移动 / 复制目录前逐项核对的条目上限：超过就拒绝（宁可让人去终端里做）
+
+
+def guard_subtree(src: Path, dst: Path, label: str) -> None:
+    """整体移动、复制或换名恢复一个目录之前：里面命中凭证档的条目，到了新位置必须仍然命中。
+
+    拒绝清单按路径匹配，把 ``.aws`` 改成 ``aws``、把 ``etc`` 改成 ``e``，里面的 ``credentials``、``shadow``
+    就不再受保护，可以经读接口拿走。新位置仍命中的（``tests/id_rsa_fixture`` 换个目录名）照常放行。
+    不跟随软链接：链接指向的内容读的时候按解析后的路径再判。"""
+    if src.is_symlink() or not src.is_dir():
+        return
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(src):
+        for name in (*dirnames, *filenames):
+            seen += 1
+            if seen > GUARD_LIMIT:
+                raise FileError(413, "too_many_to_check",
+                                f"{label} 里的条目超过 {GUARD_LIMIT} 个，无法逐个确认没有凭证文件，请在终端里操作")
+            p = Path(dirpath) / name
+            if _denied(p) and not _denied(dst / p.relative_to(src)):
+                inner = p.relative_to(src).as_posix()
+                raise FileError(403, "sensitive_inside",
+                                f"{label} 里的 {inner} 是凭证位置，换到新位置后就不再受保护，不能整体移动或复制",
+                                level="deny")
+
+
 def norm_rel(path: str | None) -> str:
     """规范化成相对根、``/`` 分隔的路径（根本身是 ``""``）。只做字面处理，不碰文件系统。"""
     if path is None:
@@ -780,6 +812,8 @@ class FileService:
         if src.is_dir() and not src.is_symlink() and (dst_rel + "/").startswith(rel + "/"):
             raise FileError(400, "invalid", "不能把目录移到它自己里面")
         case_only = dst_rel.lower() == rel.lower() and self._same(src, dst)
+        if not case_only:   # 只改大小写不影响判定（匹配不区分大小写）
+            await asyncio.to_thread(guard_subtree, src, dst, rel)
         async with self._lock(rel):
             trashed = None
             if os.path.lexists(dst) and not case_only:
@@ -847,20 +881,19 @@ class FileService:
             raise FileError(404, "not_found", f"{rel} 不存在")
         if self._sensitive(rel, src.resolve()) == "deny":
             raise FileError(403, "sensitive", f"{rel} 是凭证位置，不能复制", level="deny")
-        if os.path.lexists(dst):
-            if dst.parent == src.parent:   # 复制到同一个目录：自动起名 “a copy.txt”
-                dst = _copy_name(dst)
-                dst_rel = self.rel_of(dst.parent) or ""
-                dst_rel = f"{dst_rel}/{dst.name}" if dst_rel else dst.name
-            elif not overwrite:
-                raise FileError(409, "exists", f"{dst_rel} 已存在")
-            else:
-                tid, res = await asyncio.to_thread(self.trash.put, [(dst_rel, dst)])
-                if not res[0]["ok"]:
-                    raise FileError(409, res[0]["code"], res[0]["detail"])
-
+        if os.path.lexists(dst) and dst.parent == src.parent:   # 复制到同一个目录：自动起名 “a copy.txt”
+            dst = _copy_name(dst)
+            dst_rel = self.rel_of(dst.parent) or ""
+            dst_rel = f"{dst_rel}/{dst.name}" if dst_rel else dst.name
         if src.is_dir() and not src.is_symlink() and (dst_rel + "/").startswith(rel + "/"):
             raise FileError(400, "invalid", "不能把目录复制到它自己里面")
+        await asyncio.to_thread(guard_subtree, src, dst, rel)
+        if os.path.lexists(dst):   # 校验都过了才动已有的目标
+            if not overwrite:
+                raise FileError(409, "exists", f"{dst_rel} 已存在")
+            tid, res = await asyncio.to_thread(self.trash.put, [(dst_rel, dst)])
+            if not res[0]["ok"]:
+                raise FileError(409, res[0]["code"], res[0]["detail"])
 
         def ignore(dirpath: str, names: list[str]) -> list[str]:
             base = self.rel_of(Path(dirpath).resolve()) or ""
@@ -919,7 +952,7 @@ class FileService:
 
     async def trash_restore(self, tid: str, *, conflict: str = "fail", items: list[str] | None = None) -> dict:
         res = await asyncio.to_thread(self._trash_call, self.trash.restore, tid, conflict=conflict,
-                                      check=self.resolve_struct, only=items)
+                                      check=self.resolve_struct, only=items, guard=guard_subtree)
         self._changed([(r["to"], "added") for r in res if r.get("ok")])
         return {"trash_id": tid, "results": res, "ok": all(r["ok"] for r in res)}
 
