@@ -59,6 +59,9 @@ export function mountWorkbench(app, pid, query = {}) {
 
 export const workbenchOf = (pid) => instances.get(pid) || null;
 
+/** Ctrl+` / Ctrl+⇧+`：看物理键位；没有 code 的合成事件（自动化、部分输入法）退回看字符 */
+export const isBackquote = (e) => e.code === "Backquote" || e.key === "`" || (e.shiftKey && e.key === "~");
+
 export class Workbench {
   constructor(app, pid, { root, name, files }) {
     this.app = app;
@@ -154,6 +157,10 @@ export class Workbench {
     this.unstatus = onStatus((s) => { this.watchMode = s.mode; this.connected = s.connected; this.renderStatus(); });
     // 先列出根目录再恢复标签：预览要靠文件树的条目判断敏感文件，省掉不必要的请求
     this.tree.start().catch((e) => toast(e.message, { tone: "danger", title: "无法列出项目文件" })).finally(() => this.editors.restore());
+    // 上次开着的底部 / 右侧面板（刷新页面后终端接着显示）：只挂载，不抢焦点
+    const L = this.state.get("layout");
+    if (L.bottomOpen && PANELS.bottom.has(L.bottomPanel)) this.openPanel("bottom", L.bottomPanel, { focus: false });
+    if (L.rightOpen && PANELS.right.has(L.rightPanel)) this.openPanel("right", L.rightPanel, { focus: false });
   }
 
   renderActivity() {
@@ -333,6 +340,13 @@ export class Workbench {
     api.openAt?.(cwd);
   }
 
+  /** Ctrl+⇧+`：新开一个终端 */
+  newTerminal() {
+    const api = this.openPanel("bottom", "terminal");
+    if (!api) { toast("终端没有启用"); return; }
+    api.newTerminal?.();
+  }
+
   // ------------------------------------------------------------------ 文件
   open(path, opts = {}) {
     if (!path) return null;
@@ -392,7 +406,7 @@ export class Workbench {
     if (e.ctrlKey && e.key === "Tab") { this.editors.cycle(e.shiftKey ? -1 : 1); return true; }
     if (e.altKey && !mod && (e.code === "BracketRight" || e.code === "BracketLeft")) { this.editors.cycle(e.code === "BracketRight" ? 1 : -1); return true; }
     if (mod && (e.key === "1" || e.key === "2")) { this.editors.focusGroup(+e.key - 1); return true; }
-    if (e.ctrlKey && !e.metaKey && e.code === "Backquote") { this.togglePanel("bottom", e.shiftKey ? "terminal" : null); return true; }
+    if (e.ctrlKey && !e.metaKey && isBackquote(e)) { if (e.shiftKey) this.newTerminal(); else this.togglePanel("bottom", null); return true; }
     return false;
   }
 

@@ -12,6 +12,7 @@ import { addProjectDialog, fetchProjects, manageProjects, openSwitcher, renderSw
 import { mountSession } from "./views/session.js";
 import { mountSettings } from "./views/settings.js";
 import { mountWorkbench } from "./ide/shell.js";
+import { registerTerminal } from "./ide/terminal.js";
 
 const app = {
   info: null,
@@ -384,6 +385,7 @@ async function boot() {
   }
   for (const t of app.info.tools) app.toolFx[t.name] = t.effect;
   app.defaultPid = app.pid = app.info.projects?.default || null;
+  if (app.info.capabilities?.terminal?.enabled) registerTerminal();   // 关着时右键菜单里的“在终端中打开”显示为不可用
   renderFoot();
   renderSwitcher(app);
   await Promise.all([loadSessions(), loadApprovals()]);
