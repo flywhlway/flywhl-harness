@@ -173,6 +173,32 @@ def _same_origin(origin: str, host: str) -> bool:
         return False
 
 
+CLOSING = object()
+
+
+async def next_or_closing(q: asyncio.Queue, closing: asyncio.Event, timeout: float) -> Any:
+    """队列里的下一条；服务开始关停时返回 ``CLOSING``；超时抛 ``asyncio.TimeoutError``。
+
+    推送流（SSE）永远不会自己结束，uvicorn 的优雅关停又要等所有连接断开（Python 3.12 起强制退出也一样等）：
+    不在关停开始时主动收尾，服务就退不出来，lifespan 里的收尾（暂停运行、挂断终端）也不会执行。"""
+    if closing.is_set():
+        return CLOSING
+    if not q.empty():   # 快路径：事件密集时不为每条消息建任务
+        return q.get_nowait()
+    get, stop = asyncio.ensure_future(q.get()), asyncio.ensure_future(closing.wait())
+    try:
+        done, _ = await asyncio.wait({get, stop}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in (get, stop):
+            if not t.done():
+                t.cancel()
+    if get in done:
+        return get.result()
+    if stop in done:
+        return CLOSING
+    raise asyncio.TimeoutError
+
+
 def _run_dict(h: Harness, rid: str) -> dict[str, Any]:
     r = h.store.get_run(rid)
     if r is None:
@@ -261,10 +287,13 @@ def _web_settings(h: Harness) -> dict[str, Any] | None:
 
 
 def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
-                info_extra: Callable[[Harness], dict[str, Any]] | None = None) -> APIRouter:
+                info_extra: Callable[[Harness], dict[str, Any]] | None = None,
+                closing: asyncio.Event | None = None) -> APIRouter:
     """会话、运行、审批、快照等接口。同一份路由挂两次：``/api``（默认项目）与 ``/api/p/{pid}``（按项目），
-    ``dep`` 决定这次请求落在哪个 Harness 上。``info_extra`` 给 ``/info`` 追加字段（项目概况）。"""
+    ``dep`` 决定这次请求落在哪个 Harness 上。``info_extra`` 给 ``/info`` 追加字段（项目概况）。
+    ``closing`` 在服务开始关停时置位，推送流据此收尾。"""
     r = APIRouter()
+    closing = closing or asyncio.Event()
 
     # ------------------------------------------------------------------ 信息
     @r.get("/info")
@@ -595,12 +624,14 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
             try:
                 while True:
                     try:
-                        ev = await asyncio.wait_for(q.get(), 15)
+                        ev = await next_or_closing(q, closing, 15)
                     except asyncio.TimeoutError:
                         if await request.is_disconnected():
                             break
                         yield ": ping\n\n"
                         continue
+                    if ev is CLOSING:   # 服务在关停：结束这条流，浏览器稍后自动重连
+                        break
                     if ev is None:
                         yield "event: stream_end\ndata: {}\n\n"
                         break
@@ -673,6 +704,14 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
 
     app = FastAPI(title="flywhl-harness", version=__version__, lifespan=lifespan)
     app.state.projects, app.state.file_events, app.state.terminals = projects, file_events, terminals
+    closing = asyncio.Event()
+
+    def begin_shutdown() -> None:
+        """服务开始关停（uvicorn 停止接受新连接之前）：让推送流收尾，优雅关停才等得到所有连接断开"""
+        closing.set()
+        file_events.end_streams()
+
+    app.state.begin_shutdown = begin_shutdown
     h = harness
     # WebSocket 握手不经过下面的 HTTP 中间件：单独校验 Host、Origin 与令牌
     app.add_middleware(WebSocketGuard, hosts=hosts, token=token, cookie_name=TOKEN_COOKIE)
@@ -737,8 +776,9 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
         return {"projects": projects_info(projects, x),
                 "capabilities": {"files": {"enabled": True, "watch": file_events.mode}, "terminal": term}}
 
-    app.include_router(_api_router(default_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api")
-    app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api/p/{pid}")
+    app.include_router(_api_router(default_harness, token=token, hosts=hosts, info_extra=extra, closing=closing), prefix="/api")
+    app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra, closing=closing),
+                       prefix="/api/p/{pid}")
     app.include_router(projects_router(projects), prefix="/api")
     app.include_router(files_router(default_harness), prefix="/api/fs")
     app.include_router(files_router(project_harness), prefix="/api/p/{pid}/fs")

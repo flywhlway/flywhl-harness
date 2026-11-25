@@ -237,7 +237,7 @@ async def server(iso):
     pytest.importorskip("websockets")
     import uvicorn
 
-    from flywhl_harness.cli import _ws_options
+    from flywhl_harness.cli import _ws_options, console_server
     from flywhl_harness.runtime.projects import HarnessPool, ServeOverrides, project_id
     from flywhl_harness.server.app import create_app
 
@@ -245,13 +245,13 @@ async def server(iso):
     pool = HarnessPool(h, overrides=ServeOverrides(provider="mock"), auto_recover=False)
     mgr = TerminalManager(shell=["/bin/sh"], env=iso.env)
     app = create_app(h, auto_recover=False, token=TOKEN, pool=pool, terminals=mgr)
-    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on", **_ws_options()))
+    srv = console_server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on", **_ws_options()))
     task = asyncio.create_task(srv.serve())
     await wait_for(lambda: srv.started)
     port = srv.servers[0].sockets[0].getsockname()[1]
     base = f"127.0.0.1:{port}"
     async with httpx.AsyncClient(base_url=f"http://{base}", headers={"Authorization": f"Bearer {TOKEN}"}) as c:
-        yield SimpleNamespace(c=c, base=base, pid=project_id(h.workspace_root), mgr=mgr)
+        yield SimpleNamespace(c=c, base=base, pid=project_id(h.workspace_root), mgr=mgr, srv=srv, task=task)
     srv.should_exit = True
     await task
 
@@ -315,3 +315,28 @@ async def test_websocket_end_to_end(server, iso):
     assert (await server.c.delete(f"/api/p/{server.pid}/terms/{tid}")).json() == {"ok": True}
     assert (await server.c.get(f"/api/p/{server.pid}/terms")).json() == []
     assert (await server.c.post(f"/api/p/{server.pid}/terms", json={"cwd": ".."})).status_code == 400
+
+
+async def test_shutdown_with_the_console_open_still_hangs_up_terminals(server):
+    """页面开着（文件变更推送和终端 WebSocket 都连着）时停服务：很快退出，lifespan 收尾照常执行，终端进程组都挂断。
+    推送流不会自己结束，而 uvicorn 的优雅关停要等所有连接断开：不主动收尾的话服务退不出来，终端也没人挂断。"""
+    from websockets.asyncio.client import connect
+
+    tid = (await server.c.post(f"/api/p/{server.pid}/terms", json={})).json()["tid"]
+    t = server.mgr.get(server.pid, tid)
+    url = f"ws://{server.base}/api/p/{server.pid}/terms/{tid}/ws"
+    loop = asyncio.get_running_loop()
+    async with server.c.stream("GET", "/api/events", params={"client": "shutdown-probe-1"}) as sse:
+        got, chunks = "", sse.aiter_text()
+        while "hello" not in got:
+            got += await anext(chunks)
+        ws = await connect(url, origin=f"http://{server.base}", additional_headers={"Cookie": f"flywhl_token={TOKEN}"})
+        assert json.loads(await ws.recv())["type"] == "hello"
+        t0 = loop.time()
+        server.srv.should_exit = True
+        await asyncio.wait_for(asyncio.shield(server.task), 8)
+        assert loop.time() - t0 < 5
+        with contextlib.suppress(Exception):
+            await ws.close()
+    assert t.closed and not t.alive and group_gone(t.proc.pid)
+    assert server.mgr.terms == {}

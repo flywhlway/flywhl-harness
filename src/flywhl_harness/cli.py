@@ -385,9 +385,29 @@ async def cmd_serve(args: argparse.Namespace) -> int:
         print(_c("yellow", term.warning))
     elif want_terminal and not term.enabled:
         print(_c("yellow", f"集成终端没有打开：{term.reason}"))
-    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", **_ws_options()))
+    server = console_server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", **_ws_options()))
     await server.serve()
     return 0
+
+
+def console_server(config: Any) -> Any:
+    """控制台用的 uvicorn 服务：关停一开始先让应用的推送流收尾。
+
+    SSE 推送不会自己结束，而 uvicorn 的优雅关停要等所有连接断开（Python 3.12 起连强制退出也在 ``wait_closed`` 里等），
+    页面开着时 Ctrl+C 就退不出来，lifespan 里的收尾（运行在安全点暂停、终端挂断）也不会执行。
+    10 秒的优雅关停超时兜底：还有别的长请求时取消掉，照样执行收尾。"""
+    import uvicorn
+
+    class ConsoleServer(uvicorn.Server):
+        async def shutdown(self, sockets: Any = None) -> None:
+            begin = getattr(self.config.app, "state", None) and getattr(self.config.app.state, "begin_shutdown", None)
+            if begin:
+                begin()
+            await super().shutdown(sockets=sockets)
+
+    if config.timeout_graceful_shutdown is None:
+        config.timeout_graceful_shutdown = 10
+    return ConsoleServer(config)
 
 
 def _ws_options() -> dict[str, Any]:

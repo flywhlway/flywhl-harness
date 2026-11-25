@@ -346,14 +346,18 @@ class FileEvents:
         for c in self.clients.values():
             c.put({"type": "project", "pid": pid, "event": event})
 
+    def end_streams(self) -> None:
+        """让所有推送流结束（服务开始关停时）：浏览器之后会自己重连"""
+        for c in self.clients.values():
+            if c.connected:
+                c.put(_CLOSE)
+
     async def aclose(self) -> None:
         if self._reaper is not None:
             self._reaper.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._reaper
-        for c in self.clients.values():
-            if c.connected:
-                c.put(_CLOSE)
+        self.end_streams()
         for w in list(self.watchers.values()):
             await w.stop()
         self.watchers.clear()
