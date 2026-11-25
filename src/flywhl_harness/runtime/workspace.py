@@ -218,6 +218,44 @@ class ShadowGit:
                 return self._git("diff", "--cached", sha, check=False)
             return await asyncio.to_thread(run)
 
+    def _show_sync(self, sha: str, path: str) -> bytes | None:
+        """快照里某个文件的原始字节；快照里没有这个文件时返回 None。path 是相对工作区根、``/`` 分隔的路径。"""
+        self._commit(sha)
+        if not (self.git_dir / "HEAD").exists():
+            return None
+        from ..tools.shell import _clean_env
+
+        env = {**_clean_env(True), "GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.work_tree),
+               "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        # 字节原样取出（不经文本解码）：CRLF、BOM、非 UTF-8 内容都要保住
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+                            "cat-file", "blob", f"{sha}:{path}"],
+                           cwd=self.work_tree, env=env, capture_output=True, timeout=60)
+        return r.stdout if r.returncode == 0 else None
+
+    async def show(self, sha: str, path: str) -> bytes | None:
+        """读快照 sha 里的一个文件（控制台的“读快照版本”和单文件对比用）。git 不可用时返回 None。"""
+        if not self.enabled:
+            return None
+        async with self._lock:
+            return await asyncio.to_thread(self._show_sync, sha, path)
+
+    async def diff_file(self, sha: str, path: str, current: bytes | None) -> str:
+        """单个文件：快照 sha 里的版本与 current（当前内容，None 表示已删除）的 unified diff。
+        不像 ``diff`` 那样先 ``git add -A`` 整个工作区：控制台频繁打开对比标签，大仓库扛不住。"""
+        import difflib
+
+        old = await self.show(sha, path)
+        if old is None and current is None:
+            return ""
+        if b"\0" in (old or b"")[:8192] or b"\0" in (current or b"")[:8192]:
+            return f"二进制文件 a/{path} 与 b/{path} 不同\n" if old != current else ""
+        a = (old or b"").decode("utf-8", "replace").splitlines(keepends=True)
+        b = (current or b"").decode("utf-8", "replace").splitlines(keepends=True)
+        lines = difflib.unified_diff(a, b, "/dev/null" if old is None else f"a/{path}",
+                                     "/dev/null" if current is None else f"b/{path}")
+        return "".join(x if x.endswith("\n") else x + "\n\\ No newline at end of file\n" for x in lines)
+
     async def restore(self, sha: str) -> list[str]:
         """把工作区回滚到快照 sha：恢复被修改/删除的文件，删除快照之后新增的文件。返回受影响文件。"""
         async with self._lock:

@@ -342,9 +342,14 @@ class Harness:
         return self.config.trust_workspace or is_workspace_trusted(workspace)
 
     def workspace(self, session: SessionRecord) -> Workspace:
-        if session.workspace not in self._workspaces:
-            self._workspaces[session.workspace] = Workspace(session.workspace, self.data_dir, snapshots=self.config.snapshots)
-        return self._workspaces[session.workspace]
+        return self.workspace_at(session.workspace)
+
+    def workspace_at(self, path: str | Path) -> Workspace:
+        """按路径取缓存里的 Workspace。控制台的文件服务也走这里：和 agent 用同一个实例，才共用影子仓库的锁，快照不会互相踩。"""
+        key = str(Path(path).expanduser().resolve())
+        if key not in self._workspaces:
+            self._workspaces[key] = Workspace(key, self.data_dir, snapshots=self.config.snapshots)
+        return self._workspaces[key]
 
     def log(self, session_id: str) -> SessionLog:
         return SessionLog(self.store, session_id)

@@ -46,6 +46,17 @@ async def grep_text(pattern: str, text: str, *, flags: int = 0, cap: int = 50, t
                        "line_chars": LINE_CHARS}, timeout)
 
 
+async def grep_paths(pattern: str, flags: int, root: str, paths: list[str], *, cap: int, withhold: Iterable[str],
+                     timeout: float | None = None) -> dict:
+    """在 root 下逐个搜索给定的相对路径（控制台的全局搜索：候选文件由调用方按忽略规则和敏感档筛好）。
+    返回 ``{"hits": [[路径, 行号, 片段, 片段起点列, [[起, 止], ...]], ...], "scanned": 扫描文件数, "capped": 是否到了上限}``，
+    起止是匹配在片段里的位置，供界面高亮（Python 与 JS 的正则语法不同，不能让前端自己再匹配一遍）。
+    候选（含路径中间的软链接目录）要指向 root 之内、且真实路径不落在 ``withhold`` 清单里才读：链接可能指向项目外或凭证位置。"""
+    return await _run({"op": "paths", "pattern": pattern, "flags": flags, "root": os.path.realpath(root), "paths": paths,
+                       "cap": cap, "withhold": list(withhold), "max_bytes": MAX_FILE_BYTES, "line_chars": LINE_CHARS},
+                      timeout)
+
+
 async def _run(request: dict[str, Any], timeout: float | None) -> dict:
     seconds = TIMEOUT if timeout is None else timeout
     proc = await asyncio.create_subprocess_exec(
@@ -105,6 +116,38 @@ def _search_files(req: dict, rx: re.Pattern) -> dict:
     return {"hits": hits, "scanned": scanned, "withheld": withheld}
 
 
+def _search_paths(req: dict, rx: re.Pattern) -> dict:
+    hits: list[list] = []
+    scanned = 0
+    cap, limit, width = req["cap"], req["max_bytes"], req["line_chars"]
+    root = req["root"]
+    for rel in req["paths"]:
+        full = os.path.join(root, rel)
+        real = os.path.realpath(full)   # 每个候选都按真实路径核对：软链接（包括路径中间的软链接目录）可能指向项目外
+        if real != full and (not real.startswith(root + os.sep)
+                             or any(fnmatch.fnmatchcase(real.lower(), g) for g in req["withhold"])):
+            continue
+        try:
+            with open(real, "rb") as f:
+                data = f.read(limit + 1)
+        except OSError:
+            continue
+        if len(data) > limit or b"\x00" in data[:8192]:
+            continue
+        scanned += 1
+        for i, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+            spans = [m.span() for _, m in zip(range(20), rx.finditer(line)) if m.end() > m.start()]
+            if not spans:
+                continue
+            start = max(0, spans[0][0] - width // 3) if spans[0][1] > width else 0   # 匹配落在长行后部：片段从匹配前一点开始
+            piece = line[start:start + width]
+            hits.append([rel, i, piece, start, [[a - start, min(b, start + width) - start] for a, b in spans
+                                                if a < start + width]])
+            if len(hits) >= cap:
+                return {"hits": hits, "scanned": scanned, "capped": True}
+    return {"hits": hits, "scanned": scanned, "capped": False}
+
+
 def _search_text(req: dict, rx: re.Pattern) -> dict:
     hits: list[list] = []
     total = 0
@@ -119,7 +162,8 @@ def _search_text(req: dict, rx: re.Pattern) -> dict:
 def _main() -> None:
     req = json.loads(sys.stdin.buffer.read())
     rx = re.compile(req["pattern"], req["flags"])
-    result = _search_files(req, rx) if req["op"] == "files" else _search_text(req, rx)
+    op = req["op"]
+    result = _search_files(req, rx) if op == "files" else _search_paths(req, rx) if op == "paths" else _search_text(req, rx)
     sys.stdout.write(json.dumps(result, ensure_ascii=False))
 
 
