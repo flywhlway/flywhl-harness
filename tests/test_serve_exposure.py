@@ -256,6 +256,7 @@ def test_console_hosts_and_url():
     ("0.0.0.0", {"expose": True, "token": "x" * 15}, "16"),
     ("0.0.0.0", {"expose": True, "token": ""}, "16"),
     ("127.0.0.1", {"allow_hosts": ["*"]}, "--allow-host"),
+    ("127.0.0.1", {"no_token": True, "terminal": True}, "--terminal"),   # 没有令牌时不能开宿主 shell
 ])
 def test_serve_refusal(host, kw, needle):
     args = {"expose": False, "no_token": False, "token": None, "allow_hosts": [], **kw}

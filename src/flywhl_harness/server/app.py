@@ -60,6 +60,7 @@ from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
 from .routes_files import events_router, files_router, session_files_router
 from .routes_projects import projects_info, projects_router
+from .ws_guard import WebSocketGuard
 from ..runtime.watch import FileEvents
 from ..runtime.state import TERMINAL, RunStatus
 
@@ -634,8 +635,12 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
 
 
 def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None = None,
-               allowed_hosts: Iterable[str] = (), pool: HarnessPool | None = None) -> FastAPI:
+               allowed_hosts: Iterable[str] = (), pool: HarnessPool | None = None,
+               terminals: Any = None, terminal_off: str = "没有启用集成终端") -> FastAPI:
     """``allowed_hosts`` 追加到回环地址之外的可信主机名，不接受 ``"*"``。
+
+    ``terminals`` 是 ``runtime.terminal.TerminalManager``：给了才挂终端接口，``terminal_off`` 是没给时界面上显示的原因。
+    开不开由 ``exposure.terminal_policy`` 决定（命令行负责），这里默认关。
 
     ``harness`` 是默认项目，接口挂在 ``/api``；其余项目由 ``pool`` 按需打开，接口挂在 ``/api/p/{pid}``。
     不给 ``pool`` 时只服务默认项目（``/api/p/<默认项目>`` 也能用）：池里没有命令行覆盖项，不能替别的项目套用。"""
@@ -661,12 +666,16 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
         if loop_task:
             loop_task.cancel()
         await file_events.aclose()   # 先停变更推送：watcher 不再盯着即将关闭的项目
+        if terminals is not None:
+            await terminals.aclose()   # 终端进程组先 SIGHUP，3 秒后 SIGKILL
         await projects.aclose()   # 按需打开的项目先关：同样在安全点暂停
         await harness.aclose()  # 活动 Run 在安全点暂停，重启后自动继续
 
     app = FastAPI(title="flywhl-harness", version=__version__, lifespan=lifespan)
-    app.state.projects, app.state.file_events = projects, file_events
+    app.state.projects, app.state.file_events, app.state.terminals = projects, file_events, terminals
     h = harness
+    # WebSocket 握手不经过下面的 HTTP 中间件：单独校验 Host、Origin 与令牌
+    app.add_middleware(WebSocketGuard, hosts=hosts, token=token, cookie_name=TOKEN_COOKIE)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -724,8 +733,9 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
             raise HTTPException(409, str(e)) from None
 
     def extra(x: Harness) -> dict[str, Any]:
+        term = {"enabled": True} if terminals is not None else {"enabled": False, "reason": terminal_off}
         return {"projects": projects_info(projects, x),
-                "capabilities": {"files": {"enabled": True, "watch": file_events.mode}}}
+                "capabilities": {"files": {"enabled": True, "watch": file_events.mode}, "terminal": term}}
 
     app.include_router(_api_router(default_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api")
     app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra), prefix="/api/p/{pid}")
@@ -735,6 +745,10 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     app.include_router(events_router(file_events), prefix="/api")
     app.include_router(session_files_router(default_harness), prefix="/api")
     app.include_router(session_files_router(project_harness), prefix="/api/p/{pid}")
+    if terminals is not None:
+        from .routes_terminal import terminal_router
+
+        app.include_router(terminal_router(project_harness, terminals), prefix="/api/p/{pid}")
 
     # ------------------------------------------------------------------ 静态资源
     @app.get("/")
