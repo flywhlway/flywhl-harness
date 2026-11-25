@@ -36,8 +36,9 @@ FLAG = "FLYWHL_TEST_SANDBOX"
 COVERAGE = "FLYWHL_COVERAGE"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 NO_TESTS = 5   # pytest 的退出码：没有收集到用例
+# /dev/ptmx：集成终端的测试要开伪终端（openpty 以读写方式打开它，从端 /dev/ttys* 已在 ^/dev/tty 里）
 _DEVICES = ('(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/dtracehelper")',
-            '(regex #"^/dev/fd/")', '(regex #"^/dev/tty")')
+            '(regex #"^/dev/fd/")', '(regex #"^/dev/tty")', '(literal "/dev/ptmx")')
 
 
 def real_home() -> str:
