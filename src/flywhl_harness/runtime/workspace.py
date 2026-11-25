@@ -138,6 +138,7 @@ class ShadowGit:
         self.git_dir = git_dir
         self.enabled = shutil.which("git") is not None
         self._lock = asyncio.Lock()
+        self.taken = 0   # 成功打过的快照数：控制台据此判断两次人工保存之间 agent 有没有打过快照
 
     def _git(self, *args: str, check: bool = True, errors: str = "strict") -> str:
         from ..tools.shell import _clean_env   # 延迟导入：tools 依赖 runtime
@@ -194,9 +195,40 @@ class ShadowGit:
             return None
         async with self._lock:
             try:
-                return await asyncio.to_thread(self._snapshot_sync, message)
+                sha = await asyncio.to_thread(self._snapshot_sync, message)
             except Exception:
                 return None
+            self.taken += 1
+            return sha
+
+    def _preview_sync(self, sha: str) -> dict[str, list[str]]:
+        self._commit(sha)
+        self._add_all()
+        out: dict[str, list[str]] = {"overwritten": [], "deleted": [], "restored": []}
+        for line in self._git("diff", "--cached", "--name-status", "--no-renames", sha).splitlines():
+            status, _, path = line.partition("\t")
+            # 方向：sha → 当前。M 会被覆盖回旧内容；A 是快照之后新增的，回滚时删掉；D 是之后删掉的，回滚时恢复
+            key = {"M": "overwritten", "T": "overwritten", "A": "deleted", "D": "restored"}.get(status[:1])
+            if key and path:
+                out[key].append(path)
+        return out
+
+    async def preview_restore(self, sha: str) -> dict[str, list[str]]:
+        """回滚到 sha 会动哪些文件（不真的回滚）。"""
+        if not self.enabled:
+            return {"overwritten": [], "deleted": [], "restored": []}
+        async with self._lock:
+            return await asyncio.to_thread(self._preview_sync, sha)
+
+    async def commit_time(self, sha: str) -> int | None:
+        if not self.enabled:
+            return None
+        async with self._lock:
+            def run() -> int | None:
+                self._commit(sha)
+                out = self._git("show", "-s", "--format=%ct", sha, check=False).strip()
+                return int(out) if out.isdigit() else None
+            return await asyncio.to_thread(run)
 
     def _commit(self, sha: str) -> str:
         """校验快照编号：只收十六进制 sha，且必须是影子仓库里的 commit。sha 会原样拼进 git 参数，

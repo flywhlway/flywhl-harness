@@ -1,0 +1,126 @@
+"""人工写入的快照合并：30 秒窗口、agent 打过快照后重新打、删除每次都打、慢快照只提示一次、未启用快照；
+与 agent 共用同一个 Workspace 实例；回滚预览标出人工改过的文件。
+
+时钟全部注入；影子仓库在临时目录里。"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+
+from flywhl_harness.runtime.files import FileService, HumanSnapshots, files_for
+from flywhl_harness.runtime.projects import HarnessPool, ServeOverrides
+from flywhl_harness.runtime.workspace import Workspace
+from flywhl_harness.server.app import create_app
+
+from .conftest import make_harness
+
+ORIGIN = "http://127.0.0.1:8765"
+
+
+@pytest.fixture
+def proj(tmp_path: Path) -> Path:
+    d = tmp_path / "proj"
+    d.mkdir()
+    return d
+
+
+async def _messages(ws: Workspace) -> list[str]:
+    return [r["message"] for r in await ws.shadow.log(100)]
+
+
+async def test_saves_within_window_make_one_snapshot(proj):
+    now = [100.0]
+    ws = Workspace(proj)
+    svc = FileService(proj, shadow=ws.shadow, clock=lambda: now[0])
+    (proj / "a.txt").write_text("0")
+    for i in range(1, 5):
+        now[0] += 5
+        await svc.write("a.txt", str(i), svc.read("a.txt")["etag"])
+    assert (await _messages(ws)).count("before human edit") == 1
+    now[0] += 31   # 窗口外
+    out = await svc.write("a.txt", "x", svc.read("a.txt")["etag"])
+    assert out["snapshot"]["sha"] and (await _messages(ws)).count("before human edit") == 2
+
+
+async def test_agent_snapshot_inside_window_forces_a_new_one(proj):
+    now = [0.0]
+    ws = Workspace(proj)
+    svc = FileService(proj, shadow=ws.shadow, clock=lambda: now[0])
+    (proj / "a.txt").write_text("0")
+    await svc.write("a.txt", "1", svc.read("a.txt")["etag"])
+    await ws.shadow.snapshot("before write a.txt")   # agent 的写前快照
+    now[0] += 5
+    out = await svc.write("a.txt", "2", svc.read("a.txt")["etag"])
+    assert out["snapshot"]["merged"] is False
+    assert (await _messages(ws)).count("before human edit") == 2
+
+
+async def test_delete_always_snapshots(proj):
+    now = [0.0]
+    ws = Workspace(proj)
+    svc = FileService(proj, shadow=ws.shadow, clock=lambda: now[0])
+    for n in ("a", "b"):
+        (proj / n).write_text(n)
+    await svc.delete(["a"])
+    await svc.delete(["b"])
+    assert (await _messages(ws)).count("before human edit") == 2
+
+
+async def test_slow_snapshot_warns_once(proj, monkeypatch):
+    ws = Workspace(proj)
+    snaps = HumanSnapshots(ws.shadow, clock=lambda: 0.0)
+    ticks = iter([0.0, 3.0, 10.0, 13.0])
+    monkeypatch.setattr("flywhl_harness.runtime.files.time.perf_counter", lambda: next(ticks))
+    first = await snaps.before(force=True)
+    second = await snaps.before(force=True)
+    assert first["slow"] is True and second["slow"] is False
+
+
+async def test_without_snapshots_writes_still_work(proj):
+    ws = Workspace(proj, snapshots=False)
+    svc = FileService(proj, shadow=ws.shadow)
+    out = await svc.write("n.txt", "x", None)
+    assert out["snapshot"] == {"enabled": False, "sha": None} and (proj / "n.txt").read_text() == "x"
+
+
+async def test_file_service_shares_the_agents_workspace(tmp_path):
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    h = make_harness(ws_dir, ["好"], snapshots=True)
+    s = h.create_session("t")
+    assert files_for(h).shadow is h.workspace(s).shadow is h.workspace_at(ws_dir).shadow
+    assert files_for(h) is files_for(h)
+
+
+async def test_rollback_preview_marks_human_edits(tmp_path):
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "keep.txt").write_text("k")
+    (ws_dir / "agent.txt").write_text("a")
+    h = make_harness(ws_dir, ["好"], snapshots=True)
+    pool = HarnessPool(h, overrides=ServeOverrides(provider="mock"), auto_recover=False)
+    pool.start()
+    app = create_app(h, auto_recover=False, pool=pool)
+    s = h.create_session("t")
+    sha = await h.workspace(s).shadow.snapshot("before write agent.txt")
+    await asyncio.sleep(1.1)   # 提交时间按秒记：人工写入要落在快照之后
+    (ws_dir / "agent.txt").write_text("changed by agent")
+    svc = files_for(h)
+    await svc.write("keep.txt", "edited by human", svc.read("keep.txt")["etag"])
+    await svc.write("new.txt", "human new", None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:
+        r = await c.get(f"/api/sessions/{s.id}/rollback-preview", params={"sha": sha})
+        assert r.status_code == 200, r.json()
+        body = r.json()
+        over = {x["path"]: x["human"] for x in body["overwritten"]}
+        assert over == {"agent.txt": False, "keep.txt": True}
+        assert {x["path"]: x["human"] for x in body["deleted"]} == {"new.txt": True}
+        assert sorted(body["human"]) == ["keep.txt", "new.txt"]
+        same = await c.get(f"/api/p/{pool.default_id}/sessions/{s.id}/rollback-preview", params={"sha": sha})
+        assert same.json()["human"] == body["human"]
+        assert (await c.get(f"/api/sessions/{s.id}/rollback-preview", params={"sha": "zz"})).status_code == 400
+        assert (await c.get("/api/sessions/nope/rollback-preview", params={"sha": sha})).status_code == 404

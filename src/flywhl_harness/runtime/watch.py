@@ -27,7 +27,7 @@ try:   # 可选依赖：没装时退回轮询
 except ImportError:   # pragma: no cover - 取决于是否装了 [ide]
     watchfiles = None
 
-from .files import FileError, files_for, norm_rel
+from .files import FileError, add_listener, files_for, norm_rel, remove_listener
 
 if TYPE_CHECKING:
     from .projects import HarnessPool
@@ -216,6 +216,7 @@ class FileEvents:
         self.watchers: dict[str, ProjectWatcher] = {}
         self._reaper: asyncio.Task | None = None
         pool.listeners.append(self._project_event)
+        add_listener(self._service_changed)   # 控制台自己写的文件：不等 watcher，写完立刻推
 
     @property
     def mode(self) -> str:
@@ -334,6 +335,13 @@ class FileEvents:
             if mine or ignore_changed:
                 c.put({"type": "fs", "pid": pid, "changes": mine, "ignore_changed": ignore_changed})
 
+    def _service_changed(self, root: Path, changes: list[tuple[str, str]]) -> None:
+        from .projects import project_id
+
+        pid = project_id(root)
+        if any(pid in c.subs for c in self.clients.values()):
+            self._changes(pid, changes)
+
     def _project_event(self, pid: str, event: str) -> None:
         for c in self.clients.values():
             c.put({"type": "project", "pid": pid, "event": event})
@@ -351,6 +359,7 @@ class FileEvents:
         self.watchers.clear()
         with contextlib.suppress(ValueError):
             self.pool.listeners.remove(self._project_event)
+        remove_listener(self._service_changed)
 
 
 __all__ = ["CLIENT_ID", "Client", "FileEvents", "ProjectWatcher", "native_available"]

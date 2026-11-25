@@ -17,20 +17,26 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fnmatch
 import hashlib
 import os
 import re
+import secrets
+import shutil
 import stat as stat_mod
 import subprocess
 import time
 import weakref
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from ..policy.sensitive import CREDENTIAL_GLOBS, SECRET_HINT_GLOBS
 from ..tools import regex_search
+from ..tools.fs import _atomic_write
+from .trash import Trash, TrashError
 from .workspace import IGNORED_DIRS, IGNORED_FILES, ShadowGit
 
 if TYPE_CHECKING:
@@ -45,6 +51,10 @@ INDEX_LIMIT = 50_000
 SEARCH_TIMEOUT = 10.0
 SEARCH_CAP = 2000
 HUMAN_WINDOW = 2.0                 # 这么久之内人工写过的路径，变更事件标为 human
+UPLOAD_MAX = 8 * 1024 * 1024
+ZIP_MAX = 500 * 1024 * 1024
+SNAPSHOT_WINDOW = 30.0             # 人工写入的快照合并窗口
+SNAPSHOT_SLOW = 2.0
 _IGNORE_TTL = 5.0
 _FLYWHL = ".flywhl"
 _FLYWHL_VISIBLE = ("config.toml", "skills")   # .flywhl/ 里给人看、给人改的两项
@@ -137,6 +147,51 @@ def _decode(data: bytes) -> dict[str, Any]:
         return {"text": text, "binary": False, "encoding": None, "bom": False, "readonly": True, "eol": _eol(text)}
 
 
+# 控制台写入后立刻推送变更：FileEvents 注册在这里，参数是 (项目根, [(相对路径, added|removed|modified), ...])
+# 存弱引用：没走 lifespan 就被丢弃的应用（测试里很常见）不会一直挂在这里
+_LISTENERS: list[weakref.WeakMethod] = []
+
+
+def add_listener(fn: Callable[[Path, list[tuple[str, str]]], None]) -> None:
+    """fn 必须是绑定方法（FileEvents._service_changed）。"""
+    _LISTENERS.append(weakref.WeakMethod(fn))   # type: ignore[arg-type]
+
+
+def remove_listener(fn: Callable[[Path, list[tuple[str, str]]], None]) -> None:
+    _LISTENERS[:] = [r for r in _LISTENERS if r() is not None and r() != fn]
+
+
+class HumanSnapshots:
+    """人工写入前的快照，30 秒窗口内合并成一个：快照是全量 ``git add -A``，大仓库频繁保存扛不住。
+
+    - 距上次人工快照超过窗口，或者这期间 agent 打过快照（影子仓库的计数变了），就先打一个 ``before human edit``；
+    - 删除每次都打（``force``）；
+    - 快照超过 2 秒只提示一次“快照较慢”；没开快照或没装 git 时照常写，结果里标 ``enabled: false``。
+    """
+
+    def __init__(self, shadow: ShadowGit | None, clock: Callable[[], float] = time.monotonic):
+        self.shadow = shadow
+        self.clock = clock
+        self.last_at: float | None = None
+        self.last_taken = -1
+        self.slow_warned = False
+
+    async def before(self, *, force: bool = False) -> dict[str, Any]:
+        if self.shadow is None or not self.shadow.enabled:
+            return {"enabled": False, "sha": None}
+        now = self.clock()
+        agent_since = self.shadow.taken != self.last_taken
+        if not force and self.last_at is not None and now - self.last_at < SNAPSHOT_WINDOW and not agent_since:
+            return {"enabled": True, "sha": None, "merged": True}
+        t0 = time.perf_counter()
+        sha = await self.shadow.snapshot("before human edit")
+        took = time.perf_counter() - t0
+        self.last_at, self.last_taken = now, self.shadow.taken
+        slow = took > SNAPSHOT_SLOW and not self.slow_warned
+        self.slow_warned = self.slow_warned or slow
+        return {"enabled": True, "sha": sha, "merged": False, "seconds": round(took, 3), "slow": slow}
+
+
 @dataclass
 class _IgnoreCache:
     at: float
@@ -160,6 +215,10 @@ class FileService:
         self._ignore: dict[str, _IgnoreCache] = {}
         self._git: tuple[float, bool] | None = None
         self._human: dict[str, float] = {}
+        self.human_edits: dict[str, float] = {}   # 相对路径 → 最近一次人工写入的时间（墙钟），回滚预览用
+        self._locks: dict[str, asyncio.Lock] = {}
+        self.snapshots = HumanSnapshots(shadow, clock)
+        self.trash = Trash(self.root, sensitive=lambda r: self._sensitive(r))
 
     # ------------------------------------------------------------------ 路径与分区
     def rel_of(self, p: Path) -> str | None:
@@ -535,6 +594,373 @@ class FileService:
             raise FileError(400, "invalid", str(e)) from None
         return {"path": rel, "against": against, "diff": text}
 
+    # ------------------------------------------------------------------ 写：路径
+    def resolve_write(self, path: str | None, *, reveal: bool = False) -> tuple[str, Path]:
+        """写内容：跟随软链接（编辑软链接就是编辑它指向的文件），目标必须在根内、不在保护区、不是凭证档。"""
+        rel = norm_rel(path)
+        if not rel:
+            raise FileError(400, "invalid", "要写的是文件，不是项目根")
+        real = (self.root / rel).resolve()
+        real_rel = self.rel_of(real)
+        if real_rel is None:
+            raise FileError(403, "outside", f"{rel} 指向项目之外")
+        self._check_writable(rel, real_rel)
+        level = self._sensitive(rel, real)
+        if level == "deny":
+            raise FileError(403, "sensitive", f"{rel} 是凭证位置，不能在控制台里修改", level="deny")
+        if level == "ask" and not reveal:
+            raise FileError(403, "sensitive", f"{rel} 可能含密钥：确认后再保存（reveal）", level="ask")
+        return real_rel, real
+
+    def _check_writable(self, *rels: str) -> None:
+        for r in rels:
+            if r.rsplit("/", 1)[-1] in (_FLYWHL, ".git"):
+                raise FileError(403, "protected", f"{r} 不能在控制台里改动")
+            z = self.zone(r)
+            if z == "hidden":
+                raise FileError(403, "protected", f"{r} 是 harness 的数据目录，只有 .flywhl/config.toml 和 .flywhl/skills/ 能改")
+            if z == "git":
+                raise FileError(403, "protected", f"{r} 在 .git/ 里：控制台只读")
+
+    def resolve_struct(self, path: str | None) -> tuple[str, Path]:
+        """结构操作：父目录完整 resolve，最后一段不跟随（对软链接操作的是链接本身）。"""
+        rel = norm_rel(path)
+        if not rel:
+            raise FileError(400, "invalid", "不能对项目根本身做这个操作")
+        parent_rel, _, name = rel.rpartition("/")
+        parent = (self.root / parent_rel).resolve() if parent_rel else self.root
+        prel = self.rel_of(parent)
+        if prel is None:
+            raise FileError(403, "outside", f"{rel} 的上级目录指向项目之外")
+        trel = f"{prel}/{name}" if prel else name
+        self._check_writable(rel, trel)
+        target = parent / name
+        if _worse(sensitivity_fast(str(target)), self._sensitive(rel)) == "deny":
+            raise FileError(403, "sensitive", f"{rel} 是凭证位置", level="deny")
+        return trel, target
+
+    def _lock(self, rel: str) -> asyncio.Lock:
+        if len(self._locks) > 1000:
+            self._locks = {k: v for k, v in self._locks.items() if v.locked()}
+        return self._locks.setdefault(rel, asyncio.Lock())
+
+    def _changed(self, changes: list[tuple[str, str]]) -> None:
+        now, wall = self.clock(), time.time()
+        for rel, kind in changes:
+            self._human[rel] = now
+            if kind != "removed":
+                self.human_edits[rel] = wall
+        for ref in list(_LISTENERS):
+            fn = ref()
+            if fn is None:
+                continue
+            try:
+                fn(self.root, changes)
+            except Exception:   # 推送失败不影响写入本身
+                pass
+
+    # ------------------------------------------------------------------ 写：内容
+    def _current(self, rel: str, real: Path) -> tuple[bool, str | None, bool]:
+        """(是否存在, 当前 ETag, 当前有没有 BOM)，并检查能不能按文本改写。"""
+        if not os.path.lexists(real):
+            return False, None, False
+        if not real.is_file():
+            raise FileError(400, "invalid", f"{rel} 不是普通文件")
+        st = real.stat()
+        if st.st_size > FULL_READ:
+            raise FileError(413, "too_large", f"{rel} 超过 5MB，只读")
+        data = real.read_bytes()
+        d = _decode(data)
+        if d["binary"]:
+            raise FileError(415, "binary", f"{rel} 是二进制文件，不能按文本保存")
+        if d["encoding"] is None:
+            raise FileError(415, "not_utf8", f"{rel} 不是 UTF-8 编码，为避免损坏内容只读")
+        return True, etag_of(st, data), d["bom"]
+
+    async def write(self, path: str | None, text: str, base_etag: str | None, *, bom: bool | None = None,
+                    reveal: bool = False) -> dict[str, Any]:
+        """乐观锁写入：``base_etag`` 是打开时拿到的 ETag，None 表示必须是新文件；对不上返回 412 和当前 ETag。
+        只写 UTF-8；BOM 默认保持原样；行尾不动（文本里是什么就写什么）。"""
+        rel, real = self.resolve_write(path, reveal=reveal)
+        if len(text.encode("utf-8")) > FULL_READ:
+            raise FileError(413, "too_large", "超过 5MB 的文本不能在控制台里保存")
+        async with self._lock(rel):
+            exists, cur, cur_bom = await asyncio.to_thread(self._current, rel, real)
+            if cur != base_etag:
+                st = real.stat() if exists else None
+                why = ("文件已经存在" if base_etag is None else "文件在你打开之后被改过") if exists else "文件已被删除"
+                raise FileError(412, "etag_mismatch", why, etag=cur, size=st.st_size if st else None)
+            if not exists and not real.parent.is_dir():
+                raise FileError(404, "not_found", f"{rel} 的上级目录不存在")
+            snap = await self.snapshots.before()
+
+            def put() -> os.stat_result:
+                # 快照期间 agent 可能又改了这个文件：替换前再核对一次
+                if self._current(rel, real)[1] != cur:
+                    raise FileError(412, "etag_mismatch", "文件在你保存的同时被改过", etag=self._current(rel, real)[1])
+                body = ("\ufeff" if (cur_bom if bom is None else bom) else "") + text
+                _atomic_write(real, body)
+                return real.stat()
+
+            st = await asyncio.to_thread(put)
+            data = await asyncio.to_thread(real.read_bytes)
+        self._changed([(rel, "modified" if exists else "added")])
+        return {"path": rel, "etag": etag_of(st, data), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                "created": not exists, "snapshot": snap, "config_changed": _is_config(rel)}
+
+    async def upload(self, path: str | None, data: bytes, *, overwrite: bool = False) -> dict[str, Any]:
+        """原始字节上传（≤8MB，不用 multipart）。覆盖已有文件前照常打快照。"""
+        if len(data) > UPLOAD_MAX:
+            raise FileError(413, "too_large", "上传的单个文件不能超过 8MB")
+        rel, target = self.resolve_struct(path)
+        async with self._lock(rel):
+            exists = os.path.lexists(target)
+            if exists and not overwrite:
+                raise FileError(409, "exists", f"{rel} 已存在")
+            if exists and (target.is_symlink() or not target.is_file()):
+                raise FileError(409, "exists", f"{rel} 已存在且不是普通文件，不能覆盖")
+            snap = await self.snapshots.before() if exists else {"enabled": self.snapshots.shadow is not None, "sha": None}
+
+            def put() -> os.stat_result:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(f".{target.name}.flywhl-tmp")
+                with tmp.open("wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if exists:
+                    os.chmod(tmp, target.stat().st_mode)
+                os.replace(tmp, target)
+                return target.stat()
+
+            st = await asyncio.to_thread(put)
+        self._changed([(rel, "modified" if exists else "added")])
+        return {"path": rel, "size": st.st_size, "etag": etag_of(st, data if len(data) <= FULL_READ else None),
+                "created": not exists, "snapshot": snap}
+
+    # ------------------------------------------------------------------ 写：结构
+    async def mkdir(self, path: str | None) -> dict[str, Any]:
+        rel, target = self.resolve_struct(path)
+        if os.path.lexists(target):
+            raise FileError(409, "exists", f"{rel} 已存在")
+        await asyncio.to_thread(target.mkdir, parents=True)
+        self._changed([(rel, "added")])
+        return {"path": rel, "kind": "dir"}
+
+    async def create(self, path: str | None) -> dict[str, Any]:
+        rel, target = self.resolve_struct(path)
+
+        def make() -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "x", encoding="utf-8"):
+                pass
+
+        try:
+            await asyncio.to_thread(make)
+        except FileExistsError:
+            raise FileError(409, "exists", f"{rel} 已存在") from None
+        st = target.stat()
+        self._changed([(rel, "added")])
+        return {"path": rel, "kind": "file", "etag": etag_of(st, b"")}
+
+    def _same(self, a: Path, b: Path) -> bool:
+        try:
+            return os.path.samestat(a.lstat(), b.lstat())
+        except OSError:
+            return False
+
+    async def rename(self, path: str | None, to: str | None, *, overwrite: bool = False) -> dict[str, Any]:
+        """重命名或移到别处。目标已存在时 409，overwrite 时先把目标移进回收站。只改大小写分两步走（先改成临时名）。"""
+        rel, src = self.resolve_struct(path)
+        dst_rel, dst = self.resolve_struct(to)
+        if not os.path.lexists(src):
+            raise FileError(404, "not_found", f"{rel} 不存在")
+        if dst_rel == rel:
+            return {"path": rel, "to": dst_rel, "ok": True}
+        if src.is_dir() and not src.is_symlink() and (dst_rel + "/").startswith(rel + "/"):
+            raise FileError(400, "invalid", "不能把目录移到它自己里面")
+        case_only = dst_rel.lower() == rel.lower() and self._same(src, dst)
+        async with self._lock(rel):
+            trashed = None
+            if os.path.lexists(dst) and not case_only:
+                if not overwrite:
+                    raise FileError(409, "exists", f"{dst_rel} 已存在")
+                tid, res = await asyncio.to_thread(self.trash.put, [(dst_rel, dst)])
+                if not res[0]["ok"]:
+                    raise FileError(409, res[0]["code"], res[0]["detail"])
+                trashed = tid
+            if not dst.parent.is_dir():
+                raise FileError(404, "not_found", f"{dst_rel} 的上级目录不存在")
+            snap = await self.snapshots.before()
+
+            def mv() -> None:
+                if case_only:
+                    tmp = src.with_name(f".{src.name}.flywhl-rename-{secrets.token_hex(3)}")
+                    os.rename(src, tmp)
+                    os.rename(tmp, dst)
+                else:
+                    try:
+                        os.rename(src, dst)
+                    except OSError as e:
+                        if e.errno == errno.EXDEV:   # 跨设备：上限内复制后删除
+                            try:
+                                from .trash import move
+                                move(src, dst)
+                            except TrashError as te:
+                                raise FileError(te.status, te.code, te.detail) from None
+                        else:
+                            raise
+
+            await asyncio.to_thread(mv)
+        self._changed([(rel, "removed"), (dst_rel, "added")])
+        return {"path": rel, "to": dst_rel, "ok": True, "trashed": trashed, "snapshot": snap}
+
+    async def move(self, paths: list[str], to_dir: str | None, *, overwrite: bool = False) -> dict[str, Any]:
+        return await self._each(paths, to_dir, lambda p, dest: self.rename(p, dest, overwrite=overwrite))
+
+    async def copy(self, paths: list[str], to_dir: str | None, *, overwrite: bool = False) -> dict[str, Any]:
+        return await self._each(paths, to_dir, lambda p, dest: self._copy_one(p, dest, overwrite=overwrite))
+
+    async def _each(self, paths: list[str], to_dir: str | None, op: Callable[[str, str], Any]) -> dict[str, Any]:
+        """move / copy：按条目分别执行和报告，一个失败不影响其余。"""
+        if not paths or len(paths) > 1000:
+            raise FileError(400, "invalid", "一次 1–1000 个条目")
+        drel, ddir = self.resolve_read(to_dir, reveal=True)
+        if not ddir.is_dir():
+            raise FileError(400, "not_dir", f"{drel or '.'} 不是目录")
+        results = []
+        for p in paths:
+            try:
+                name = norm_rel(p).rsplit("/", 1)[-1]
+                out = await op(p, f"{drel}/{name}" if drel else name)
+                results.append({"path": norm_rel(p), "ok": True, **{k: v for k, v in out.items() if k != "path"}})
+            except FileError as e:
+                results.append({"path": p, "ok": False, "code": e.code, "detail": e.detail})
+            except OSError as e:
+                results.append({"path": p, "ok": False, "code": "os_error", "detail": e.strerror or str(e)})
+        return {"to": drel, "results": results, "ok": all(r["ok"] for r in results)}
+
+    async def _copy_one(self, path: str, to: str, *, overwrite: bool) -> dict[str, Any]:
+        rel, src = self.resolve_struct(path)
+        dst_rel, dst = self.resolve_struct(to)
+        if not os.path.lexists(src):
+            raise FileError(404, "not_found", f"{rel} 不存在")
+        if self._sensitive(rel, src.resolve()) == "deny":
+            raise FileError(403, "sensitive", f"{rel} 是凭证位置，不能复制", level="deny")
+        if os.path.lexists(dst):
+            if dst.parent == src.parent:   # 复制到同一个目录：自动起名 “a copy.txt”
+                dst = _copy_name(dst)
+                dst_rel = self.rel_of(dst.parent) or ""
+                dst_rel = f"{dst_rel}/{dst.name}" if dst_rel else dst.name
+            elif not overwrite:
+                raise FileError(409, "exists", f"{dst_rel} 已存在")
+            else:
+                tid, res = await asyncio.to_thread(self.trash.put, [(dst_rel, dst)])
+                if not res[0]["ok"]:
+                    raise FileError(409, res[0]["code"], res[0]["detail"])
+
+        if src.is_dir() and not src.is_symlink() and (dst_rel + "/").startswith(rel + "/"):
+            raise FileError(400, "invalid", "不能把目录复制到它自己里面")
+
+        def ignore(dirpath: str, names: list[str]) -> list[str]:
+            base = self.rel_of(Path(dirpath).resolve()) or ""
+            return [n for n in names if self.zone(f"{base}/{n}" if base else n) == "hidden"]
+
+        def cp() -> None:
+            if src.is_symlink() or not src.is_dir():
+                shutil.copy2(src, dst, follow_symlinks=False)
+            else:
+                shutil.copytree(src, dst, symlinks=True, ignore=ignore)
+
+        await asyncio.to_thread(cp)
+        self._changed([(dst_rel, "added")])
+        return {"to": dst_rel}
+
+    async def delete(self, paths: list[str]) -> dict[str, Any]:
+        """软删除：移进回收站，每次都先打快照。返回 ``{trash_id, items}``，界面用 trash_id 撤销。"""
+        if not paths or len(paths) > 1000:
+            raise FileError(400, "invalid", "一次 1–1000 个条目")
+        todo: list[tuple[str, Path]] = []
+        results: list[dict[str, Any]] = []
+        for p in paths:
+            try:
+                rel, target = self.resolve_struct(p)
+                if not os.path.lexists(target):
+                    raise FileError(404, "not_found", f"{rel} 不存在")
+                todo.append((rel, target))
+            except FileError as e:
+                results.append({"path": p, "ok": False, "code": e.code, "detail": e.detail})
+        tid = None
+        snap: dict[str, Any] = {"enabled": False, "sha": None}
+        if todo:
+            # 父子同时选中时只删父目录（子项随父目录一起进回收站）
+            todo.sort(key=lambda x: x[0])
+            keep: list[tuple[str, Path]] = []
+            for rel, t in todo:
+                if not any(rel.startswith(k + "/") for k, _ in keep):
+                    keep.append((rel, t))
+            snap = await self.snapshots.before(force=True)
+            tid, res = await asyncio.to_thread(self.trash.put, keep)
+            await asyncio.to_thread(self.maybe_clean_trash)
+            results.extend(res)
+            self._changed([(r["path"], "removed") for r in res if r["ok"]])
+        return {"trash_id": tid, "items": results, "snapshot": snap}
+
+    # ------------------------------------------------------------------ 回收站
+    def _trash_call(self, fn: Callable[..., Any], *a: Any, **kw: Any) -> Any:
+        try:
+            return fn(*a, **kw)
+        except TrashError as e:
+            raise FileError(e.status, e.code, e.detail) from None
+
+    def trash_list(self) -> dict[str, Any]:
+        self.trash.maybe_clean()
+        return {"entries": self._trash_call(self.trash.list)}
+
+    async def trash_restore(self, tid: str, *, conflict: str = "fail", items: list[str] | None = None) -> dict:
+        res = await asyncio.to_thread(self._trash_call, self.trash.restore, tid, conflict=conflict,
+                                      check=self.resolve_struct, only=items)
+        self._changed([(r["to"], "added") for r in res if r.get("ok")])
+        return {"trash_id": tid, "results": res, "ok": all(r["ok"] for r in res)}
+
+    async def trash_purge(self, tid: str) -> dict[str, Any]:
+        freed = await asyncio.to_thread(self._trash_call, self.trash.purge, tid)
+        return {"trash_id": tid, "freed": freed}
+
+    # ------------------------------------------------------------------ zip
+    def zip_plan(self, path: str | None) -> tuple[str, list[tuple[Path, str]]]:
+        """要打包的文件：跳过被忽略的、敏感的、软链接和保护区；原始体积超过 500MB 时拒绝（开始传之前就判）。"""
+        rel, real = self.resolve_read(path, reveal=True)
+        if not real.is_dir():
+            raise FileError(400, "not_dir", f"{rel or '.'} 不是目录")
+        files: list[tuple[Path, str]] = []
+        total = 0
+        for dirpath, dirnames, filenames in os.walk(real):
+            drel = self.rel_of(Path(dirpath)) or ""
+            ign = self.ignored(drel, dirnames + filenames)
+            dirnames[:] = sorted(d for d in dirnames if d not in ign and not os.path.islink(os.path.join(dirpath, d))
+                                 and self.zone(f"{drel}/{d}" if drel else d) is None)
+            for fn in sorted(filenames):
+                frel = f"{drel}/{fn}" if drel else fn
+                full = Path(dirpath) / fn
+                if fn in ign or full.is_symlink() or self.zone(frel) is not None or self._sensitive(frel) is not None:
+                    continue
+                try:
+                    total += full.lstat().st_size
+                except OSError:
+                    continue
+                if total > ZIP_MAX:
+                    raise FileError(413, "too_large", f"{rel or '.'} 超过 500MB，请在终端里打包")
+                arc = Path(frel).relative_to(rel).as_posix() if rel else frel
+                files.append((full, arc))
+        return rel, files
+
+    def maybe_clean_trash(self) -> None:
+        try:
+            self.trash.maybe_clean()
+        except OSError:
+            pass
+
     # ------------------------------------------------------------------ 来源标注
     def note_human(self, rel: str) -> None:
         """控制台刚写过这个路径：随后的变更事件标为 human。"""
@@ -546,6 +972,60 @@ class FileService:
     def recent_human(self, rel: str) -> bool:
         t = self._human.get(rel)
         return t is not None and self.clock() - t < HUMAN_WINDOW
+
+
+def _is_config(rel: str) -> bool:
+    """写了项目配置：内容 digest 变了，配置会回到未信任状态，界面要提示。"""
+    return rel in ("flywhl.toml", ".flywhl/config.toml")
+
+
+def _copy_name(dst: Path) -> Path:
+    stem, suffix = dst.stem, dst.suffix
+    for i in range(1, 1000):
+        cand = dst.with_name(f"{stem} copy{'' if i == 1 else f' {i}'}{suffix}")
+        if not os.path.lexists(cand):
+            return cand
+    raise FileError(409, "exists", f"{dst.name} 的副本太多")
+
+
+class _Sink:
+    """zipfile 往这里写，生成器每写完一块就取走：边打包边发送，不在内存里攒整个压缩包。"""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def write(self, b: bytes) -> int:
+        self.buf += b
+        return len(b)
+
+    def flush(self) -> None:
+        pass
+
+    def drain(self) -> bytes:
+        out, self.buf = bytes(self.buf), bytearray()
+        return out
+
+
+def zip_stream(files: list[tuple[Path, str]]):
+    """同步生成器（StreamingResponse 会放进线程池里迭代）。"""
+    sink = _Sink()
+    with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+        for full, arc in files:
+            try:
+                st = full.stat()
+                info = zipfile.ZipInfo.from_file(full, arc)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with full.open("rb") as src, zf.open(info, "w", force_zip64=st.st_size > 2 ** 31) as dst:
+                    while chunk := src.read(256 * 1024):
+                        dst.write(chunk)
+                        if len(sink.buf) >= 256 * 1024:
+                            yield sink.drain()
+            except OSError:
+                continue
+            if sink.buf:
+                yield sink.drain()
+    if sink.buf:
+        yield sink.drain()
 
 
 def _is_dir(d: os.DirEntry) -> bool:
@@ -589,7 +1069,9 @@ def files_for(h: Harness) -> FileService:
     if svc is None:
         ws = h.workspace_at(h.workspace_root)
         svc = _SERVICES[h] = FileService(h.workspace_root, data_dirs=[h.data_dir], shadow=ws.shadow)
+        svc.maybe_clean_trash()   # 项目打开后第一次用到文件服务时清一次回收站，之后每小时最多一次
     return svc
 
 
-__all__ = ["FileError", "FileService", "files_for", "norm_rel", "natural_key", "etag_of", "sensitivity_fast"]
+__all__ = ["FileError", "FileService", "HumanSnapshots", "add_listener", "remove_listener", "files_for", "norm_rel",
+           "natural_key", "etag_of", "sensitivity_fast", "zip_stream"]
