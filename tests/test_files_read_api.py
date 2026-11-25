@@ -188,3 +188,20 @@ async def test_diff_and_read_at_over_http(app_ws):
         assert "-print('hi')" in d["diff"] and "+print('bye')" in d["diff"]
         bad = await c.get("/api/fs/diff", params={"path": "src/a.py", "against": "nothex"})
         assert bad.status_code == 400
+
+
+async def test_ten_thousand_entries_page_over_http_is_fast(app_ws):
+    """验收：1 万个文件的目录分页列出不超过 300ms（API 计时）。"""
+    import time
+
+    *_, app, ws = app_ws
+    big = ws / "big"
+    big.mkdir()
+    for i in range(10_000):
+        (big / f"f{i}.txt").write_bytes(b"")
+    async with _client(app) as c:
+        t = time.perf_counter()
+        r = await c.get("/api/fs/list", params={"path": "big"})
+        took = time.perf_counter() - t
+    assert r.status_code == 200 and len(r.json()["entries"]) == 500 and r.json()["total"] == 10_000
+    assert took < 0.3, f"{took * 1000:.0f}ms"
