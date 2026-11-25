@@ -961,6 +961,14 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-tab:hover .wb-tab-close, .wb-tab.active .wb-tab-close, .wb-tab:focus-within .wb-tab-close { opacity: 1; }
 .wb-tab-close:hover { background: var(--surface-3); color: var(--text); }
 .wb-tab.drop-before { box-shadow: inset 2px 0 0 var(--brand); }
+/* 未保存：关闭按钮的位置先显示圆点，悬停或聚焦时换回 × */
+.wb-tab-dot { display: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.wb-tab.dirty .wb-tab-close { opacity: 1; color: var(--text-2); }
+.wb-tab.dirty .wb-tab-close .wb-tab-dot { display: block; }
+.wb-tab.dirty .wb-tab-close svg { display: none; }
+.wb-tab.dirty:hover .wb-tab-close .wb-tab-dot, .wb-tab.dirty .wb-tab-close:focus-visible .wb-tab-dot { display: none; }
+.wb-tab.dirty:hover .wb-tab-close svg, .wb-tab.dirty .wb-tab-close:focus-visible svg { display: block; }
+.wb-tab.diff .wb-ic { color: var(--info); }
 .wb-tabs.drop-end { box-shadow: inset -2px 0 0 var(--brand); }
 .wb-tabs-more { align-self: center; margin: 0 4px; flex: none; }
 .wb-group-body { flex: 1; min-height: 0; position: relative; }
@@ -973,9 +981,10 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-crumbs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; white-space: nowrap; }
 .wb-crumbs .cur { color: var(--text-2); }
 .wb-crumbs .sep { display: grid; place-items: center; }
-.wb-viewtools { display: flex; align-items: center; gap: 2px; flex: none; }
+.wb-viewtools { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; }
+.wb-viewtools > .btn, .wb-viewtools > .wb-tool-sep { flex: none; }
 .wb-viewtools .btn.on { background: var(--brand-soft); color: var(--brand-text); }
-.wb-tool-info { padding: 0 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.wb-tool-info { min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .wb-tool-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 .wb-banner { display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: var(--fs-xs); line-height: 1.5; color: var(--text); background: var(--info-soft); border-bottom: 1px solid var(--border); }
 .wb-banner.warning { background: var(--warning-soft); }
@@ -984,6 +993,22 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-viewer.deleted .wb-crumbs .cur { text-decoration: line-through; }
 .wb-code { display: flex; min-height: 0; }
 .wb-code .cm-editor { flex: 1; min-width: 0; height: 100%; }
+/* 保存冲突条与合并视图 */
+.wb-conflict { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; font-size: var(--fs-sm); line-height: 1.5; color: var(--text);
+  background: var(--warning-soft); border-bottom: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border)); }
+.wb-conflict-text { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 320px; min-width: 0; }
+.wb-conflict-text svg { flex: none; margin-top: 3px; color: var(--warning); }
+.wb-conflict-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.wb-merge { overflow: hidden; }
+.wb-mergeview { flex: 1; min-width: 0; height: 100%; overflow: auto; background: var(--surface); }
+.wb-mergeview .cm-editor { height: auto; }
+.wb-mergeview .cm-merge-a .cm-changedLine, .wb-mergeview .cm-deletedChunk { background: var(--danger-soft); }
+.wb-mergeview .cm-merge-b .cm-changedLine, .wb-mergeview .cm-insertedLine { background: var(--success-soft); }
+.wb-mergeview .cm-changedText { background: color-mix(in srgb, var(--warning) 30%, transparent); }
+.wb-mergeview .cm-merge-revert { background: var(--surface-2); border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+.wb-mergeview .cm-merge-revert button { color: var(--brand-text); cursor: pointer; }
+.wb-mergeview .cm-collapsedLines { background: var(--surface-2); color: var(--text-3); }
+.wb-mergeview .cm-merge-b .cm-line.wb-conflict-line { background: color-mix(in srgb, var(--warning) 26%, transparent); box-shadow: inset 3px 0 0 var(--warning); }
 .wb-image { overflow: auto; display: grid; place-items: center; padding: var(--sp-4); }
 .wb-image.fit img { max-width: 100%; max-height: 100%; object-fit: contain; }
 /* 棋盘格只铺在图片本身下面：看得出透明区域 */

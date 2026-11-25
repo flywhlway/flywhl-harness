@@ -1,15 +1,24 @@
 // 标签页里的查看器：按类型选预览方式。
 //   图片（适配窗口 / 100%、棋盘格背景、尺寸）· SVG（<img> 显示，可看源码）· PDF（iframe 指向 /raw）· 音视频（原生控件）
 //   CSV/TSV（RFC 4180，≤5MB，虚拟行、表头固定）· JSON（≤5MB，可折叠的虚拟树，解析失败退回文本）
-//   Markdown（md.js 渲染，可切源码）· HTML（默认源码，可切沙箱渲染）· 文本与代码（CodeMirror 只读）
+//   Markdown（md.js 渲染，可切源码）· HTML（默认源码，可切沙箱渲染）· 文本与代码（CodeMirror）
 //   5–50MB 文本分段只读 · >50MB 只给信息和下载 · 二进制前 4KB 十六进制 · 敏感文件：deny 不打开，ask 先遮住、确认后才读
 //
-// 查看器接口：{ el, kind, reload(), gotoLine?(line, col, len), focus(), dispose(), setDeleted(bool) }
+// 能按文本保存的（UTF-8、≤5MB、不在 .git 里）用可编辑的编辑器，内容属于 TextDoc（doc.js），两栏打开同一文件时共用；
+// Markdown、表格、JSON 的渲染视图也用缓冲区里的内容（没保存的修改也看得到）。
+// 保存冲突时查看器顶部出现冲突条：对比并合并 / 用我的版本覆盖 / 放弃我的修改。
+// ctx.snap 不为空时是快照对比标签：快照里的版本对照磁盘上的当前版本，只读。
+//
+// 查看器接口：{ el, kind, ready, reload(), gotoLine?(line, col, len), focus(), dispose(), setDeleted(bool), save(), openHistory() }
 import { esc, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
+import { announce, confirmDialog, openMenu, toast } from "../lib/ui.js";
 import { md } from "../md.js";
 import { paths } from "./fsapi.js";
 import { readOnlyView } from "./cm.js";
+import { mergeView, snapshotDiff } from "./diffview.js";
+import { getDraft } from "./drafts.js";
+import { editorView } from "./editor.js";
 
 const IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico"]);
 const AUDIO = new Set(["mp3", "wav", "ogg", "oga", "m4a", "flac", "aac", "opus"]);
@@ -37,9 +46,23 @@ export function kindOf(path) {
 
 export const sizeText = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
+/** 快照时间（秒）→ 11-26 10:02:03 */
+export const snapTime = (ts) => new Date(ts * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+
+const CONFLICT_TEXT = {
+  save: "没有保存：文件在你打开之后被改过（可能是 agent 改的）。",
+  external: "文件在磁盘上被改过，而这里有没保存的修改。",
+  draft: "恢复了刷新页面前没保存的修改，但文件在那之后被改过。",
+  deleted: "没有保存：文件已经在磁盘上删除。",
+};
+
+function parseJson(text) {
+  try { return { ok: true, value: JSON.parse(text) }; } catch (e) { return { ok: false, error: e.message }; }
+}
+
 /**
- * 创建查看器。ctx：{ fs, open(path, opts), reveal（本标签已确认显示 ask 档内容） }
- * 返回的 el 立即可以挂上去；内容异步加载。
+ * 创建查看器。ctx：{ fs, docs（DocRegistry）, open(path, opts), openDiff(path, snap), entry(path), reveal（本标签已确认显示 ask 档内容）, snap }
+ * 返回的 el 立即可以挂上去；内容异步加载（ready 是第一次加载的 Promise）。
  */
 export function createViewer(path, ctx) {
   const el = h("div", { class: "wb-viewer" });
@@ -47,24 +70,31 @@ export function createViewer(path, ctx) {
   const crumbs = h("nav", { class: "wb-crumbs", "aria-label": "文件路径" });
   crumbs.innerHTML = path.split("/").map((s, i, a) => `<span class="${i === a.length - 1 ? "cur" : ""}">${esc(s)}</span>`).join(`<span class="sep" aria-hidden="true">${icon("chevronRight", "sm")}</span>`);
   const tools = h("div", { class: "wb-viewtools", role: "toolbar", "aria-label": "查看方式" });
+  const cbar = h("div", { class: "wb-conflict", hidden: true, role: "region", "aria-label": "保存冲突" });
   const banner = h("div", { class: "wb-banner", hidden: true, role: "status" });
   const body = h("div", { class: "wb-viewbody" });
   bar.append(crumbs, tools);
-  el.append(bar, banner, body);
+  el.append(bar, cbar, banner, body);
+  const name = paths.name(path);
+  let unDoc = null, rerenderTimer = 0;
 
   const v = {
-    el, kind: kindOf(path), path, inner: null, reveal: !!ctx.reveal, deleted: false,
+    el, kind: ctx.snap ? "diff" : kindOf(path), path, inner: null, reveal: !!ctx.reveal, deleted: false, doc: null,
     async reload() { await load(true); },
     gotoLine(line, col, len) { v.pendingLine = [line, col, len]; v.inner?.gotoLine?.(line, col, len); },
     focus() { (v.inner?.focus ? v.inner.focus() : body.focus?.()); },
-    dispose() { v.inner?.dispose?.(); },
+    dispose() { clearTimeout(rerenderTimer); v.inner?.dispose?.(); v.inner = null; releaseDoc(); },
     setDeleted(on) {
       v.deleted = on;
       el.classList.toggle("deleted", on);
-      showBanner(on ? { tone: "warning", text: "这个文件已在磁盘上删除，这里显示的是删除前的内容。" } : null);
+      v.doc?.markDeleted(on);
+      showBanner(on ? { tone: "warning", text: v.doc ? "这个文件已在磁盘上删除。这里还是删除前的内容，保存会重新创建它。" : "这个文件已在磁盘上删除，这里显示的是删除前的内容。" } : null);
     },
+    save: (opts) => save(opts),
+    openHistory: (anchor) => openHistory(anchor),
   };
   body.tabIndex = -1;
+  if (v.kind === "diff") el.classList.add("wb-diff");
 
   function showBanner(b) {
     banner.hidden = !b;
@@ -76,7 +106,7 @@ export function createViewer(path, ctx) {
     for (const b of buttons) {
       if (b === "sep") { tools.append(h("span", { class: "wb-tool-sep", role: "separator" })); continue; }
       if (b.text) { tools.append(h("span", { class: "wb-tool-info" }, b.text)); continue; }
-      const btn = h("button", { class: `btn ghost sm${b.pressed ? " on" : ""}`, type: "button", "aria-pressed": b.pressed != null ? String(!!b.pressed) : null, "data-tip": b.tip || null, "aria-label": b.label });
+      const btn = h("button", { class: `btn ghost sm${b.pressed ? " on" : ""}`, type: "button", "aria-pressed": b.pressed != null ? String(!!b.pressed) : null, "data-tip": b.tip || null, "aria-label": b.label, "data-act": b.act || null, "aria-haspopup": b.menu ? "menu" : null });
       btn.innerHTML = `${b.icon ? icon(b.icon, "sm") : ""}<span>${esc(b.label)}</span>`;
       btn.onclick = b.run;
       tools.append(btn);
@@ -85,6 +115,10 @@ export function createViewer(path, ctx) {
 
   const raw = (extra = {}) => ctx.fs.rawUrl(path, { reveal: v.reveal, ...extra });
   const download = { label: "下载", icon: "download", run: () => { const a = h("a", { href: raw({ download: true }), download: "" }); document.body.append(a); a.click(); a.remove(); } };
+  const historyBtn = { label: "历史", icon: "history", act: "history", menu: true, tip: "与快照对比", run: (e) => openHistory(e.currentTarget) };
+  /** 敏感文件、.git 里的文件不看快照（服务端也会拒绝） */
+  const canHistory = () => !v.read?.sensitive && !v.stat?.sensitive && !v.stat?.readonly;
+  const extras = () => (canHistory() ? [historyBtn] : []);
 
   function mount(inner) {
     v.inner?.dispose?.();
@@ -108,7 +142,7 @@ export function createViewer(path, ctx) {
     mount({ el: box, focus: () => box.querySelector("button")?.focus() });
   }
 
-  async function statOrExplain() {
+  async function statOrExplain(isReload) {
     try {
       // 文件树已经知道是敏感文件时不发请求：结论一样，只是省掉一次 403（浏览器会把它记到控制台里）
       const known = ctx.entry?.(path)?.sensitive;
@@ -117,7 +151,7 @@ export function createViewer(path, ctx) {
     } catch (e) {
       if (e.code === "sensitive" && e.data?.level === "ask") {
         setTools([]);
-        notice({ iconName: "lock", title: "这个文件可能含密钥", text: "内容默认遮住。确认身边没有旁人、也不在共享屏幕后再显示；内容只留在这个标签页里。",
+        notice({ iconName: "lock", title: "这个文件可能含密钥", text: "内容默认遮住。确认身边没有旁人、也不在共享屏幕后再显示；内容只留在这个标签页里，没保存的修改也不会写进浏览器存储。",
           actions: [{ label: "显示内容", icon: "eye", primary: true, run: () => { v.reveal = true; load(); } }] });
       } else if (e.code === "sensitive") {
         setTools([]);
@@ -125,6 +159,10 @@ export function createViewer(path, ctx) {
       } else if (e.code === "outside") {
         setTools([]);
         notice({ iconName: "external", title: "指向项目之外", text: e.message });
+      } else if (e.status === 404 && isReload && v.doc?.loaded) {
+        v.setDeleted(true);   // 编辑过程中文件没了：保留编辑器里的内容，不换成提示页
+      } else if (e.status === 404 && ctx.docs && (ctx.docs.find(path)?.loaded || getDraft(ctx.fs.pid, path))) {
+        restoreDeleted();     // 文件没了但还有没保存的内容：照样打开，保存时重新创建
       } else if (e.status === 404) {
         notice({ iconName: "alert", title: "文件不存在", text: "可能已经被删除或改名。" });
       } else notice({ iconName: "alert", title: "无法打开", text: e.message, actions: [{ label: "重试", icon: "refresh", run: () => load() }] });
@@ -132,14 +170,174 @@ export function createViewer(path, ctx) {
     }
   }
 
+  // ------------------------------------------------------------------ 缓冲区
+  const editable = (r) => !!ctx.docs && !r.binary && !r.truncated && !r.too_large && r.encoding === "utf-8" && !r.readonly && !v.stat?.readonly;
+  const textOf = (r) => (v.doc?.loaded ? v.doc.text : r.text);
+
+  function bindDoc() {
+    if (v.doc) return;
+    v.doc = ctx.docs.get(path);
+    unDoc = v.doc.on(onDoc);
+  }
+
+  function releaseDoc() {
+    if (!v.doc) return;
+    unDoc?.();
+    unDoc = null;
+    ctx.docs.release(v.doc);
+    v.doc = null;
+    el.classList.remove("dirty");
+    cbar.hidden = true;
+  }
+
+  function onDoc(type) {
+    if (type === "change") {   // 另一栏里改了：渲染视图跟着更新（防抖）
+      if (v.mode === "rendered" && v.rerender) { clearTimeout(rerenderTimer); rerenderTimer = setTimeout(() => v.rerender?.(), 300); }
+      return;
+    }
+    if (type === "reload") { load(true); return; }
+    if (type === "saved" && v.deleted) v.setDeleted(false);   // 保存把删掉的文件重新创建了
+    if (type === "reset" && v.mode === "rendered" && v.rerender) v.rerender();
+    renderState();
+  }
+
+  /** 冲突条（以及合并时的合并条） */
+  function renderState() {
+    const d = v.doc;
+    el.classList.toggle("dirty", !!d?.dirty);
+    const c = d?.conflict;
+    const merging = v.inner?.kind === "merge";
+    if (!c && merging) { leaveMerge(); return; }   // 合并结果已保存 / 已放弃
+    cbar.hidden = !c;
+    cbar.innerHTML = "";
+    if (!c) return;
+    const text = h("div", { class: "wb-conflict-text" });
+    const row = h("div", { class: "wb-conflict-actions" });
+    const btn = (label, ic, run, cls = "") => {
+      const b = h("button", { class: `btn sm${cls}`, type: "button" });
+      b.innerHTML = `${icon(ic, "sm")}<span>${esc(label)}</span>`;
+      b.onclick = run;
+      row.append(b);
+    };
+    if (merging) {
+      const s = v.inner.summary;
+      const msg = s.threeWay
+        ? `已自动合并磁盘上的 ${s.merged} 处改动${s.conflicts ? `；${s.conflicts} 处两边都改了，先放的是你的版本（标黄）` : "，没有冲突"}。左边是磁盘上的版本，点中间的箭头把那一块搬到右边；右边可以直接改。`
+        : "没有可用的基线，不能自动合并：右边是你的版本，点中间的箭头逐块改用左边磁盘上的版本。";
+      text.innerHTML = `${icon("branch", "sm")}<span>${esc(msg)}</span>`;
+      btn("保存合并结果", "check", () => saveMerged(v.inner.text()), " primary");
+      btn("上一处", "chevronUp", () => v.inner.prev());
+      btn("下一处", "chevronDown", () => v.inner.next());
+      btn("返回编辑", "x", () => leaveMerge());
+    } else {
+      const extra = c.disk && c.disk.text == null ? " 磁盘上的新版本不能在这里对比（二进制、超过 5MB 或不是 UTF-8）。" : "";
+      text.innerHTML = `${icon("alert", "sm")}<span>${esc(CONFLICT_TEXT[c.reason] + extra)}</span>`;
+      if (c.reason === "deleted") btn("重新创建", "filePlus", () => save({ overwrite: true }), " primary");
+      else {
+        if (c.disk?.text != null) btn("对比并合并", "branch", () => enterMerge(), " primary");
+        btn("用我的版本覆盖", "filePen", () => save({ overwrite: true }));
+      }
+      btn("放弃我的修改", "undo", () => discard(), " danger-outline");
+    }
+    cbar.append(text, row);
+  }
+
+  async function save({ overwrite = false } = {}) {
+    const d = v.doc;
+    if (v.kind === "diff") { announce("对比视图不能保存"); return null; }
+    if (!d) return true;   // 只读的内容：没什么可保存的
+    if (v.inner?.kind === "merge") return saveMerged(v.inner.text());
+    if (d.conflict && !overwrite) { cbar.querySelector("button")?.focus(); announce("保存有冲突，先在顶部选择怎么处理"); return null; }
+    if (!d.dirty && !d.deleted && !overwrite) return true;
+    try {
+      const res = await d.save({ overwrite });
+      if (res) announce(`已保存 ${name}`);
+      return res;
+    } catch (e) {
+      toast(e.message, { tone: "danger", title: `保存 ${name} 失败` });
+      return null;
+    }
+  }
+
+  async function saveMerged(text) {
+    const d = v.doc, prevDisk = v.inner?.disk;
+    try {
+      const res = await d.saveMerged(text);
+      if (res) { announce(`已保存合并结果：${name}`); return res; }
+      if (d.conflict?.disk?.text != null && prevDisk) {
+        // 合并期间磁盘又变了：以刚才对比的磁盘版本为基线，把合并结果和最新版本再合一次
+        toast("文件在合并期间又被改过，已按最新的版本重新合并。", { tone: "warning" });
+        await enterMerge({ base: prevDisk.text, mine: text });
+      }
+      return null;
+    } catch (e) {
+      toast(e.message, { tone: "danger", title: `保存 ${name} 失败` });
+      return null;
+    }
+  }
+
+  async function discard() {
+    const d = v.doc;
+    if (!d) return;
+    const ok = await confirmDialog({ title: `放弃对 ${name} 的修改？`, desc: "没保存的修改会丢掉，不能撤销。", confirmText: "放弃修改", danger: true });
+    if (!ok) return;
+    try { await d.discard(); } catch (e) { toast(e.message, { tone: "danger", title: "无法读取磁盘上的版本" }); }
+  }
+
+  async function enterMerge({ base, mine } = {}) {
+    const d = v.doc, disk = d?.conflict?.disk;
+    if (disk?.text == null) return;
+    const host = h("div", { class: "wb-code wb-merge" });
+    mount({ el: host });
+    const m = await mergeView(host, { path, base: base !== undefined ? base : d.base, mine: mine ?? d.text, disk });
+    if (v.inner?.el !== host) { m.dispose(); return; }
+    m.disk = disk;
+    v.inner = m;
+    setTools([{ text: "对比并合并" }]);
+    renderState();
+    m.focus();
+  }
+
+  function leaveMerge() {
+    if (v.inner?.kind !== "merge") return;
+    v.inner.dispose();
+    v.inner = null;
+    body.innerHTML = "";
+    if (v.read) render(v.read);
+    renderState();
+  }
+
+  async function openHistory(anchor) {
+    anchor ||= tools.querySelector('[data-act="history"]') || crumbs;
+    let list;
+    try { list = (await ctx.fs.history(path)).snapshots || []; }
+    catch (e) { toast(e.code === "no_snapshots" ? "这个项目没有启用快照。" : e.message, { tone: "warning" }); return; }
+    if (!list.length) { toast("还没有快照记录过这个文件的改动。"); return; }
+    openMenu(anchor, [{ head: "与快照对比（快照里的版本 ↔ 当前）" },
+      ...list.map((s) => ({ label: snapTime(s.ts), desc: s.message || s.sha.slice(0, 10), icon: "history", onSelect: () => ctx.openDiff?.(path, s) }))],
+    { label: `${name} 的快照` });
+  }
+
+  async function restoreDeleted() {
+    bindDoc();
+    if (!v.doc.loaded) await v.doc.initDeleted(getDraft(ctx.fs.pid, path));
+    v.setDeleted(true);
+    const r = { text: v.doc.text, eol: v.doc.eol, size: v.doc.size, encoding: "utf-8", bom: false };
+    v.read = r;
+    renderState();
+    render(r);
+  }
+
+  // ------------------------------------------------------------------ 加载
   async function load(isReload = false) {
-    const st = await statOrExplain();
+    if (v.kind === "diff") return loadDiff();
+    const st = await statOrExplain(isReload);
     if (!st) return;
     v.stat = st;
     const bust = `&v=${st.mtime_ns}`;   // 外部修改后换地址，浏览器才会重新取
     const k = v.kind;
     if (k === "image" || k === "svg") return mountImage(raw() + bust, st, k === "svg");
-    if (k === "pdf") { setTools([{ text: sizeText(st.size) }, download]); return mount(frame(raw() + bust, `PDF 预览：${paths.name(path)}`)); }
+    if (k === "pdf") { setTools([{ text: sizeText(st.size) }, download]); return mount(frame(raw() + bust, `PDF 预览：${name}`)); }
     if (k === "audio" || k === "video") {
       setTools([{ text: sizeText(st.size) }, download]);
       const m = h(k, { class: `wb-media ${k}`, controls: true, preload: "metadata", src: raw() + bust });
@@ -149,50 +347,122 @@ export function createViewer(path, ctx) {
     }
     let r;
     try { r = await ctx.fs.read(path, { reveal: v.reveal }); }
-    catch (e) { notice({ iconName: "alert", title: "无法读取", text: e.message, actions: [{ label: "重试", icon: "refresh", run: () => load() }] }); return; }
+    catch (e) {
+      if (e.status === 404 && isReload && v.doc?.loaded) { v.setDeleted(true); return; }
+      notice({ iconName: "alert", title: "无法读取", text: e.message, actions: [{ label: "重试", icon: "refresh", run: () => load() }] });
+      return;
+    }
     v.read = r;
+    if (editable(r)) {
+      bindDoc();
+      await v.doc.init(r, { reveal: v.reveal });
+      if (v.deleted) v.doc.markDeleted(true);
+      renderState();
+    } else releaseDoc();
+    if (v.inner?.kind === "merge") return;   // 合并中：不打断（冲突条会跟着更新）
+    return render(r, isReload);
+  }
+
+  /** 按类型挂视图（内容已经读到） */
+  function render(r, isReload = false) {
+    const k = v.kind;
     if (r.too_large) {
       setTools([download]);
       return notice({ iconName: "file", title: `文件太大（${sizeText(r.size)}）`, text: "超过 50MB 的文件只显示信息，可以下载后查看，或在终端里用 less、tail 看。", actions: [{ ...download, primary: true }] });
     }
-    if (r.binary) return mountHex(st, r);
+    if (r.binary) return mountHex(v.stat, r);
     if (r.truncated) return mountChunks(r);
     if (r.encoding !== "utf-8") showBanner({ tone: "warning", text: "这个文件不是 UTF-8 编码，按替换字符显示，只读。" });
     else if (!v.deleted) showBanner(null);
-    if (k === "markdown") return mountToggle(r, "rendered", { rendered: { label: "预览", icon: "eye", make: () => markdownView(r.text) } });
-    if (k === "html") return mountToggle(r, "source", { rendered: { label: "沙箱渲染", icon: "globe", make: () => htmlFrame(st) } });
-    if (k === "table" && r.size <= STRUCT_MAX) return mountToggle(r, "rendered", { rendered: { label: "表格", icon: "layers", make: () => tableView(r.text, DELIM[paths.ext(path)]) } });
+    if (k === "markdown") return mountToggle(r, "rendered", { rendered: { label: "预览", icon: "eye", make: () => markdownView(textOf(r)) } });
+    if (k === "html") return mountToggle(r, "source", { rendered: { label: "沙箱渲染", icon: "globe", make: () => htmlFrame(v.stat) } });
+    if (k === "table" && r.size <= STRUCT_MAX) return mountToggle(r, "rendered", { rendered: { label: "表格", icon: "layers", make: () => tableView(textOf(r), DELIM[paths.ext(path)]) } });
     if (k === "json" && r.size <= STRUCT_MAX) {
-      let data;
-      try { data = JSON.parse(r.text); }
-      catch (e) { showBanner({ tone: "warning", text: `JSON 解析失败（${e.message}），按文本显示。` }); return mountCode(r); }
-      return mountToggle(r, isReload && v.mode ? v.mode : "rendered", { rendered: { label: "树", icon: "layers", make: () => jsonView(data) } });
+      const p = parseJson(textOf(r));
+      if (!p.ok && !(isReload && v.mode)) { showBanner({ tone: "warning", text: `JSON 解析失败（${p.error}），按文本显示。` }); return mountCode(r); }
+      return mountToggle(r, isReload && v.mode ? v.mode : "rendered", { rendered: { label: "树", icon: "layers", make: () => {
+        const q = parseJson(textOf(r));
+        return q.ok ? jsonView(q.value) : { el: h("div", { class: "empty-state wb-notice" }, `当前内容不是合法的 JSON（${q.error}），切到源码查看。`) };
+      } } });
     }
     return mountCode(r);
   }
+
+  const codeInfo = (r) => {
+    const eol = v.doc?.eol || r.eol;
+    return { text: `${sizeText(v.doc?.size ?? r.size)}${eol === "crlf" ? " · CRLF" : eol === "mixed" ? " · 混合行尾" : ""}${r.bom ? " · BOM" : ""}${v.doc ? "" : " · 只读"}` };
+  };
 
   /** 渲染视图与源码之间切换（工具栏上两个按钮，当前的一个按下） */
   function mountToggle(r, initial, views) {
     const choose = async (mode) => {
       v.mode = mode;
       const all = [{ id: "rendered", ...views.rendered }, { id: "source", label: "源码", icon: "file" }];
-      setTools([{ text: sizeText(r.size) }, ...all.map((x) => ({ label: x.label, icon: x.icon, pressed: x.id === mode, run: () => choose(x.id) })), "sep", download]);
-      if (mode === "source") await mountCode(r, true);
-      else mount(views.rendered.make());
+      setTools([{ text: sizeText(r.size) }, ...all.map((x) => ({ label: x.label, icon: x.icon, pressed: x.id === mode, run: () => choose(x.id) })), "sep", ...extras(), download]);
+      if (mode === "source") { v.rerender = null; await mountCode(r, true); return; }
+      v.rerender = () => {
+        const sc = v.inner?.el?.querySelector?.(".wb-table") || v.inner?.el;
+        const top = sc?.scrollTop || 0;
+        mount(views.rendered.make());
+        const next = v.inner?.el?.querySelector?.(".wb-table") || v.inner?.el;
+        if (next) requestAnimationFrame(() => { next.scrollTop = top; });
+      };
+      mount(views.rendered.make());
     };
     return choose(v.mode || initial);
   }
 
   async function mountCode(r, keepTools = false) {
-    if (!keepTools) setTools([{ text: `${sizeText(r.size)}${r.eol === "crlf" ? " · CRLF" : r.eol === "mixed" ? " · 混合行尾" : ""}` }, download]);
+    if (!keepTools) setTools([codeInfo(r), "sep", ...extras(), download]);
+    if (v.doc) {
+      if (v.inner?.kind === "edit") return;
+      const host = h("div", { class: "wb-code" });
+      mount({ el: host });
+      const ed = await editorView(host, v.doc, { path });
+      if (v.inner?.el !== host || !v.doc) { ed.dispose(); return; }   // 加载期间换了视图或释放了缓冲区
+      v.inner = ed;
+      if (v.pendingLine) ed.gotoLine(...v.pendingLine);
+      return;
+    }
     if (v.inner?.view && v.inner.kind === "code") { v.inner.setText(r.text); return; }
     const host = h("div", { class: "wb-code" });
     mount({ el: host });
     const cv = await readOnlyView(host, r.text, { path, eol: r.eol, size: r.size });
+    if (v.inner?.el !== host) { cv.dispose(); return; }
     cv.el = host;
     cv.kind = "code";
     v.inner = cv;
     if (v.pendingLine) cv.gotoLine(...v.pendingLine);
+  }
+
+  // ------------------------------------------------------------------ 快照对比
+  async function loadDiff() {
+    const snap = ctx.snap;
+    const label = `快照 ${snapTime(snap.ts)}`;
+    let a, b;
+    try { a = await ctx.fs.read(path, { at: snap.sha }); }
+    catch (e) { setTools([]); notice({ iconName: "alert", title: "读不到快照里的版本", text: e.message }); return; }
+    try { b = await ctx.fs.read(path); }
+    catch (e) {
+      if (e.status !== 404) { setTools([]); notice({ iconName: "alert", title: "读不到当前版本", text: e.message }); return; }
+      b = { text: "", missing: true };
+    }
+    if (a.text == null || b.text == null || a.binary || b.binary || a.truncated || b.truncated) {
+      setTools([]);
+      notice({ iconName: "file", title: "不能按文本对比", text: "快照里的版本或当前版本是二进制、超过 5MB，或者不是 UTF-8。" });
+      return;
+    }
+    showBanner(b.missing ? { tone: "warning", text: "当前文件已删除：右边是空的。" } : null);
+    const top = v.inner?.mv?.b?.scrollDOM?.scrollTop || 0;
+    const host = h("div", { class: "wb-code wb-merge" });
+    mount({ el: host });
+    const d = await snapshotDiff(host, { path, left: { text: a.text, label: `${label} 里的版本（只读）` }, right: { text: b.text, label: "磁盘上的当前版本（只读）" } });
+    if (v.inner?.el !== host) { d.dispose(); return; }
+    v.inner = d;
+    d.mv.b.scrollDOM.scrollTop = top;
+    setTools([{ text: `${label} ↔ 当前 · ${d.changed ? `${d.changed} 处差异` : "没有差异"}` },
+      { label: "上一处", icon: "chevronUp", run: () => d.prev() }, { label: "下一处", icon: "chevronDown", run: () => d.next() },
+      "sep", { label: "打开文件", icon: "file", run: () => ctx.open(path, { preview: false, focus: true }) }]);
   }
 
   function mountImage(src, st, isSvg) {
@@ -301,7 +571,7 @@ export function createViewer(path, ctx) {
     mount({ el: pre, focus: () => pre.focus() });
   }
 
-  load();
+  v.ready = load().catch(() => {});
   return v;
 }
 

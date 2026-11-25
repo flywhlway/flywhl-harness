@@ -21,6 +21,8 @@ export function fsApi(pid) {
     files: () => api.get(`${base}/files`, { timeout: 60000 }),
     search: (params, opts) => get("search", params, { timeout: 30000, ...opts }),
     diff: (path, against) => get("diff", { path, against }),
+    /** 改动过这个文件的快照（新的在前）：{ path, snapshots: [{ sha, ts, message }] } */
+    history: (path, limit = 30) => get("history", { path, limit }),
     /** 原始字节的地址：图片、音视频、PDF 直接用它当 src；download=1 让浏览器保存 */
     rawUrl: (path, { download, reveal, render } = {}) => `${base}/raw?${qs({ path, download, reveal, render })}`,
     zipUrl: (path) => `${base}/zip?${qs({ path })}`,

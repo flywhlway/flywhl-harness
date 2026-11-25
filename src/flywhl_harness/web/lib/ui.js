@@ -83,7 +83,7 @@ function trapFocus(root, e) {
  * onConfirm 抛错时对话框保持打开，并在底部显示错误（例如表单校验失败）。
  */
 export function dialog({ title, desc = "", tone = "", iconName = "info", body = null, confirmText = "确定", cancelText = "取消",
-  danger = false, wide = false, onConfirm = null, hideCancel = false }) {
+  danger = false, wide = false, onConfirm = null, hideCancel = false, extra = [] }) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
     const id = "dlg-" + Math.random().toString(36).slice(2, 8);
@@ -98,6 +98,12 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
     const foot = h("div", { class: "dialog-foot" });
     const cancel = h("button", { class: "btn", type: "button" }, cancelText);
     const ok = h("button", { class: `btn ${danger ? "danger" : "primary"}`, type: "button" }, confirmText);
+    // extra：确认 / 取消之外的按钮（例如关闭未保存的文件时的“不保存”），点了直接以它的 value 关闭
+    for (const x of extra) {
+      const b = h("button", { class: `btn${x.danger ? " danger-outline" : ""}`, type: "button" }, x.label);
+      b.onclick = () => close(x.value);
+      foot.append(b);
+    }
     if (!hideCancel) foot.append(cancel);
     foot.append(ok);
     box.append(bodyEl, foot);
@@ -136,6 +142,11 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
 }
 
 export const confirmDialog = (opts) => dialog({ iconName: opts.danger ? "alert" : "info", tone: opts.danger ? "danger" : "", ...opts });
+
+/** 关闭或离开未保存的文件：resolve("save" | "discard" | null（取消）) */
+export const unsavedDialog = ({ title, desc, saveText = "保存", discardText = "不保存" }) =>
+  dialog({ title, desc, iconName: "alert", tone: "warning", confirmText: saveText, onConfirm: () => "save",
+    extra: [{ label: discardText, value: "discard", danger: true }] });
 
 /** validate(value) 返回非空字符串时，对话框保持打开并显示这段错误 */
 export function promptDialog({ title, desc, label, placeholder = "", value = "", multiline = true, confirmText = "确定", danger = false, help = "", validate = null }) {

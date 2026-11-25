@@ -10,6 +10,7 @@
 import { $, h, isMac, modKey } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, setTitle, toast } from "../lib/ui.js";
+import { DocRegistry } from "./doc.js";
 import { EditorArea } from "./editors.js";
 import { onEvents, onStatus } from "./events.js";
 import { fsApi, paths } from "./fsapi.js";
@@ -85,6 +86,7 @@ export class Workbench {
     this.statusbar = h("footer", { class: "wb-statusbar", "aria-label": "工作台状态" });
 
     this.tree = new FileTree(this);
+    this.docs = new DocRegistry(this);   // 打开着的文本缓冲区（两栏共用、未保存的修改、冲突）
     this.editors = new EditorArea(this);
     this.search = new SearchPanel(this);
     this.quick = new QuickOpen(this);
@@ -356,12 +358,16 @@ export class Workbench {
       { group: g, label: this.state.get("layout").navHidden ? "显示主导航" : "隐藏主导航", icon: "menu", keywords: "nav sidebar", run: () => this.toggleNav() },
     ];
     const cur = this.activePath();
+    const curTab = this.editors.group().current();
     if (cur) {
+      if (!curTab?.diff) cmds.push({ group: g, label: "保存", icon: "check", hint: `${modKey} S`, keywords: "save write", run: () => this.editors.saveActive() });
+      if (!curTab?.diff) cmds.push({ group: g, label: "与快照对比…", icon: "history", keywords: "diff snapshot history compare", run: () => curTab?.viewer?.openHistory() });
       cmds.push({ group: g, label: "在文件树中定位当前文件", icon: "folder", keywords: "reveal", run: () => { this.showView("explorer", { focus: false }); this.tree.reveal(cur, { focus: true }); } });
       cmds.push({ group: g, label: "向右拆分", icon: "panel", hint: `${modKey} \\`, keywords: "split", run: () => this.editors.splitRight() });
       cmds.push({ group: g, label: "关闭当前标签", icon: "x", hint: isMac ? "⌥ W" : "Alt W", keywords: "close tab", run: () => this.editors.closeActive() });
       cmds.push({ group: g, label: "关闭全部标签", icon: "x", keywords: "close all tabs", run: () => this.editors.closeAll() });
     }
+    if (this.docs.dirty().length) cmds.push({ group: g, label: `全部保存（${this.docs.dirty().length} 个文件）`, icon: "check", hint: isMac ? "⌘ ⌥ S" : "Ctrl Alt S", keywords: "save all", run: () => this.editors.saveAll() });
     cmds.push({ group: g, label: "重新打开刚关闭的标签", icon: "undo", hint: isMac ? "⌥ ⇧ T" : "Alt ⇧ T", keywords: "reopen", run: () => this.editors.reopenClosed() });
     for (const slot of ["bottom", "right"]) for (const p of panelsIn(slot)) cmds.push({ group: g, label: `显示或收起${p.title}`, icon: p.icon, hint: p.shortcut, run: () => this.togglePanel(slot, p.id) });
     for (const p of this.state.get("recent").slice(0, 8)) cmds.push({ group: "最近打开的文件", label: paths.name(p), hint: paths.parent(p), icon: "file", keywords: p, run: () => this.open(p, { focus: true }) });
@@ -375,6 +381,8 @@ export class Workbench {
     const k = e.key.toLowerCase();
     const inside = this.el.contains(document.activeElement) || document.activeElement === document.body;
     if (mod && !e.shiftKey && !e.altKey && k === "p") { this.quick.open(); return true; }
+    if (mod && e.altKey && !e.shiftKey && e.code === "KeyS") { this.editors.saveAll(); return true; }   // ⌥S 在 Mac 上 e.key 是 ß，看 code
+    if (mod && !e.shiftKey && !e.altKey && k === "s") { this.editors.saveActive(); return true; }
     if (mod && e.shiftKey && k === "f") { this.showView("search"); return true; }
     if (mod && e.shiftKey && k === "e") { this.showView("explorer"); return true; }
     if (mod && !e.shiftKey && k === "b") { this.toggleSide(); return true; }

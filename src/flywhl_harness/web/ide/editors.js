@@ -2,12 +2,15 @@
 // - 单击打开的是预览态（斜体），下次单击会被替换；双击标签或从树里双击 / Enter 打开就固定。
 // - 关闭：标签上的 ×、中键、⌘W（浏览器占用时用 ⌥W）；⌘⇧T / ⌥⇧T 重开刚关的；⌃Tab / ⌥] 按最近使用切换。
 // - 标签可以拖拽排序、拖到另一栏；放不下时横向滚动，末尾的下拉按钮列出全部标签。
-// - 查看器按需创建，每栏只保留最近用过的 8 个，其余释放、再次切过来时重建。
+// - 查看器按需创建，每栏只保留最近用过的 8 个（有未保存修改的不释放），其余释放、再次切过来时重建。
+// - 编辑过的标签自动固定；有未保存修改时标签上是圆点，关闭时问“保存 / 不保存 / 取消”；离开页面时浏览器会提醒。
+// - 快照对比标签（t.diff = { sha, ts, message }）和普通标签分开：同一个文件可以同时开着两种。
 import { esc, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { announce, openMenu } from "../lib/ui.js";
+import { announce, openMenu, toast, unsavedDialog } from "../lib/ui.js";
+import { hasDraft } from "./drafts.js";
 import { paths } from "./fsapi.js";
-import { createViewer } from "./preview.js";
+import { createViewer, snapTime } from "./preview.js";
 import { watch } from "./events.js";
 
 const LIVE = 8;
@@ -22,6 +25,66 @@ export class EditorArea {
     this.closed = [];       // 最近关闭的，⌘⇧T 用
     this.listeners = new Set();
     this.addGroup();
+    this.unDocs = wb.docs.onState((doc, type) => this.onDocState(doc, type));
+    // 有未保存的修改时离开页面先提醒（≤1MB 的非敏感草稿刷新后还能恢复，但更大的、敏感文件的不能）
+    this.onUnload = (e) => { if (this.wb.docs.dirty().length) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("beforeunload", this.onUnload);
+  }
+
+  /** 标签有没有未保存的修改：缓冲区还没建（刷新后没切过去的标签）时看有没有草稿 */
+  tabDirty(t) {
+    if (t.diff) return false;
+    const d = this.wb.docs.find(t.path);
+    return d ? d.dirty : hasDraft(this.wb.pid, t.path);
+  }
+
+  /** 另一个（非对比）标签也开着同一个文件 */
+  otherTab(t) { return this.groups.some((g) => g.tabs.some((x) => x !== t && !x.diff && x.path === t.path)); }
+
+  onDocState(doc, type) {
+    if (type === "change") return;
+    for (const g of this.groups) for (const t of g.tabs) {
+      if (t.path !== doc.path || t.diff) continue;
+      if (type === "dirty" && doc.dirty && t.preview) t.preview = false;   // 编辑过就固定，不会被下一次单击替换
+      if (type === "saved" && t.deleted) { t.deleted = false; t.viewer?.setDeleted(false); }
+      else if (doc.loaded && !!t.deleted !== doc.deleted) t.deleted = doc.deleted;   // 例如刷新后按“已删除”恢复的草稿
+      g.renderTab(t);
+    }
+    if (type === "dirty" || type === "saved") this.emit();
+  }
+
+  /** ⌘S：保存当前标签 */
+  saveActive() {
+    const t = this.group().current();
+    if (!t) return;
+    if (t.diff) { announce("对比视图不能保存"); return; }
+    this.group().saveTab(t);
+  }
+
+  /** ⌘⌥S：保存全部。有冲突或出错的留着，最后列出来 */
+  async saveAll() {
+    // 刷新后还没切过去的标签只有草稿、没有缓冲区：先建出来
+    for (const g of this.groups) for (const t of g.tabs) {
+      if (!t.diff && !this.wb.docs.find(t.path) && hasDraft(this.wb.pid, t.path)) { g.ensureViewer(t); await t.viewer.ready; }
+    }
+    const docs = this.wb.docs.dirty();
+    const failed = [];
+    for (const d of docs) {
+      if (d.conflict) { failed.push(d.path); continue; }
+      try { if (!(await d.save())) failed.push(d.path); } catch { failed.push(d.path); }
+    }
+    if (failed.length) toast(`${failed.map((p) => paths.name(p)).join("、")} 没有保存：有冲突或出错，请到对应标签处理。`, { tone: "warning", title: `${failed.length} 个文件没有保存` });
+    else announce(docs.length ? `已保存 ${docs.length} 个文件` : "没有需要保存的文件");
+    return !failed.length;
+  }
+
+  /** 打开快照对比标签（快照里的版本 ↔ 当前） */
+  openDiff(path, snap) {
+    const g = this.group();
+    const t = g.find(path, snap.sha) || g.add(path, { diff: { sha: snap.sha, ts: snap.ts, message: snap.message || "" } });
+    g.activate(t, { focus: true });
+    this.emit();
+    return t;
   }
 
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -89,19 +152,32 @@ export class EditorArea {
 
   reopenClosed() {
     const last = this.closed.pop();
-    if (last) this.open(last.path, { preview: false, group: Math.min(last.group, this.groups.length - 1) });
-    else announce("没有刚关闭的标签");
+    if (!last) { announce("没有刚关闭的标签"); return; }
+    if (last.diff) { this.active = Math.min(last.group, this.groups.length - 1); this.openDiff(last.path, last.diff); return; }
+    this.open(last.path, { preview: false, group: Math.min(last.group, this.groups.length - 1) });
   }
 
   cycle(dir = 1) { this.group().cycle(dir); }
 
-  closeAll() { for (const g of [...this.groups].reverse()) for (const t of [...g.tabs]) g.close(t, { quiet: true }); }
+  /** 关闭全部：有未保存的先问一次（全部保存 / 全部不保存 / 取消） */
+  async closeAll() {
+    const dirty = [...new Set(this.groups.flatMap((g) => g.tabs.filter((t) => this.tabDirty(t)).map((t) => t.path)))];
+    if (dirty.length) {
+      const choice = await unsavedDialog({ title: `${dirty.length} 个文件有没保存的修改`, desc: `${dirty.slice(0, 6).map((p) => paths.name(p)).join("、")}${dirty.length > 6 ? " 等" : ""}。不保存的话，这些修改会丢掉。`, saveText: "全部保存", discardText: "全部不保存" });
+      if (!choice) return false;
+      if (choice === "save" && !(await this.saveAll())) return false;
+    }
+    for (const g of [...this.groups].reverse()) for (const t of [...g.tabs]) await g.close(t, { quiet: true, force: true });
+    for (const p of dirty) this.wb.docs.discard(p);   // 标签都关了才丢：缓冲区这时已经没有查看器引用
+    return true;
+  }
 
   /** 文件变更：打开着的标签重新加载；被删的标为已删除 */
   onFsEvent(msg) {
     if (msg.type !== "fs") return;
     const removed = new Set(), modified = new Set(), added = new Set();
     for (const c of msg.changes || []) (c.kind === "removed" ? removed : c.kind === "added" ? added : modified).add(c.path);
+    for (const p of removed) this.wb.docs.find(p)?.markDeleted(true);   // 没有标签的缓冲区（有未保存修改）也要知道
     for (const g of this.groups) for (const t of g.tabs) {
       if (removed.has(t.path)) { t.deleted = true; t.viewer?.setDeleted(true); g.renderTab(t); }
       else if ((modified.has(t.path) || added.has(t.path)) && t.viewer) {
@@ -114,6 +190,7 @@ export class EditorArea {
 
   /** 树里改名或移动之后：标签跟着换路径（目录改名时它下面的文件也换） */
   renamed(from, to) {
+    this.wb.docs.rename(from, to);   // 缓冲区（含未保存的修改）和草稿跟着换路径
     for (const g of this.groups) for (const t of g.tabs) {
       if (t.path === from || t.path.startsWith(from + "/")) {
         const next = to + t.path.slice(from.length);
@@ -129,6 +206,7 @@ export class EditorArea {
   }
 
   removed(list) {
+    for (const d of [...this.wb.docs.docs.values()]) if (list.some((p) => d.path === p || d.path.startsWith(p + "/"))) d.markDeleted(true);
     for (const g of this.groups) for (const t of g.tabs) {
       if (list.some((p) => t.path === p || t.path.startsWith(p + "/"))) { t.deleted = true; t.viewer?.setDeleted(true); g.renderTab(t); }
     }
@@ -147,7 +225,7 @@ export class EditorArea {
 
   persist() {
     this.wb.state.set("tabs", {
-      groups: this.groups.map((g) => ({ tabs: g.tabs.map((t) => ({ path: t.path, preview: t.preview })), active: g.tabs.indexOf(g.current()) })),
+      groups: this.groups.map((g) => ({ tabs: g.tabs.map((t) => ({ path: t.path, preview: t.preview, diff: t.diff || undefined })), active: g.tabs.indexOf(g.current()) })),
       activeGroup: this.active,
     });
   }
@@ -158,7 +236,7 @@ export class EditorArea {
     saved.groups.slice(0, 2).forEach((sg, gi) => {
       if (!sg.tabs?.length) return;
       const g = this.groups[gi] || this.addGroup();
-      for (const t of sg.tabs) g.add(t.path, { preview: !!t.preview, lazy: true });
+      for (const t of sg.tabs) g.add(t.path, { preview: !!t.preview, lazy: true, diff: t.diff?.sha ? t.diff : null });
       const act = g.tabs[sg.active] || g.tabs[0];
       if (act) g.activate(act);
     });
@@ -166,7 +244,11 @@ export class EditorArea {
     this.emit();
   }
 
-  dispose() { for (const g of this.groups) g.dispose(); }
+  dispose() {
+    for (const g of this.groups) g.dispose();
+    this.unDocs?.();
+    window.removeEventListener("beforeunload", this.onUnload);
+  }
 }
 
 class Group {
@@ -203,11 +285,12 @@ class Group {
 
   current() { return this.mru.length ? this.mru[this.mru.length - 1] : null; }
 
-  find(path) { return this.tabs.find((t) => t.path === path); }
+  /** sha 为空找普通标签，否则找这个快照的对比标签 */
+  find(path, sha = null) { return this.tabs.find((t) => t.path === path && (t.diff?.sha || null) === sha); }
 
-  add(path, { preview = false, lazy = false, reveal = false } = {}) {
+  add(path, { preview = false, lazy = false, reveal = false, diff = null } = {}) {
     const id = `wbtab-${++tabSeq}`;
-    const t = { id, path, preview, reveal, viewer: null, deleted: false };
+    const t = { id, path, preview: diff ? false : preview, reveal, viewer: null, deleted: false, diff };
     t.tab = h("div", { class: "wb-tab", role: "tab", id, tabindex: "-1", "aria-controls": `${id}-panel`, draggable: "true" });
     t.panel = h("div", { class: "wb-panel", role: "tabpanel", id: `${id}-panel`, "aria-labelledby": id, hidden: true });
     t.tab.addEventListener("click", (e) => { if (!e.target.closest(".wb-tab-close")) this.activate(t, { focus: false }); });
@@ -232,11 +315,12 @@ class Group {
       return t;
     }
     const pv = this.tabs.find((x) => x.preview);
-    if (preview && pv) {   // 预览态的标签只有一个：替换它
+    if (preview && pv && !this.area.tabDirty(pv)) {   // 预览态的标签只有一个：替换它（有未保存修改的不替换）
       pv.viewer?.dispose();
       pv.viewer = null;
       pv.panel.innerHTML = "";
       pv.path = path;
+      pv.diff = null;
       pv.deleted = false;
       pv.reveal = reveal;
       this.renderTab(pv);
@@ -248,14 +332,16 @@ class Group {
 
   renderTab(t) {
     const name = paths.name(t.path);
-    const dup = this.area.groups.some((g) => g.tabs.some((x) => x !== t && paths.name(x.path) === name));
-    t.tab.className = `wb-tab${t.preview ? " preview" : ""}${t.deleted ? " deleted" : ""}${this.current() === t ? " active" : ""}`;
-    t.tab.title = t.path + (t.deleted ? "（已删除）" : "");
-    t.tab.innerHTML = `<span class="wb-ic">${icon("file", "sm")}</span><span class="wb-tab-name">${esc(name)}</span>`
+    const dirty = this.area.tabDirty(t);
+    const dup = !t.diff && this.area.groups.some((g) => g.tabs.some((x) => x !== t && !x.diff && paths.name(x.path) === name));
+    const label = t.diff ? `${name}（快照 ${snapTime(t.diff.ts)}）` : name;
+    t.tab.className = `wb-tab${t.preview ? " preview" : ""}${t.deleted ? " deleted" : ""}${dirty ? " dirty" : ""}${t.diff ? " diff" : ""}${this.current() === t ? " active" : ""}`;
+    t.tab.title = t.path + (t.diff ? ` · 快照 ${snapTime(t.diff.ts)} ↔ 当前` : "") + (t.deleted ? "（已删除）" : "") + (dirty ? "（未保存）" : "");
+    t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(t.diff ? `${name} ↔ 快照` : name)}</span>`
       + (dup ? `<span class="wb-tab-dir">${esc(paths.parent(t.path) || "./")}</span>` : "")
-      + `<button class="wb-tab-close" type="button" tabindex="-1" aria-label="关闭 ${esc(name)}">${icon("x", "sm")}</button>`;
+      + `<button class="wb-tab-close" type="button" tabindex="-1" aria-label="关闭 ${esc(label)}"><span class="wb-tab-dot" aria-hidden="true"></span>${icon("x", "sm")}</button>`;
     t.tab.querySelector(".wb-tab-close").onclick = (e) => { e.stopPropagation(); this.close(t); };
-    t.tab.setAttribute("aria-label", `${name}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}`);
+    t.tab.setAttribute("aria-label", `${label}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}`);
   }
 
   activate(t, { focus = false } = {}) {
@@ -267,40 +353,67 @@ class Group {
       x.tab.setAttribute("aria-selected", String(on));
       x.tab.tabIndex = on ? 0 : -1;
     }
-    if (!t.viewer) {
-      t.viewer = createViewer(t.path, { fs: this.area.wb.fs, open: (p, o) => this.area.wb.open(p, o), reveal: t.reveal, entry: (p) => this.area.wb.tree.nodes.get(p) });
-      t.panel.append(t.viewer.el);
-      if (t.deleted) t.viewer.setDeleted(true);
-    }
+    this.ensureViewer(t);
     this.trim();
     t.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
     if (focus) t.viewer.focus();
     this.area.emit();
   }
 
-  /** 只保留最近用过的 LIVE 个查看器 */
-  trim() {
-    const keep = new Set(this.mru.slice(-LIVE));
-    for (const t of this.tabs) if (t.viewer && !keep.has(t)) { t.viewer.dispose(); t.viewer = null; t.panel.innerHTML = ""; }
+  ensureViewer(t) {
+    if (t.viewer) return t.viewer;
+    const wb = this.area.wb;
+    t.viewer = createViewer(t.path, { fs: wb.fs, docs: wb.docs, open: (p, o) => wb.open(p, o), openDiff: (p, s) => this.area.openDiff(p, s),
+      reveal: t.reveal, entry: (p) => wb.tree.nodes.get(p), snap: t.diff });
+    t.panel.append(t.viewer.el);
+    if (t.deleted) t.viewer.setDeleted(true);
+    return t.viewer;
   }
 
-  close(t, { quiet = false } = {}) {
+  /** 只保留最近用过的 LIVE 个查看器（有未保存修改的留着：冲突条、合并进度都在查看器里） */
+  trim() {
+    const keep = new Set(this.mru.slice(-LIVE));
+    for (const t of this.tabs) if (t.viewer && !keep.has(t) && !this.area.tabDirty(t)) { t.viewer.dispose(); t.viewer = null; t.panel.innerHTML = ""; }
+  }
+
+  /** 保存一个标签；冲突或失败时切到它，让人看到冲突条。返回是否已经没有未保存的修改 */
+  async saveTab(t) {
+    const v = this.ensureViewer(t);
+    await v.ready;
+    const res = await v.save();
+    const ok = !!res && !this.area.wb.docs.find(t.path)?.dirty;
+    if (!ok && this.current() !== t) this.activate(t);
+    return ok;
+  }
+
+  /** 关闭标签。有未保存的修改且没有别的标签开着同一个文件时先问；force：已经问过了。返回是否真的关了 */
+  async close(t, { quiet = false, force = false } = {}) {
+    let drop = false;
+    if (!force && this.area.tabDirty(t) && !this.area.otherTab(t)) {
+      if (this.current() !== t) this.activate(t);
+      const choice = await unsavedDialog({ title: `要保存对 ${paths.name(t.path)} 的修改吗？`, desc: "不保存的话，这些修改会丢掉。" });
+      if (!choice) return false;
+      if (choice === "save" && !(await this.saveTab(t))) return false;
+      drop = choice === "discard";
+    }
     const i = this.tabs.indexOf(t);
-    if (i < 0) return;
+    if (i < 0) return false;
     t.viewer?.dispose();
+    if (drop) this.area.wb.docs.discard(t.path);   // 查看器释放之后再丢，缓冲区直接回收
     t.tab.remove();
     t.panel.remove();
     clearTimeout(t.reloadTimer);
     this.tabs.splice(i, 1);
     const wasCurrent = this.current() === t;
     this.mru = this.mru.filter((x) => x !== t);
-    if (!t.preview) this.area.closed.push({ path: t.path, group: this.index });
+    if (!t.preview) this.area.closed.push({ path: t.path, group: this.index, diff: t.diff });
     if (this.area.closed.length > 20) this.area.closed.shift();
     this.renderEmpty();
-    if (!this.tabs.length && this.index > 0) { this.area.removeGroup(this); return; }
+    if (!this.tabs.length && this.index > 0) { this.area.removeGroup(this); return true; }
     if (wasCurrent && this.current()) this.activate(this.current(), { focus: !quiet && this.el.contains(document.activeElement) });
     if (!quiet) announce(`已关闭 ${paths.name(t.path)}`);
     this.area.emit();
+    return true;
   }
 
   cycle(dir) {
@@ -325,7 +438,7 @@ class Group {
     else if (e.key === "ArrowLeft") j = (i - 1 + this.tabs.length) % this.tabs.length;
     else if (e.key === "Home") j = 0;
     else if (e.key === "End") j = this.tabs.length - 1;
-    else if (e.key === "Delete") { e.preventDefault(); this.close(this.tabs[i]); this.current()?.tab.focus(); return; }
+    else if (e.key === "Delete") { e.preventDefault(); this.close(this.tabs[i]).then(() => this.current()?.tab.focus()); return; }
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.activate(this.tabs[i], { focus: true }); return; }
     if (j == null) return;
     e.preventDefault();
@@ -371,9 +484,10 @@ class Group {
       this.area.emit();
       return;
     }
-    // 拖到另一栏：在这里打开，原栏关掉
-    this.open(t.path, { preview: false });
-    src.close(t, { quiet: true });
+    // 拖到另一栏：在这里打开，原栏关掉（缓冲区两边共用，未保存的修改不受影响）
+    if (t.diff) this.area.openDiff(t.path, t.diff);
+    else this.open(t.path, { preview: false });
+    src.close(t, { quiet: true, force: true });
   }
 
   dispose() { for (const t of this.tabs) { t.viewer?.dispose(); clearTimeout(t.reloadTimer); } }
