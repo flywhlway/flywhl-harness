@@ -2,3 +2,5 @@
 src/flywhl_harness/web/vendor/**/*.js -diff linguist-generated
 src/flywhl_harness/web/vendor/*.js -diff linguist-generated
 scripts/vendor/package-lock.json linguist-generated
+# 预览夹具按字节原样入库（crlf.txt 必须保留 CRLF）
+tests/fixtures/ide/** -text
