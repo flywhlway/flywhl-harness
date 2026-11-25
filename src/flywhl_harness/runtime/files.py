@@ -626,6 +626,18 @@ class FileService:
             raise FileError(400, "invalid", str(e)) from None
         return {"path": rel, "against": against, "diff": text}
 
+    async def history(self, path: str | None, limit: int = 30) -> dict[str, Any]:
+        """改过这个文件的快照（新的在前），给编辑器的“与快照对比”用。"""
+        rel = norm_rel(path)
+        if not rel:
+            raise FileError(400, "invalid", "需要文件路径")
+        if self.zone(rel) == "hidden" or self._sensitive(rel) is not None:
+            raise FileError(403, "sensitive", f"{rel} 不能查看快照")
+        if self.shadow is None or not self.shadow.enabled:
+            raise FileError(409, "no_snapshots", "这个项目没有启用快照")
+        rows = await self.shadow.log(max(1, min(int(limit), 100)), path=rel)
+        return {"path": rel, "snapshots": rows}
+
     # ------------------------------------------------------------------ 写：路径
     def resolve_write(self, path: str | None, *, reveal: bool = False) -> tuple[str, Path]:
         """写内容：跟随软链接（编辑软链接就是编辑它指向的文件），目标必须在根内、不在保护区、不是凭证档。"""

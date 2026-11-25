@@ -307,11 +307,15 @@ class ShadowGit:
                 return changed
             return await asyncio.to_thread(run)
 
-    async def log(self, limit: int = 30) -> list[dict]:
+    async def log(self, limit: int = 30, path: str | None = None) -> list[dict]:
+        """最近的快照。给了 path（工作区内的相对路径）就只列改过这个文件的快照。"""
         if not self.enabled or not (self.git_dir / "HEAD").exists():
             return []
+        args = ["log", f"-{limit}", "--format=%H%x09%ct%x09%s"]
+        if path is not None:
+            args += ["--", f":(literal){path}"]   # literal：路径里的 * ? [ 不当通配符
         async with self._lock:
-            out = await asyncio.to_thread(self._git, "log", f"-{limit}", "--format=%H%x09%ct%x09%s", check=False)
+            out = await asyncio.to_thread(self._git, *args, check=False)
         rows = []
         for line in out.splitlines():
             sha, ts, msg = (line.split("\t", 2) + ["", ""])[:3]

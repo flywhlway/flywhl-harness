@@ -85,6 +85,10 @@ def files_router(dep: Callable[..., Awaitable[Harness]]) -> APIRouter:
     async def diff(path: str, against: str, h: Harness = Depends(dep)):
         return await _acall(files_for(h).diff(path, against))
 
+    @r.get("/history")
+    async def history(path: str, limit: int = 30, h: Harness = Depends(dep)):
+        return await _acall(files_for(h).history(path, limit))
+
     # ------------------------------------------------------------------ 写
     @r.put("/write")
     async def write(body: WriteBody, h: Harness = Depends(dep)):

@@ -361,3 +361,54 @@ async def test_write_api_and_immediate_push(tmp_path):
         assert cross.status_code == 403
     assert files_for(h).human_edits.keys() >= {"a.txt"}
     await hub.aclose()
+
+
+async def test_crlf_and_bom_round_trip_over_http(tmp_path):
+    """编辑器的保存路径：读到的 text 原样带着 \\r\\n，改一行再写回去，磁盘上逐字节就是预期（BOM 也还在）。"""
+    h, pool, app, ws = _app(tmp_path)
+    (ws / "w.txt").write_bytes(b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\n")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:
+        r = (await c.get("/api/fs/read", params={"path": "w.txt"})).json()
+        assert r["eol"] == "crlf" and r["bom"] is True and r["text"] == "one\r\ntwo\r\nthree\r\n"
+        edited = r["text"].replace("two", "TWO")
+        w = await c.put("/api/fs/write", json={"path": "w.txt", "text": edited, "base_etag": r["etag"]})
+        assert w.status_code == 200, w.json()
+        assert (ws / "w.txt").read_bytes() == b"\xef\xbb\xbfone\r\nTWO\r\nthree\r\n"
+        again = (await c.get("/api/fs/read", params={"path": "w.txt"})).json()
+        assert again["etag"] == w.json()["etag"] and again["eol"] == "crlf"
+        # 混用行尾也原样写回：编辑器按 "\n" 分行，"\r" 留在行里
+        mixed = "a\r\nb\nc\r\n"
+        w2 = await c.put("/api/fs/write", json={"path": "w.txt", "text": mixed, "base_etag": again["etag"], "bom": False})
+        assert w2.status_code == 200 and (ws / "w.txt").read_bytes() == mixed.encode()
+
+
+async def test_history_lists_snapshots_that_touched_the_file(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("v1\n")
+    (ws / "b.txt").write_text("other\n")
+    (ws / ".env").write_text("K=1\n")
+    h = make_harness(ws, ["好"], snapshots=True)
+    pool = HarnessPool(h, overrides=ServeOverrides(provider="mock"), auto_recover=False)
+    pool.start()
+    app = create_app(h, auto_recover=False, pool=pool)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:
+        etag = (await c.get("/api/fs/stat", params={"path": "a.txt"})).json()["etag"]
+        w = (await c.put("/api/fs/write", json={"path": "a.txt", "text": "v2\n", "base_etag": etag})).json()
+        sha = w["snapshot"]["sha"]
+        assert sha
+        hist = (await c.get("/api/fs/history", params={"path": "a.txt"})).json()
+        assert hist["path"] == "a.txt" and hist["snapshots"][0]["sha"] == sha
+        assert hist["snapshots"][0]["message"] == "before human edit"
+        old = (await c.get("/api/fs/read", params={"path": "a.txt", "at": sha})).json()
+        assert old["text"] == "v1\n"
+        assert (await c.get("/api/fs/history", params={"path": "never.txt"})).json()["snapshots"] == []
+        assert (await c.get("/api/fs/history", params={"path": ".env"})).status_code == 403
+        assert (await c.get("/api/fs/history", params={"path": "-p"})).json()["snapshots"] == []
+        assert (await c.get(f"/api/p/{pool.default_id}/fs/history", params={"path": "a.txt"})).status_code == 200
+    (tmp_path / "nosnap").mkdir()
+    h2, _, app2, ws2 = _app(tmp_path / "nosnap")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url=ORIGIN) as c:
+        (ws2 / "x.txt").write_text("x")
+        r = await c.get("/api/fs/history", params={"path": "x.txt"})
+        assert r.status_code == 409 and r.json()["code"] == "no_snapshots"
