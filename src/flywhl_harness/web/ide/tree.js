@@ -517,7 +517,8 @@ export class FileTree {
       items.push({ label: "复制路径", icon: "copy", onSelect: () => this.copyPaths(ts, true) });
       items.push({ label: "复制相对路径", icon: "copy", onSelect: () => this.copyPaths(ts, false) });
     }
-    items.push({ label: "在终端中打开", icon: "terminal", disabled: !term, desc: term ? "" : "终端未启用", onSelect: () => this.wb.openTerminal(dir) });
+    // 终端没开时也能点：弹出服务端给的原因（怎么打开）
+    items.push({ label: "在终端中打开", icon: "terminal", desc: term ? "" : "未启用", onSelect: () => this.wb.openTerminal(dir) });
     if (one) items.push({ label: one.kind === "dir" ? "下载为 zip" : "下载", icon: "download", disabled: one.sensitive === "deny" || one.outside, onSelect: () => this.download(one) });
     items.push("sep", { label: "全部折叠", icon: "layers", onSelect: () => this.collapseAll() });
     openMenu(anchor, items, { align: "start", label: "文件操作" });

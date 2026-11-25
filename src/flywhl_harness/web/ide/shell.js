@@ -329,21 +329,26 @@ export class Workbench {
     const open = slot === "bottom" ? L.bottomOpen : L.rightOpen;
     const cur = slot === "bottom" ? L.bottomPanel : L.rightPanel;
     const target = id || cur || panelsIn(slot)[0]?.id;
-    if (!target) { toast(slot === "bottom" ? "终端没有启用" : "没有可以显示的面板"); return; }
+    if (!target) { if (slot === "bottom") this.terminalOff(); else toast("没有可以显示的面板"); return; }
     if (open && cur === target) this.closePanel(slot); else this.openPanel(slot, target);
+  }
+
+  /** 终端没开时说明原因（服务端在 /api/info 里给出：--expose 没加 --terminal、--no-token、缺 [ide] 依赖……） */
+  terminalOff() {
+    toast(this.app.info?.capabilities?.terminal?.reason || "这个服务没有启用集成终端", { title: "终端不可用", tone: "warning", timeout: 8000 });
   }
 
   /** 右键菜单里的“在终端中打开”：终端面板注册后它会提供 openAt(cwd) */
   openTerminal(cwd) {
     const api = this.openPanel("bottom", "terminal");
-    if (!api) { toast("终端没有启用"); return; }
+    if (!api) { this.terminalOff(); return; }
     api.openAt?.(cwd);
   }
 
   /** Ctrl+⇧+`：新开一个终端 */
   newTerminal() {
     const api = this.openPanel("bottom", "terminal");
-    if (!api) { toast("终端没有启用"); return; }
+    if (!api) { this.terminalOff(); return; }
     api.newTerminal?.();
   }
 
