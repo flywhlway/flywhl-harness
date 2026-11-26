@@ -1,6 +1,6 @@
 // HTTP 客户端：同源请求自动带上访问令牌 cookie；错误统一抛出带中文说明的 ApiError。
 // 多项目：当前在非默认项目里时，控制面的 /api/… 改走 /api/p/<项目>/…（服务端两处挂的是同一份路由）。
-// 项目清单、目录补全、文件变更事件是全局接口，不改写；已经写明 /api/p/<项目>/… 的路径（工作台按项目常驻）也不改写。
+// 项目清单、目录补全、文件变更事件、配置（用户配置对所有项目生效，按 ?project= 指定看哪个项目）是全局接口，不改写；已经写明 /api/p/<项目>/… 的路径（工作台按项目常驻）也不改写。
 // 视图照常写 /api/…，切换项目只改这里的前缀。
 
 export class ApiError extends Error {
@@ -9,7 +9,7 @@ export class ApiError extends Error {
 }
 
 let scope = "";
-const GLOBAL = /^\/api\/(projects|dirs|events|p)(\/|\?|$)/;
+const GLOBAL = /^\/api\/(projects|dirs|events|config|p)(\/|\?|$)/;
 
 /** 切换当前项目：pid 为空表示默认项目（沿用 /api/…） */
 export function setScope(pid) { scope = pid ? `/api/p/${encodeURIComponent(pid)}` : ""; }

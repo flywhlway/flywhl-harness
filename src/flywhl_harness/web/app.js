@@ -11,6 +11,8 @@ import { mountApprovals, mountRuns, mountTools } from "./views/pages.js";
 import { addProjectDialog, fetchProjects, manageProjects, openSwitcher, renderSwitcher } from "./views/projects.js";
 import { mountSession } from "./views/session.js";
 import { mountSettings } from "./views/settings.js";
+import { mountConfig } from "./views/config.js";
+import { onEvents } from "./ide/events.js";
 import { mountWorkbench } from "./ide/shell.js";
 import { registerTerminal } from "./ide/terminal.js";
 import { openSnapshotDiff, pasteToTerminal, registerSessionPanel } from "./ide/agent.js";
@@ -44,6 +46,7 @@ const app = {
   openProject: (pid) => { closeNav(); app.navigate(linkFor(pid || app.defaultPid, "/")); },
   refreshProjects: () => loadProjects(),
   reloadProject: () => { app.pid = null; route(); },   // 项目的 Harness 重建后：重新取信息、会话与审批
+  refreshInfo: () => refreshInfo(),                    // 配置热更新后：侧边栏的供应商与模型、工具列表跟着换
   /** 会话里跳到工作台的动作（整页和右栏会话都用）：快照对比、粘贴到终端 */
   ide: {
     openDiff: (path, snap) => openSnapshotDiff(app, path, snap),
@@ -99,6 +102,7 @@ function renderNav() {
     { href: app.link("/runs"), label: "运行记录", icon: "activity", page: "runs" },
     { href: approvalsHref(), label: "审批", icon: "shieldCheck", page: "approvals", count: app.approvalsTotal },
     { href: app.link("/tools"), label: "工具", icon: "wrench", page: "tools" },
+    { href: app.link("/config"), label: "配置", icon: "sliders", page: "config" },
     { href: app.link("/settings"), label: "环境与安全", icon: "shield", page: "settings" },
   ];
   $("#nav").innerHTML = items.map((it) => `<a href="${it.href}"${r.page === it.page ? ' aria-current="page"' : ""}>${icon(it.icon)}<span>${it.label}</span>${it.count ? `<span class="count" aria-label="${it.count} 个待审批">${it.count}</span>` : ""}</a>`).join("");
@@ -181,6 +185,18 @@ async function loadApprovals() {
   if (n !== app.approvals || before !== app.approvalsTotal) { app.approvals = n; renderNav(); }
 }
 
+/** 当前项目的信息重新取一次（热更新后供应商、模型、工具可能变了）；失败不打扰 */
+async function refreshInfo() {
+  const pid = app.pid;
+  let info;
+  try { info = await api.get("/api/info"); } catch { return; }
+  if (pid !== app.pid) return;
+  app.info = info;
+  for (const k of Object.keys(app.toolFx)) delete app.toolFx[k];
+  for (const t of info.tools) app.toolFx[t.name] = t.effect;
+  renderFoot();
+}
+
 // ====================================================================== 会话操作（页头菜单、侧边栏菜单、命令面板共用）
 const sidPath = (sid) => `/api/sessions/${encodeURIComponent(sid)}`;
 
@@ -242,6 +258,7 @@ function currentRoute() {
   if (p.startsWith("/approvals")) return { pid, page: "approvals" };
   if (p.startsWith("/tools")) return { pid, page: "tools" };
   if (p.startsWith("/settings")) return { pid, page: "settings" };
+  if (p.startsWith("/config")) return { pid, page: "config" };
   if (p === "/ide" || p.startsWith("/ide?") || p.startsWith("/ide/")) {
     const q = Object.fromEntries(new URLSearchParams(p.split("?")[1] || ""));
     return { pid, page: "ide", query: q };
@@ -273,7 +290,14 @@ async function enterProject(pid) {
 }
 
 let routeSeq = 0;
+let shownHash = null;   // 当前页面对应的地址：离开被取消时退回这里
 async function route() {
+  // 有未保存改动的页面（配置页）：离开前问一句；取消就把地址改回去，不触发 hashchange
+  if (shownHash !== null && location.hash !== shownHash && app.view?.leave && !(await app.view.leave())) {
+    history.replaceState(null, "", shownHash || location.pathname);
+    renderNav();
+    return;
+  }
   const seq = ++routeSeq;
   const r = currentRoute();
   const state = navState;
@@ -291,8 +315,10 @@ async function route() {
   else if (r.page === "approvals") app.view = mountApprovals(main, app);
   else if (r.page === "tools") app.view = mountTools(main, app);
   else if (r.page === "settings") app.view = mountSettings(main, app);
+  else if (r.page === "config") app.view = mountConfig(main, app);
   else app.view = mountSession(main, app, null);
   if (r.sid && r.pid === app.defaultPid) store.set("flywhl-last-session", r.sid);
+  shownHash = location.hash;
   renderNav();
   renderSessions();
   closeNav();
@@ -311,7 +337,8 @@ function palette() {
       { group: "前往", label: "运行记录", icon: "activity", keywords: "runs history", run: () => app.navigate(app.link("/runs")) },
       { group: "前往", label: "审批", icon: "shieldCheck", hint: app.approvalsTotal ? `${app.approvalsTotal} 个待处理` : "", keywords: "approvals", run: () => app.navigate(approvalsHref()) },
       { group: "前往", label: "工具", icon: "wrench", keywords: "tools", run: () => app.navigate(app.link("/tools")) },
-      { group: "前往", label: "环境与安全", icon: "shield", keywords: "settings security config sandbox token", run: () => app.navigate(app.link("/settings")) },
+      { group: "前往", label: "配置", icon: "sliders", keywords: "config settings provider model key budget 供应商 模型 密钥 预算", run: () => app.navigate(app.link("/config")) },
+      { group: "前往", label: "环境与安全", icon: "shield", keywords: "settings security sandbox token", run: () => app.navigate(app.link("/settings")) },
       { group: "前往", label: app.showArchived ? "显示最近会话" : "显示已归档会话", icon: "archive", keywords: "archived", run: () => toggleArchived() },
     ];
     if (v?.workbench) cmds.push(...v.commands());
@@ -403,6 +430,13 @@ async function boot() {
     if (last && app.sessions.some((s) => s.id === last)) history.replaceState(null, "", "#/s/" + last);
   }
   addEventListener("hashchange", () => route());
+  // 配置热更新（页面保存、别处改了配置文件、密钥变了）：当前项目重建后刷新侧边栏信息
+  let infoTimer = 0;
+  onEvents("*", (m) => {
+    if (m.type !== "project" || m.event !== "config" || m.pid !== app.pid) return;
+    clearTimeout(infoTimer);
+    infoTimer = setTimeout(refreshInfo, 400);
+  });
   route();
   setInterval(() => {
     if (!document.hidden) { loadSessions(); loadApprovals(); }

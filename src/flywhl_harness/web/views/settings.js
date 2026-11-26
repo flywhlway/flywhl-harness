@@ -1,6 +1,6 @@
-// 「环境与安全」：当前进程实际生效的配置（只读）、安全体检、本机偏好。
-// 配置只读是刻意的：修改入口是 flywhl.toml 与启动参数，高危设置要经过 --trust 确认；
-// 页面若能改配置，拿到控制台的人就能绕过信任机制给 Agent 放权。
+// 「环境与安全」：当前项目实际生效的配置（只读）、安全体检、本机偏好。
+// 这里只看不改：修改在「配置」页，它只写用户配置，放宽限制的改动逐条确认；
+// 项目的 flywhl.toml 仍要经过信任确认，页面绕不过这一步。
 import { api } from "../lib/api.js";
 import { $, esc, fmt, h, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
@@ -122,7 +122,7 @@ function render(inner, s, app) {
   const count = (t) => checks.filter((c) => c.tone === t).length;
   const P = s.permissions, B = s.budget;
   inner.innerHTML = `
-    <div class="page-intro"><p>当前进程实际生效的配置。这里只读：修改请编辑 <code>flywhl.toml</code> 或启动参数，放宽权限、hook、MCP 这类高危设置需要 <code>--trust</code> 确认后才会生效。</p></div>
+    <div class="page-intro"><p>当前项目实际生效的配置与安全体检。要修改，到<a href="${app.link("/config")}">「配置」</a>页：保存后立即热更新，放宽权限、hook、MCP 这类设置要逐条确认；项目自己的 <code>flywhl.toml</code> 仍需信任后才生效。</p></div>
     <section class="card posture-card" aria-labelledby="posture-t">
       <div class="card-head">${icon("shieldCheck")}<h2 id="posture-t">安全体检</h2>
         <span class="aside"><span class="badge success">${count("ok")} 项正常</span>${count("warn") ? `<span class="badge warning">${count("warn")} 项需留意</span>` : ""}${count("bad") ? `<span class="badge danger">${count("bad")} 项高风险</span>` : ""}</span></div>
