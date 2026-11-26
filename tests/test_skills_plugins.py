@@ -332,9 +332,11 @@ def test_hook_sandbox_denies_network_unless_allowed(src):
                            workspace_root=src, store=None)
     host = pl.PluginHost(fake)
     try:
-        hook_box, hook_data = host._box(pid, "hook", f"{pid}:hooks" in cfg.skills.plugin_network)
-        mcp_box, mcp_data = host._box(pid, "mcp", pid in cfg.skills.plugin_network)
+        root = host._loaded[pid].root
+        hook_box, hook_data = host._box(pid, "hook", f"{pid}:hooks" in cfg.skills.plugin_network, root)
+        mcp_box, mcp_data = host._box(pid, "mcp", pid in cfg.skills.plugin_network, root)
         assert hook_box.network == "deny" and mcp_box.network == "allowlist"
+        assert hook_box.readable == mcp_box.readable == [str(root)]     # 沙箱里只读可见自己的根目录
         assert hook_data != mcp_data and hook_data == flywhl_home() / "sandbox" / "plugin-hook-demo_local"
         assert [h.priority for h in fake.hooks._hooks] == [50] and fake.hooks._hooks[0].fail_closed
     finally:

@@ -1039,14 +1039,16 @@ class PluginHost:
                 self.harness.store.update_session(s.id, meta={**s.meta, "tainted": True})
 
     # ------------------------------------------------------------------ hook 与 MCP
-    def _box(self, pid: str, kind: str, allow_net: bool) -> tuple[Any, Path]:
+    def _box(self, pid: str, kind: str, allow_net: bool, root: Path) -> tuple[Any, Path]:
         base = self.harness.confinement
         off = getattr(base, "level", "") == "off" and not getattr(base, "problem", None)
         if off:
             # 用户在自己的配置里关掉了系统沙箱：bash、用户的 hook 本来就不受限，禁网也无从生效（强行要求只会让
             # PreToolUse 的插件 hook 按 fail-closed 把所有工具都拒掉）。确认页和问题列表里写明
             self._problem("系统沙箱已关闭：插件的 hook 与 MCP 服务器不受沙箱限制，网络也不受限")
-        box = base.scoped(f"plugin-{kind}", pid, None if allow_net or off else {"sandbox_network": "deny"})
+        # 插件根目录只读可见：hook 与 MCP 服务器要读自己的脚本（FLYWHL_HOME 在 /tmp 下时沙箱里本来看不到）
+        box = base.scoped(f"plugin-{kind}", pid, None if allow_net or off else {"sandbox_network": "deny"},
+                          readable=[str(root)])
         data = getattr(box, "state_dir", None) or data_dir(pid, kind)
         data.mkdir(parents=True, exist_ok=True, mode=0o700)
         return box, data
@@ -1059,7 +1061,7 @@ class PluginHost:
             specs = [s for s in cur.manifest.hooks if s.runs]
             if not specs:
                 continue
-            box, data = self._box(pid, "hook", f"{pid}:hooks" in cfg.skills.plugin_network)
+            box, data = self._box(pid, "hook", f"{pid}:hooks" in cfg.skills.plugin_network, cur.root)
             for spec in specs:
                 env = {"CLAUDE_PLUGIN_ROOT": str(cur.root), "CLAUDE_PLUGIN_DATA": str(data)}
                 if cfg.permissions.require_pinned and unpinned_in([(spec.command, env)], {}, cur.root):
@@ -1078,7 +1080,7 @@ class PluginHost:
         for pid, cur in sorted(self._loaded.items()):
             if not cur.manifest.mcp or self.state(pid) is None:
                 continue
-            box, data = self._box(pid, "mcp", pid in cfg.skills.plugin_network)
+            box, data = self._box(pid, "mcp", pid in cfg.skills.plugin_network, cur.root)
             pvars = {"CLAUDE_PLUGIN_ROOT": str(cur.root), "CLAUDE_PLUGIN_DATA": str(data)}
             for sname, conf in cur.manifest.mcp.items():
                 name = server_name(cur.manifest.name, sname)

@@ -458,11 +458,12 @@ def bwrap_argv(command: str | list[str], workspace: str | Path, *, writable: Ite
                env: dict[str, str] | None = None, network: str = "allow", executable: str | None = None,
                private_tmp: str | None = None, unix_sockets: Iterable[tuple[str, str]] = (),
                egress_socket: str | None = None, local_ports: Iterable[str] = (), chdir: str | None = None,
-               protected: Iterable[str] = ()) -> list[str]:
+               protected: Iterable[str] = (), readable: Iterable[str] = ()) -> list[str]:
     """把命令包进 bubblewrap：字符串按 bash 命令，列表按完整的 argv。不可用、工作区大到数不完凭证位置时抛 ``RuntimeError``，
     由调用方拒绝执行。``private_tmp`` 是挂成沙箱里 ``/tmp`` 的宿主目录（会话内的命令共用），不给就每条命令一个空的；
     ``unix_sockets`` 是 ``pin_sockets()`` 定下的 (配置的路径, 真实位置)；``network = "allowlist"`` 时 ``egress_socket`` 是
-    宿主上出站代理的 Unix 套接字，``local_ports`` 是白名单里的本机端口；``chdir`` 默认是工作区；``protected`` 见 ``_read_only()``。"""
+    宿主上出站代理的 Unix 套接字，``local_ports`` 是白名单里的本机端口；``chdir`` 默认是工作区；``protected`` 见 ``_read_only()``；
+    ``readable`` 是要只读可见的额外目录（插件根目录），落在被整体换掉的 /tmp、/run 下面时挂回来。"""
     bwrap = require_bwrap(executable)
     if network not in _NETWORK_POLICIES:
         raise ValueError(f"未知的沙箱网络策略 {network!r}（可选：{' | '.join(_NETWORK_POLICIES)}）")
@@ -499,16 +500,22 @@ def bwrap_argv(command: str | list[str], workspace: str | Path, *, writable: Ite
     for p in (os.path.join(ws, ".flywhl"), os.path.join(ws, "flywhl.toml"), *_read_only(ws, protected)):
         if os.path.exists(p) and _under(p, ws):   # 工作区之外的本来就写不了，/tmp 下的这样一挂反而露出来了
             argv += ["--ro-bind", p, p]
+    # 其余位置靠开头的 --ro-bind / / 就看得见；/tmp、/run 已整体换掉，FLYWHL_HOME 在那下面时（容器、CI）插件读不到自己的脚本。
+    # 放在凭证遮盖之前：挂回来的目录里要是有凭证位置，照样盖住
+    hidden = [h for h in ("/run", "/var/run", "/tmp", "/var/tmp") if not os.path.islink(h)]
+    shown = sorted({os.path.realpath(p) for p in readable if os.path.isdir(p)}, key=len)
+    shown = [p for p in shown if any(_under(p, h) for h in hidden) and not any(_under(p, q) for q in (ws, *binds))]
+    for p in shown:
+        argv += ["--ro-bind", p, p]
     for p in _credential_paths(ws, dict(os.environ) if env is None else env):
         argv += ["--tmpfs", p] if os.path.isdir(p) else ["--ro-bind", "/dev/null", p]
     # 宿主上其余的套接字（家目录里的 Docker Desktop、colima、screen……）逐个盖成 /dev/null。/run、/tmp、/var/tmp 已经整体换掉，
     # 但挂回去的工作区与可写目录可能就在 /tmp 下面，里面的照样要盖
     pinned = {real for _, real in unix_sockets}
-    hidden = [h for h in ("/run", "/var/run", "/tmp", "/var/tmp") if not os.path.islink(h)]
     cwd = os.path.realpath(chdir) if chdir else ws
     if any(_under(cwd, h) for h in hidden) and not any(_under(cwd, p) for p in (ws, *binds)):
         argv += ["--ro-bind", cwd, cwd]   # 配置里写的工作目录（MCP 的 cwd）在换掉的目录下
-    for p in _visible_sockets(host_sockets(), hidden, [ws, *binds, cwd]):
+    for p in _visible_sockets(host_sockets(), hidden, [ws, *binds, cwd, *shown]):
         if p not in pinned:
             argv += ["--ro-bind", "/dev/null", p]
     # 显式放行的挂回来：只挂真的套接字；沙箱能写的目录里的不挂

@@ -89,7 +89,7 @@ class Confinement:
 
     def __init__(self, level: str = "off", network: str = "allow", rules: list[Any] | None = None,
                  sockets: list[tuple[str, str]] | None = None, *, requested: str | None = None, problem: str = "",
-                 state_dir: Path | None = None, protected: list[str] | None = None):
+                 state_dir: Path | None = None, protected: list[str] | None = None, readable: list[str] | None = None):
         self.level = level                  # 实际生效的档位：macos | linux | off
         self.network = network              # 实际生效的网络策略：allow | deny | allowlist
         self.rules = rules or []
@@ -98,6 +98,7 @@ class Confinement:
         self.problem = problem              # 非空：配置要沙箱，这里却用不了
         self.state_dir = state_dir
         self.protected = protected or []    # 只读的位置，比如 harness 的数据目录，见 sandbox._read_only()
+        self.readable = readable or []      # 要在沙箱里只读可见的额外目录（插件根目录），见 sandbox.bwrap_argv()
         self._private_tmp: str | None = None
 
     @classmethod
@@ -132,9 +133,10 @@ class Confinement:
         """配置要求沙箱，不管它用不用得了。"""
         return self.level != "off" or bool(self.problem)
 
-    def scoped(self, kind: str, name: str, overrides: dict[str, Any] | None = None) -> "Confinement":
+    def scoped(self, kind: str, name: str, overrides: dict[str, Any] | None = None, *,
+               readable: list[str] | None = None) -> "Confinement":
         """给一个 hook / MCP 服务器取一份：独立的 /tmp 与可写目录。``overrides`` 里的 ``sandbox = "off"`` 让它在沙箱外运行，
-        ``sandbox_network``、``network_allow`` 单独设网络策略，没写的跟随全局。"""
+        ``sandbox_network``、``network_allow`` 单独设网络策略，没写的跟随全局。``readable`` 追加只读可见的目录，会继承下去。"""
         o = overrides or {}
         if o.get("sandbox") == "off":
             return Confinement(requested="off")
@@ -143,7 +145,7 @@ class Confinement:
         safe = re.sub(r"[^\w.-]", "_", name)
         return Confinement(self.level, network, rules, self.sockets, requested=self.requested, problem=self.problem,
                            state_dir=flywhl_home() / "sandbox" / f"{kind}-{safe}" if self.level != "off" else None,
-                           protected=self.protected)
+                           protected=self.protected, readable=[*self.readable, *(readable or [])])
 
     def status(self) -> dict[str, Any]:
         """给 doctor、启动横幅、「环境与安全」页看的：实际生效的状态，不是配置里写的。"""
@@ -183,7 +185,7 @@ class Confinement:
                                 unix_sockets=[real for _, real in self.sockets], protected=self.protected)
         return bwrap_argv(argv, workspace, writable=extra, network=self.network, private_tmp=self.private_tmp(),
                           unix_sockets=self.sockets, egress_socket=proxy.unix_path if proxy else None,
-                          local_ports=local_ports(self.rules), chdir=chdir, protected=self.protected)
+                          local_ports=local_ports(self.rules), chdir=chdir, protected=self.protected, readable=self.readable)
 
     @contextlib.asynccontextmanager
     async def enter(self, argv: list[str], workspace: str | Path, env: dict[str, str], *,

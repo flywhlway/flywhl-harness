@@ -767,6 +767,33 @@ def test_bwrap_mounts_dns_config_back_only_when_it_lives_under_run(ws, bwrap, mo
     assert "/run/systemd/resolve" not in sandbox.bwrap_argv("true", ws, network="deny", executable=bwrap)   # 断网时用不上 DNS
 
 
+def test_bwrap_shows_readable_dirs_back_only_where_the_host_view_was_swapped(ws, bwrap, monkeypatch):
+    """插件根目录：FLYWHL_HOME 在 /tmp 下（容器、CI）时沙箱里的 /tmp 已整体换掉，要只读挂回来；工作区里的本来就挂着，不重复挂。
+    挂回来的目录里要是有凭证位置，照样盖住：挂回要排在凭证遮盖之前。"""
+    fake, sub = "/tmp/fw-home/plugins/cache/local/demo/1.0.0", ws / "sub"
+    sub.mkdir()
+    isdir, realpath = sandbox.os.path.isdir, sandbox.os.path.realpath
+    monkeypatch.setattr(sandbox.os.path, "islink", lambda p: False)      # macOS 的 /tmp 是符号链接，按 Linux 算
+    monkeypatch.setattr(sandbox.os.path, "isdir", lambda p: p == fake or isdir(p))
+    monkeypatch.setattr(sandbox.os.path, "realpath", lambda p, **k: p if str(p).startswith(fake) else realpath(p, **k))
+    monkeypatch.setattr(sandbox, "_credential_paths", lambda _ws, _env: [f"{fake}/.env"])
+    argv = sandbox.bwrap_argv("true", ws, executable=bwrap, readable=[fake, str(sub)])
+    triples = list(zip(argv, argv[1:], argv[2:]))
+    assert ("--ro-bind", fake, fake) in triples and argv.index(fake) > argv.index("/tmp")
+    assert ("--ro-bind", "/dev/null", f"{fake}/.env") in triples and argv.index(f"{fake}/.env") > argv.index(fake)
+    assert ("--ro-bind", str(sub), str(sub)) not in triples
+    assert fake not in sandbox.bwrap_argv("true", ws, executable=bwrap)
+
+
+def test_scoped_confinement_inherits_readable_dirs():
+    from flywhl_harness.tools.confine import Confinement
+
+    plugin = Confinement("linux", "deny").scoped("plugin-mcp", "demo@local", readable=["/a"])
+    assert plugin.scoped("mcp", "demo_echo", {}).readable == ["/a"]                  # 插件的 MCP 服务器在插件作用域上再取一份
+    assert plugin.scoped("mcp", "x", {}, readable=["/b"]).readable == ["/a", "/b"]
+    assert Confinement("linux").scoped("hook", "0-PreToolUse").readable == []
+
+
 def test_bwrap_masks_host_sockets_but_keeps_the_pinned_one(ws, bwrap, monkeypatch, sock_dir):
     """MCP 服务器的工作目录在 /tmp 下，里面有宿主服务的套接字：列在 unix_sockets 的挂回来，其余盖成 /dev/null，服务没起的不挂。"""
     kept, other = os.path.join(sock_dir, "kept"), os.path.join(sock_dir, "other")
