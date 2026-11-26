@@ -13,6 +13,7 @@ import { mountSession } from "./views/session.js";
 import { mountSettings } from "./views/settings.js";
 import { mountConfig } from "./views/config.js";
 import { mountMemory } from "./views/memory.js";
+import { mountSkills } from "./views/skills.js";
 import { onEvents } from "./ide/events.js";
 import { mountWorkbench } from "./ide/shell.js";
 import { registerTerminal } from "./ide/terminal.js";
@@ -104,6 +105,7 @@ function renderNav() {
     { href: approvalsHref(), label: "审批", icon: "shieldCheck", page: "approvals", count: app.approvalsTotal },
     { href: app.link("/tools"), label: "工具", icon: "wrench", page: "tools" },
     { href: app.link("/memory"), label: "记忆", icon: "memory", page: "memory" },
+    { href: app.link("/skills"), label: "技能", icon: "command", page: "skills" },
     { href: app.link("/config"), label: "配置", icon: "sliders", page: "config" },
     { href: app.link("/settings"), label: "环境与安全", icon: "shield", page: "settings" },
   ];
@@ -262,6 +264,7 @@ function currentRoute() {
   if (p.startsWith("/settings")) return { pid, page: "settings" };
   if (p.startsWith("/config")) return { pid, page: "config" };
   if (p.startsWith("/memory")) return { pid, page: "memory" };
+  if (p.startsWith("/skills")) return { pid, page: "skills" };
   if (p === "/ide" || p.startsWith("/ide?") || p.startsWith("/ide/")) {
     const q = Object.fromEntries(new URLSearchParams(p.split("?")[1] || ""));
     return { pid, page: "ide", query: q };
@@ -320,6 +323,7 @@ async function route() {
   else if (r.page === "settings") app.view = mountSettings(main, app);
   else if (r.page === "config") app.view = mountConfig(main, app);
   else if (r.page === "memory") app.view = mountMemory(main, app);
+  else if (r.page === "skills") app.view = mountSkills(main, app);
   else app.view = mountSession(main, app, null);
   if (r.sid && r.pid === app.defaultPid) store.set("flywhl-last-session", r.sid);
   shownHash = location.hash;
@@ -342,6 +346,7 @@ function palette() {
       { group: "前往", label: "审批", icon: "shieldCheck", hint: app.approvalsTotal ? `${app.approvalsTotal} 个待处理` : "", keywords: "approvals", run: () => app.navigate(approvalsHref()) },
       { group: "前往", label: "工具", icon: "wrench", keywords: "tools", run: () => app.navigate(app.link("/tools")) },
       { group: "前往", label: "记忆", icon: "memory", keywords: "memory remember agents.md instructions 长期记忆 用户指令 回收站", run: () => app.navigate(app.link("/memory")) },
+      { group: "前往", label: "技能", icon: "command", keywords: "skills plugins marketplace 技能 插件 市场 slash command", run: () => app.navigate(app.link("/skills")) },
       { group: "前往", label: "配置", icon: "sliders", keywords: "config settings provider model key budget 供应商 模型 密钥 预算", run: () => app.navigate(app.link("/config")) },
       { group: "前往", label: "环境与安全", icon: "shield", keywords: "settings security sandbox token", run: () => app.navigate(app.link("/settings")) },
       { group: "前往", label: app.showArchived ? "显示最近会话" : "显示已归档会话", icon: "archive", keywords: "archived", run: () => toggleArchived() },

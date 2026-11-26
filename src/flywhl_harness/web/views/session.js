@@ -335,8 +335,26 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
     } catch (e) { toast(e.message, { tone: "danger", title: "发送失败" }); }
   }
 
+  // /名字 参数：名字是这个项目认得的技能（含停用的，好让服务端说明为什么不能用）才作为技能调用；
+  // 别的以 / 开头的输入（路径之类）照常当作任务描述。技能名单缓存 30 秒
+  const SLASH = /^\/([a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)?)(?:\s+([\s\S]*))?$/;
+  let skillNames = null, skillAt = 0;
+  async function slashSkill(text) {
+    const m = SLASH.exec(text);
+    if (!m) return null;
+    if (!skillNames || Date.now() - skillAt > 30000) {
+      try {
+        const d = await api.get("/api/skills");
+        skillNames = new Set(d.enabled ? d.skills.map((x) => x.name) : []);
+        skillAt = Date.now();
+      } catch { return null; }
+    }
+    return skillNames.has(m[1]) ? { name: m[1], arguments: (m[2] || "").trim() } : null;
+  }
+
   async function startRun(text) {
-    const run = await api.post(`/api/sessions/${V.sid}/runs`, { prompt: text });
+    const skill = await slashSkill(text);
+    const run = await api.post(`/api/sessions/${V.sid}/runs`, skill ? { prompt: text, skill } : { prompt: text });
     V.run = run; V.trail = []; V.trailFor = run.id; V.usage = null;
     V.detail?.runs.unshift(run);
     $(".start", inner)?.remove();
