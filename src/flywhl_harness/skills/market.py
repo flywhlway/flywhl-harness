@@ -118,6 +118,14 @@ def _github_owner(source: dict[str, Any]) -> str | None:
     return m.group(1).lower()
 
 
+PIN_MIN_GIT = (2, 37)      # http.curloptResolve 从 2.37 起才有
+
+
+def git_version(text: str) -> tuple[int, int]:
+    m = re.search(r"git version (\d+)\.(\d+)", text)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
 def public_pin(url: str) -> list[str]:
     """市场条目的地址由市场作者决定：解析主机名，落到回环、私网、链路本地、保留地址就拒绝（不让第三方市场借本机的
     git 去访问内网），并用 ``http.curloptResolve`` 钉住解析结果，防 DNS 重绑定。重定向本来就关着。
@@ -220,8 +228,14 @@ async def git_fetch(url: str, dest: Path, *, ref: str | None = None, sha: str | 
     env = _git_env(work)
     cfg = [*_git_cfg(allow_file), *pin]
     deadline = time.monotonic() + GIT_TIMEOUT
+    made = False
     try:
-        dest.mkdir(mode=0o700)
+        if pin and git_version(await _run([git, "--version"], cwd=work, env=env, deadline=deadline)) < PIN_MIN_GIT:
+            # 旧 git 不认 http.curloptResolve，会悄悄忽略它：钉不住解析结果就不拉
+            raise PluginError(f"git 低于 {'.'.join(map(str, PIN_MIN_GIT))}，钉不住市场条目地址的解析结果（防 DNS 重绑定）："
+                              "升级 git 后再装这个条目")
+        dest.mkdir(mode=0o700)       # 已存在就报错：不往别人的目录里拉，出错时也只删自己建的
+        made = True
         await _run([git, *cfg, "init", "-q", str(dest)], cwd=work, env=env, deadline=deadline)
         target = sha or ref or "HEAD"
         await _run([git, *cfg, "-C", str(dest), "fetch", "-q", "--depth", "1", "--no-tags", "--no-recurse-submodules",
@@ -238,7 +252,8 @@ async def git_fetch(url: str, dest: Path, *, ref: str | None = None, sha: str | 
         shutil.rmtree(dest / ".git")
         return commit
     except BaseException:
-        shutil.rmtree(dest, ignore_errors=True)
+        if made:
+            shutil.rmtree(dest, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)

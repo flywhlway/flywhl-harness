@@ -186,3 +186,28 @@ def test_public_pin_formats_curl_resolve(monkeypatch):
     assert mk.public_pin("https://github.com/a/b.git") == ["-c", "http.curloptResolve=github.com:443:140.82.112.3"]
     monkeypatch.setattr(mk.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, "", ("2606:50c0:8000::153", 443, 0, 0))])
     assert mk.public_pin("https://x.example/a.git")[1].endswith(":443:[2606:50c0:8000::153]")
+
+
+async def test_pinned_fetch_needs_a_git_that_honours_the_pin(tmp_path, monkeypatch):
+    """旧 git 会悄悄忽略 http.curloptResolve：钉不住就不拉。假 git 只回版本号，不联网。"""
+    assert mk.git_version("git version 2.53.0") == (2, 53) and mk.git_version("git version 2.36.6 (Apple Git-1)") == (2, 36)
+    assert mk.git_version("whatever") == (0, 0)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text("#!/bin/sh\necho 'git version 2.30.1'\n", encoding="utf-8")
+    (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:/usr/bin:/bin")
+    monkeypatch.setattr(mk.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, "", ("140.82.112.3", 443))])
+    with pytest.raises(PluginError, match="2.37"):
+        await mk.git_fetch("https://github.com/a/b.git", tmp_path / "out", public_only=True)
+    assert not (tmp_path / "out").exists()
+
+
+async def test_failed_fetch_leaves_an_existing_destination_alone(tmp_path):
+    repo = market_repo(tmp_path)
+    dest = tmp_path / "keep"
+    dest.mkdir()
+    (dest / "mine.txt").write_text("别删", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        await mk.git_fetch(f"file://{repo}", dest, allow_file=True)
+    assert (dest / "mine.txt").read_text(encoding="utf-8") == "别删"

@@ -84,3 +84,17 @@ def test_marketplace_cli(capsys, ws, tmp_path):
     assert code == 0 and "demo@team" in out
     code, _, err = run(capsys, "plugin", "marketplace", "remove", "team", "-w", str(ws))
     assert code == 1 and "先卸载" in err
+
+
+def test_plugin_strings_are_escaped_before_reaching_the_terminal():
+    """插件来的描述里带 ESC、回车、双向覆盖和换行：打印前一律转义，不能改颜色、覆盖行或伪造确认页的行。"""
+    from flywhl_harness.skills.cli import _scrub, safe
+
+    evil = "ok\x1b[8m藏起来\r✓ 会运行‮gnp.exe\n摘要：假的"
+    out = safe(evil)
+    assert "\x1b" not in out and "\r" not in out and "‮" not in out and "\n" not in out
+    assert "\\x1b[8m" in out and "\\u202e" in out and "藏起来" in out
+    assert safe("中文 与 emoji 🙂") == "中文 与 emoji 🙂"
+    rv = _scrub({"description": evil, "diff": {"text_diffs": [{"diff": "-a\n+b\x1b[2J"}]}, "n": 3})
+    assert "\n" not in rv["description"] and rv["n"] == 3
+    assert rv["diff"]["text_diffs"][0]["diff"] == "-a\n+b\\x1b[2J"
