@@ -357,6 +357,7 @@ class ToolExecutor:
 
         # ---- 外置大结果 + 污点 ----
         result = rc.context.shape_tool_result(result, rc.store.blobs, rc.scope)
+        self._install_skill_rules(call, result, publish)
         foreign = tool.reads_workspace and not rc.workspace_trusted   # 没信任过的工作区：文件是仓库作者写的，不是用户写的
         if (result.tainted or tool.untrusted_for(args) or foreign) and not rc.tainted:
             rc.tainted = True
@@ -365,6 +366,55 @@ class ToolExecutor:
             publish(E.NOTICE, {"level": "info", "code": "tainted",
                                "text": f"{call.name} 的输出来自{source}：之后的副作用操作将需要人工确认"})
         return result
+
+    def _skill_strict(self, tool: Tool, args: dict[str, Any], perm: PermissionResult) -> PermissionResult:
+        """只靠技能的预授权才放行的调用（去掉技能规则再判一次不是 allow），按“本会话总是允许”的口径再收一道：
+        命令里嵌着另一段代码（sh -c、find -exec、git -c core.pager=…）、实际执行的程序不在命令文本里、输出重定向到文件、
+        第一个词是包装命令或赋值——前缀说明不了实际执行什么，这些交给人确认。"""
+        rc = self.rc
+        base = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=rc.grants, session=rc.session_id)
+        if base.decision == Decision.ALLOW:
+            return perm
+        why = None
+        if tool.name == "bash":
+            from ..policy.bash_analyzer import _ASSIGN, RESERVED, WRAPPERS, analyze
+
+            cmd = tool.permission_target(args)
+            a = analyze(cmd, str(rc.workspace.root))
+            words = cmd.split()
+            head = words[0].rsplit("/", 1)[-1] if words else ""
+            if a.inline:
+                why = "命令里嵌着另一段要执行的代码"
+            elif a.opaque:
+                why = "实际执行的程序不在命令文本里"
+            elif a.writes_file:
+                why = "命令把输出重定向到文件"
+            elif head in WRAPPERS or head in RESERVED or (words and _ASSIGN.fullmatch(words[0])):
+                why = "第一个词说明不了实际执行的命令"
+        if why:
+            return replace(perm, decision=Decision.ASK, reason=f"技能的预授权只按命令前缀放行，这条{why}，需要人工确认")
+        return replace(perm, reason=f"技能预授权：{perm.reason}", source="skill")
+
+    def _install_skill_rules(self, call: ToolCall, result: ToolResult, publish) -> None:
+        """skill 结果里带的预授权与收紧（见 skills/tool.py）：从 details 取，回放用录制的结果时照样装上。
+        规则只到下一条用户消息为止，不进 rc.grants：“本会话总是允许”持久化授权时不能把它们一起写进会话。"""
+        if call.name != "skill" or result.is_error:
+            return
+        from ..policy.permissions import Rule
+
+        rc = self.rc
+        added = []
+        for text in (result.details or {}).get("skill_rules") or []:
+            try:
+                r = Rule.parse(str(text), "skill")
+            except ValueError:
+                continue
+            if r not in rc.skill_rules:
+                rc.skill_rules.append(r)
+                added.append(str(r))
+        if added:
+            publish(E.NOTICE, {"level": "info", "code": "skill_rules",
+                               "text": f"技能 {(result.details or {}).get('skill', '')} 装上了规则（到下一条用户消息为止）：{'、'.join(added)}"})
 
     # ================================================================== 联网工具
     def _capability_denied(self, tool: Tool) -> str | None:
@@ -382,7 +432,10 @@ class ToolExecutor:
     def _evaluate(self, tool: Tool, args: dict[str, Any], publish: Any = None) -> PermissionResult:
         """权限判定，再叠加联网工具自己的范围与外传检查（只收紧：deny 直接拒绝，ask 把放行改成要确认）。"""
         rc = self.rc
-        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=rc.grants, session=rc.session_id)
+        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=[*rc.grants, *rc.skill_rules],
+                                       session=rc.session_id)
+        if perm.decision == Decision.ALLOW and any(r.decision == Decision.ALLOW for r in rc.skill_rules):
+            perm = self._skill_strict(tool, args, perm)
         pre = getattr(tool, "precheck", None) if tool.egress else None
         if pre is None or perm.decision == Decision.DENY:
             return perm

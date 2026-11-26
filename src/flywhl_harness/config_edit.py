@@ -40,7 +40,7 @@ class ConfigConflict(Exception):
 
 # ====================================================================== 字段表
 GROUPS = (
-    ("model", "模型与供应商"), ("prompt", "提示词与项目指令"), ("memory", "长期记忆"), ("runtime", "运行时"), ("context", "上下文管理"),
+    ("model", "模型与供应商"), ("prompt", "提示词与项目指令"), ("memory", "长期记忆"), ("skills", "技能与插件"), ("runtime", "运行时"), ("context", "上下文管理"),
     ("budget", "预算与限额"), ("loop_guard", "循环检测"), ("permissions", "权限与审批"), ("sandbox", "沙箱与网络"),
     ("web", "联网"), ("extensions", "hook 与 MCP"),
 )
@@ -105,7 +105,6 @@ FIELDS: tuple[dict[str, Any], ...] = (
     _f("system_prompt", "prompt", "系统提示（替换）", "完全替换内置系统提示，一般不需要", kind="text"),
     _f("append_system_prompt", "prompt", "系统提示（追加）", "追加在内置系统提示之后", kind="text"),
     _f("load_agents_md", "prompt", "加载项目指令文件", "工作区的 AGENTS.md / CLAUDE.md。没信任的工作区里，它们标注为不可信内容"),
-    _f("load_skills", "prompt", "加载技能清单", "只把技能清单放进提示词，用到时再读全文"),
     _f("trust_workspace", "prompt", "信任所有工作区",
        "读到的项目文件不再算不可信内容。只在用户配置里有效；更稳妥的做法是在项目列表里逐个信任"),
     # ---- 长期记忆 ----
@@ -116,6 +115,19 @@ FIELDS: tuple[dict[str, Any], ...] = (
     _f("memory.user_instructions", "memory", "加载用户指令", "~/.flywhl/AGENTS.md：你自己写的全局约定，所有项目都带上。在「记忆」页编辑"),
     _f("memory.dir", "memory", "记忆目录",
        "不填用 ~/.flywhl/memory。必须是已经建好的目录、绝对路径，不能在项目目录或临时目录里；改了之后旧目录里的记忆不会自动搬过去"),
+    # ---- 技能与插件 ----
+    _f("load_skills", "skills", "启用技能",
+       "技能清单放在对话开头，模型用 skill 工具按需加载全文。关掉后不注册 skill 工具，已有会话的工具名单不变"),
+    _f("skills.project", "skills", "加载项目技能",
+       "仓库里的 .flywhl/skills、.claude/skills、.claude/commands、skills/。没信任的工作区里它们标为不可信；项目技能永远不能预授权"),
+    _f("skills.extra_dirs", "skills", "额外技能目录", "绝对路径，每行一个。只在用户配置里有效；落在工作区或仓库里的按项目技能对待", kind="list"),
+    _f("skills.disabled", "skills", "停用的技能", "技能名或通配（deploy、my-plugin:*）。只在用户配置里有效；停用的技能不会被同名的低优先级技能顶替",
+       kind="list"),
+    _f("skills.ignore_hooks", "skills", "忽略 hooks 字段的技能",
+       "带 hooks 字段的技能默认停用（这里不运行技能自带的 hook）。写进这里的技能照常可用，只是不运行它的 hook", kind="list"),
+    _f("skills.plugins", "skills", "启用插件", "只在用户配置里有效：项目配置关不掉你装的插件，也打不开"),
+    _f("skills.plugin_network", "skills", "允许联网的插件",
+       "插件 id（名字@市场）放行它的 MCP 服务器联网；写 id:hooks 才放行它的 hook 联网。默认都禁网", kind="list"),
     # ---- 运行时 ----
     _f("workspace", "runtime", "工作区", readonly=_RO_PATH),
     _f("data_dir", "runtime", "数据目录", readonly=_RO_PATH),

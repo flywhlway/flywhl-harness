@@ -136,14 +136,20 @@ async def test_untrusted_workspace_without_instructions_starts_clean(ws):
     assert channel(h.provider.requests[0]) is None and not tainted(h, res)
 
 
-async def test_skill_list_moves_to_the_same_channel(ws):
+async def test_skill_list_has_its_own_channel(ws):
+    """技能清单不进系统提示，也不再夹在项目指令里：单独一条 <skills-context> 前缀消息，按来源标信任。"""
     skill = ws / ".flywhl" / "skills" / "deploy" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: deploy\ndescription: 发布流程\n---\n", encoding="utf-8")
-    h = make_harness(ws, ["好"])
-    await h.run("你好")
-    req = h.provider.requests[0]
-    assert "发布流程" not in req.system and "发布流程" in channel(req)
+    for trusted in (True, False):
+        h = make_harness(ws, ["好"], trust_workspace=trusted)
+        res = await h.run("你好")
+        req = h.provider.requests[0]
+        first = req.messages[0]
+        assert "发布流程" not in req.system and channel(req) is None
+        assert first.kind == MsgKind.SKILLS_CONTEXT and "发布流程" in first.text
+        assert f'trust="{"trusted" if trusted else "untrusted"}"' in first.text
+        assert tainted(h, res) is (not trusted)
 
 
 async def test_instructions_survive_compaction_and_stay_frozen(ws):

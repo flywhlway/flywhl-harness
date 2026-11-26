@@ -49,10 +49,10 @@ async def test_disabled_web_changes_nothing(ws):
 
 
 async def test_enabled_but_off_session_sends_the_same_request_as_disabled(ws):
-    # 只比联网：显式传工具集的 make_web_harness 不会自动加 memory 工具，两边都关掉记忆
-    off = make_harness(ws, ["好"], memory__enabled=False)
+    # 只比联网：显式传工具集的 make_web_harness 不会自动加 memory、skill 工具，两边都关掉
+    off = make_harness(ws, ["好"], memory__enabled=False, load_skills=False)
     await off.run("你好")
-    on = make_web_harness(ws, ["好"], web_net(), web__default="off", memory__enabled=False)
+    on = make_web_harness(ws, ["好"], web_net(), web__default="off", memory__enabled=False, load_skills=False)
     await on.run("你好")
     a, b = off.provider.requests[0], on.provider.requests[0]
     assert a.system == b.system and a.tools == b.tools

@@ -137,6 +137,9 @@ MANAGED_BASELINE = [
     "ask:write(flywhl.toml)", "ask:edit(flywhl.toml)", "ask:write(*/flywhl.toml)", "ask:edit(*/flywhl.toml)",
     # .git/ 里的 config 与 hooks 会被之后的 git 命令执行（core.fsmonitor、pre-commit……）：accept_edits 也不能自动放行
     *(f"ask:{t}({g})" for g in (".git", "*/.git", ".git/*", "*/.git/*") for t in ("write", "edit")),
+    # 项目技能：写进去的说明以后每个会话都会读到（还会在清单里自荐），accept_edits 也不能自动放行
+    *(f"ask:{t}({g})" for g in (".claude/skills/*", "*/.claude/skills/*", ".claude/commands/*", "*/.claude/commands/*",
+                                "skills/*/SKILL.md", "*/skills/*/SKILL.md") for t in ("write", "edit")),
     "ask:bash(*.flywhl*)",
     "deny:bash(rm -rf /)", "deny:bash(rm -rf /*)", "deny:bash(rm -rf ~*)", "deny:bash(mkfs*)", "deny:bash(:(){*)",
 ]

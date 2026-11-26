@@ -58,7 +58,8 @@ def find_cut_index(messages: list[Message], keep_recent_tokens: int, start: int 
         return None
 
     def is_user_boundary(m: Message) -> bool:
-        return m.role == "user" and m.kind not in (MsgKind.REMINDER, MsgKind.COMPACTION, MsgKind.MEMORY_CONTEXT)
+        return m.role == "user" and m.kind not in (MsgKind.REMINDER, MsgKind.COMPACTION, MsgKind.MEMORY_CONTEXT,
+                                                   MsgKind.SKILL, MsgKind.SKILLS_CONTEXT)
 
     # 优先：向后找用户消息边界；其次：向后找 assistant 边界；都不行就向前找
     for pred in (is_user_boundary, lambda m: m.role == "assistant"):
@@ -76,7 +77,8 @@ def serialize_transcript(messages: list[Message], tool_chars: int = 1500) -> str
     lines: list[str] = []
     for m in messages:
         if m.role == "user":
-            tag = "[系统提醒]" if m.kind in (MsgKind.REMINDER, MsgKind.MEMORY_CONTEXT) else "[用户]"
+            tag = "[系统提醒]" if m.kind in (MsgKind.REMINDER, MsgKind.MEMORY_CONTEXT, MsgKind.SKILLS_CONTEXT) \
+                else "[用户调用的技能]" if m.kind == MsgKind.SKILL else "[用户]"
             lines.append(f"{tag}: {clip(m.text, 4000)}")
         elif m.role == "assistant":
             if m.text:
@@ -136,6 +138,44 @@ def extract_memory_ops(messages: list[Message]) -> list[str]:
                 continue
             out.append(f"{'删除' if info.get('action') == 'delete' else '保存'} {info['ref']}")
     return out
+
+
+SKILL_ONE_CAP = 15 * 1024    # 压缩后保留的单个技能正文上限（字节），再按窗口缩放
+SKILL_ALL_CAP = 60 * 1024
+
+
+def extract_skills(messages: list[Message], prev: list[dict[str, Any]] | None, window: int | None) -> list[dict[str, Any]]:
+    """被压缩的这一段里加载过的技能（skill 的结果、用户 /名字 调用），每个技能取最近一次，原文取录制下来的结果，
+    不现读磁盘：技能文件之后可能改过，模型当时照着做的是这一版。
+
+    预算按窗口缩放：单个不超过 min(15KB, 窗口 2%)，合计不超过 min(60KB, 窗口 6%)（每 token 按 3 字节估），
+    从最近调用的开始分。和上一次压缩保留下来的合并：同名的以新的为准。"""
+    w = int(window or 0) or 200_000
+    one, total = min(SKILL_ONE_CAP, int(w * 0.02 * 3)), min(SKILL_ALL_CAP, int(w * 0.06 * 3))
+    found: dict[str, dict[str, Any]] = {e["name"]: e for e in (prev or []) if isinstance(e, dict) and e.get("name")}
+    for m in messages:
+        d = m.details or {}
+        if m.role == "tool" and m.tool_name == "skill" and d.get("skill_block") and not m.is_error:
+            name = d.get("skill", "")
+        elif m.role == "user" and m.kind == MsgKind.SKILL:
+            name = (m.meta or {}).get("skill", "")
+        else:
+            continue
+        if name:
+            found.pop(name, None)   # 重新插入：字典的顺序就是“最近调用”的顺序
+            found[name] = {"name": name, "text": m.text}
+    out: list[dict[str, Any]] = []
+    left = total
+    for e in reversed(list(found.values())):
+        data = e["text"].encode("utf-8")
+        cap = min(one, left)
+        if cap < 512:
+            break
+        text = e["text"] if len(data) <= cap else data[:cap].decode("utf-8", errors="ignore") + \
+            f"\n[……只保留了前 {cap} 字节，需要全文请重新用 skill 加载]"
+        left -= min(len(data), cap)
+        out.append({"name": e["name"], "text": text})
+    return list(reversed(out))
 
 
 @dataclass
@@ -239,6 +279,8 @@ class Compactor:
             payload["modified_files_omitted"] = omitted_m
         if memory_ops:
             payload["memory_ops"] = memory_ops
+        if skills := extract_skills(to_sum, prev.get("skills"), window):
+            payload["skills"] = skills
         entry = log.append("compaction", payload, run_id=run_id)
         after = log.context()
         tokens_after = sum(message_tokens(m) for m in after.messages)

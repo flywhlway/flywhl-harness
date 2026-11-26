@@ -270,6 +270,8 @@ async def _replay_in(
     cfg.context = replace(cfg.context, context_window=cfg.context.context_window or settings.get("context_window"))
     cfg.permissions = replace(cfg.permissions, on_ask="allow")  # 回放不需要再次人工审批
     cfg.snapshots = False
+    # 回放不加载用户装的插件：插件的 hook 会执行命令，MCP 会起进程；技能清单、技能结果都用录制的
+    cfg.skills = replace(cfg.skills, plugins=False)
     verified = bool(cfg.verify_command or settings.get("verify"))
     if fork_at is None:
         cfg.verify_command = None                               # 结果从录制里取，见模块说明
@@ -286,6 +288,12 @@ async def _replay_in(
         from ..memory.tool import MemoryTool
 
         specs["memory"] = MemoryTool(cfg, replay_memory)
+    if "skill" in (traj["session"]["tools"] or []) and "skill" not in specs:
+        # skill 和 memory 一样在 Harness 里注册、不在 default_tools 里：按真实规格重建，指纹才对得上。
+        # 确定性回放只取录制的结果；分叉之后模型新加载的技能按回放这台机器现有的技能目录解析（只读，插件已关）
+        from ..skills.tool import SkillTool
+
+        specs["skill"] = SkillTool()
     static = web_specs()   # 联网没启用时也能按录制时的规格重建，指纹不因此分叉
     calls = {c.id: c for m in assistant for c in m.tool_calls}
     kept = recorded_tools if fork_at is None else \
@@ -324,7 +332,8 @@ async def _replay_in(
             h.store.append_entry(s.id, e["kind"], e["payload"], entry_id=e["id"])
         if settings.get("clear_watermark"):
             h.store.update_session(s.id, meta={**h.store.get_session(s.id).meta, "clear_watermark": settings["clear_watermark"]})
-        run = await h.start_run(s.id, prompt, memory=_recorded_memory(recorded))
+        run = await h.start_run(s.id, prompt, memory=_recorded_memory(recorded), skills=_recorded_skills(recorded),
+                                skill=recorded.get("skill") if isinstance(recorded.get("skill"), dict) else None)
 
         def feed(turn: int) -> None:
             if fork_at is None or turn < fork_at:
@@ -359,6 +368,22 @@ def _recorded_memory(recorded: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(mem, dict) or not (mem.get("digest") or mem.get("update")):
         return {}
     out = dict(mem)
+    if out.get("digest") and not out.get("text"):
+        out["text"] = OMITTED
+    if out.get("update") and not out.get("update_text"):
+        out["update_text"] = OMITTED
+    return out
+
+
+def _recorded_skills(recorded: dict[str, Any]) -> dict[str, Any]:
+    """录制时的技能清单与变化提醒。录制时没有的返回空表（不是 None）：回放不能现扫一份。
+    老轨迹（导出时还没带正文）用占位文本顶上，指纹会在第一步分叉，报告里能看出来。"""
+    from ..skills.context import OMITTED
+
+    sk = recorded.get("skills")
+    if not isinstance(sk, dict) or not (sk.get("digest") or sk.get("update")):
+        return {}
+    out = dict(sk)
     if out.get("digest") and not out.get("text"):
         out["text"] = OMITTED
     if out.get("update") and not out.get("update_text"):

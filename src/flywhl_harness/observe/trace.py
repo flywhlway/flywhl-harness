@@ -73,6 +73,14 @@ def export_trajectory(store: Store, run_id: str, *, include_children: bool = Tru
                 if mem.get(dkey) and (t := memory_lookup(mem[dkey])) is not None:
                     mem[key] = t
         run_d["config"] = {**run_d["config"], "memory": mem}
+    sk = (run_d.get("config") or {}).get("skills")
+    if isinstance(sk, dict):
+        # 技能清单的正文随轨迹导出（技能是工具说明，不是个人事实）：回放用它，不碰用户目录、不现扫技能
+        sk = dict(sk)
+        for key, dkey in (("text", "digest"), ("update_text", "update")):
+            if sk.get(dkey) and not sk.get(key) and (t := store.blobs.get(f"skills:{session.id}", sk[dkey])) is not None:
+                sk[key] = t
+        run_d["config"] = {**run_d["config"], "skills": sk}
     return {
         "format": "flywhl-trajectory/1",
         "run": run_d,

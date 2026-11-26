@@ -96,8 +96,10 @@ def test_clearing_disabled_for_append_only_models():
 async def test_clearing_happens_before_compaction(ws):
     """从轻到重：水位先越过清理阈值时只清理旧工具结果，不必动用有损的摘要压缩。"""
     script = [{"tool_calls": [{"name": "bash", "args": {"command": f"python3 -c \"print('{i}' * 3000)\""}}]} for i in range(8)]
+    # 8000 的窗口里清理线和压缩线只差几百 token：skill 工具的规格（约 250 token）就够让两条线在同一轮被越过，
+    # 那一轮按既有顺序先压缩。这里只测“先清理”，关掉技能，保持原来标定的余量
     h = make_harness(ws, script + ["完成"], context__context_window=8000, context__keep_recent_tokens=1500,
-                     context__reserve_tokens=1000, loop_guard__stop_repeats=99)
+                     context__reserve_tokens=1000, loop_guard__stop_repeats=99, load_skills=False)
     res = await h.run("打印很多东西")
     codes = [e.data.get("code") for e in res.events if e.type == E.NOTICE]
     assert "clear_tool_results" in codes
