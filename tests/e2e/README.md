@@ -26,5 +26,4 @@ sh scripts/e2e_docker.sh HEAD       # 只测某个提交
 
 - 每个用例起一个真的 `flywhl serve`（mock provider、`--terminal`），HOME、TMPDIR、FLYWHL_HOME 和工作区都在 `tmp_path`；
 - 会真正执行的命令只有终端里的无害哨兵：`touch "$TMPDIR/flywhl-e2e-sentinel"`；
-- 不写任何破坏性命令，“预期会被拦下”也不行。提交前检查：
-  `grep -rnE 'rm -rf|mkfs|dd if=|chmod -R|:\(\)\{' tests/test_terminal*.py tests/e2e` 必须没有输出。
+- 不写任何破坏性命令，“预期会被拦下”也不行。提交前运行 `sh scripts/payload_check.sh`，必须通过。
