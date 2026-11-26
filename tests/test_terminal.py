@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from flywhl_harness.runtime.terminal import MAX_BEHIND, RING, TerminalError, TerminalManager, default_shell, shell_env
+from flywhl_harness.runtime.terminal import MAX_BEHIND, RING, TerminalError, TerminalManager, clamp_size, default_shell, shell_env
 
 from .conftest import make_harness
 
@@ -230,6 +230,87 @@ async def test_projects_do_not_see_each_others_terminals(mgr, iso):
         mgr.get("q", t.tid)
 
 
+# ---------------------------------------------------------------------- 边界：都不往 shell 里送命令，或只送只读命令
+def test_default_shell_falls_back_when_the_account_has_none(monkeypatch):
+    import pwd
+
+    def no_account(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", no_account)
+    argv = default_shell()
+    assert argv[0] in ("/bin/zsh", "/bin/bash", "/bin/sh") and argv[1] == "-l"
+    monkeypatch.setattr(os, "access", lambda *a, **k: False)
+    with pytest.raises(TerminalError) as e:
+        default_shell()
+    assert e.value.status == 500
+
+
+def test_sizes_are_clamped_and_bad_values_fall_back():
+    assert (clamp_size("x", 80), clamp_size(None, 24), clamp_size(0, 80), clamp_size(5000, 80), clamp_size("33", 80)) == (80, 24, 1, 1000, 33)
+
+
+async def test_bad_ack_is_ignored(mgr, iso):
+    t = await mgr.create("p", iso.root)
+    sub = t.subscribe(None)
+    sub.unacked = 10
+    for junk in ("x", None, [1]):
+        sub.ack(junk)
+    assert sub.unacked == 10
+    sub.ack(-5)   # 负数按 0 算：不会把没确认的字节数加回去
+    assert sub.unacked == 10
+    sub.close()
+
+
+async def test_late_viewer_is_told_what_was_lost(mgr, iso):
+    """没人看着时输出照读，超出回放缓冲的部分丢掉；之后从 0 订阅的连接会被告知掉队，并从缓冲开头接着收。"""
+    t = await mgr.create("p", iso.root)
+    first = t.subscribe(None)
+    t.write(b"head -c %d /dev/zero | tr '\\0' '\\121'; echo DO''NE\r" % (RING + 50_000))
+    first.close()
+    await wait_for(lambda: t.offset > RING + 50_000 and b"DONE" in bytes(t.buf[-300:]))
+    late = t.subscribe(0)
+    data, lagged = late.take()
+    assert lagged and t.start > 0 and late.pos == t.start + len(data)
+    late.close()
+
+
+async def test_input_backlog_is_refused(mgr, iso, monkeypatch):
+    import flywhl_harness.runtime.terminal as term
+
+    t = await mgr.create("p", iso.root)
+    monkeypatch.setattr(term, "MAX_INPUT", 8)
+    with pytest.raises(TerminalError) as e:
+        t.write(b"123456789")
+    assert e.value.status == 429 and not t._inbuf, "超限的输入一个字节都不写"
+    assert await t.wait_closed(0.01) is False, "还在运行：等待关闭会超时"
+
+
+async def test_spawn_failure_is_reported(mgr, iso, monkeypatch):
+    import flywhl_harness.runtime.terminal as term
+
+    def boom(*a, **k):
+        raise OSError("没有这个程序")
+
+    monkeypatch.setattr(term.subprocess, "Popen", boom)
+    with pytest.raises(TerminalError) as e:
+        await mgr.create("p", iso.root)
+    assert e.value.status == 500 and "没有这个程序" in str(e.value)
+    assert mgr.list("p") == []
+
+
+async def test_exited_terminals_are_forgotten_after_keep(iso):
+    m = TerminalManager(shell=["/bin/sh", "-c", "exit 0"], env=iso.env, keep=0)
+    try:
+        t = await m.create("p", iso.root)
+        await wait_for(lambda: t.closed)
+        await asyncio.sleep(0.01)
+        await m.create("p", iso.root)   # 新建时顺手清掉过了保留期的
+        assert t.tid not in m.terms
+    finally:
+        await m.aclose()
+
+
 # ---------------------------------------------------------------------- 真实 uvicorn + WebSocket
 @pytest.fixture
 async def server(iso):
@@ -290,9 +371,11 @@ async def test_websocket_end_to_end(server, iso):
                 pass
         assert e.value.response.status_code == 403
 
-    async with connect(url, origin=origin, additional_headers=cookie) as ws:
+    async with connect(url + "?from=abc", origin=origin, additional_headers=cookie) as ws:   # 偏移不是数字：从头开始
         hello = json.loads(await ws.recv())
         assert hello["type"] == "hello" and (hello["cols"], hello["rows"]) == (90, 20) and hello["alive"]
+        for junk in ("不是 JSON", "[1, 2]", json.dumps({"type": "ack", "bytes": "x"})):   # 收到看不懂的控制消息：忽略，连接不断
+            await ws.send(junk)
         await ws.send(json.dumps({"type": "resize", "cols": 101, "rows": 31}))
         await ws.send(b"stty size; " + SENTINEL)
         out, _ = await collect(ws, lambda o, c: b"31 101" in o)
@@ -312,6 +395,8 @@ async def test_websocket_end_to_end(server, iso):
         assert json.loads(await ws.recv())["type"] == "error"
 
     assert (await server.c.patch(f"/api/p/{server.pid}/terms/{tid}", json={"title": "构建"})).json()["title"] == "构建"
+    assert (await server.c.patch(f"/api/p/{server.pid}/terms/t_nope", json={"title": "x"})).status_code == 404
+    assert (await server.c.delete(f"/api/p/{server.pid}/terms/t_nope")).status_code == 404
     assert (await server.c.delete(f"/api/p/{server.pid}/terms/{tid}")).json() == {"ok": True}
     assert (await server.c.get(f"/api/p/{server.pid}/terms")).json() == []
     assert (await server.c.post(f"/api/p/{server.pid}/terms", json={"cwd": ".."})).status_code == 400
