@@ -438,7 +438,7 @@ class Harness:
                                "skills_update": upd, "skills_update_digest": sk.get("update", "") if upd else ""}
         inv = (run.config or {}).get("skill") or {}
         if inv.get("text"):
-            out.update(skill_invocation=inv["text"], skill_name=inv.get("name", ""))
+            out.update(skill_invocation=inv["text"], skill_name=inv.get("name", ""), skill_plugin=inv.get("plugin") or "")
         return out
 
     class SkillRefused(ValueError):
@@ -476,7 +476,7 @@ class Harness:
         if sk.source == "project" and not sk.trusted:
             self._taint_session(s)
         return {"name": name, "source": sk.source, "trusted": sk.trusted, "etag": sk.etag, "arguments": arguments,
-                "rules": out["rules"], "text": out["text"]}
+                "rules": out["rules"], "text": out["text"], "plugin": sk.plugin}
 
     def _check_live(self) -> None:
         if self.retired:
@@ -787,27 +787,31 @@ class Harness:
             **(self._skills_texts(run, s) if role == "main" else {}),
         )
         if role == "main":
-            rc.skill_rules = self._skill_rules(run, s, resume)
+            rc.skill_rules, rc.skill_rule_plugins = self._skill_rules(run, s, resume)
         return rc
 
-    def _skill_rules(self, run: RunRecord, s: SessionRecord, resume: bool) -> list[Rule]:
-        """这次运行开始时就装着的技能规则：新运行只有这次 /名字 调用带的；恢复（暂停、崩溃）时从历史里
-        最后一条人的输入之后的 skill 结果与 /名字 消息重建。"""
+    def _skill_rules(self, run: RunRecord, s: SessionRecord, resume: bool) -> tuple[list[Rule], dict[str, str]]:
+        """这次运行开始时就装着的技能规则，以及其中插件技能装上的那些归哪个插件：新运行只有这次 /名字 调用带的；
+        恢复（暂停、崩溃）时从历史里最后一条人的输入之后的 skill 结果与 /名字 消息重建。"""
         from ..skills.tool import active_rules
 
         if resume:
-            texts = active_rules(SessionLog(self.store, s.id).messages())
+            pairs = active_rules(SessionLog(self.store, s.id).messages())
         else:
-            texts = list(((run.config or {}).get("skill") or {}).get("rules") or [])
+            inv = (run.config or {}).get("skill") or {}
+            pairs = [(t, inv.get("plugin")) for t in inv.get("rules") or []]
         out: list[Rule] = []
-        for t in texts:
+        owners: dict[str, str] = {}
+        for t, owner in pairs:
             try:
                 r = Rule.parse(t, "skill")
             except ValueError:
                 continue
             if r not in out:
                 out.append(r)
-        return out
+            if owner:
+                owners[str(r)] = owner
+        return out, owners
 
     def _memory_texts(self, run: RunRecord) -> dict[str, Any]:
         """运行记录里只有摘要：正文从快照目录取。回放带着 ``text`` / ``update_text``（录制的正文或占位文本）。

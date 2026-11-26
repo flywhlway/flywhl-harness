@@ -237,6 +237,46 @@ async def test_plugin_skills_listed_preauth_and_disable_is_immediate(ws, src):
     assert tool_ends(res2.events)[0]["is_error"]
 
 
+async def test_plugin_skill_preauth_ends_when_the_plugin_is_disabled_mid_run(ws, src):
+    """插件技能装上的放行跟着插件走：运行中途停用，后面的调用回到逐次审批；/名字 调用与恢复时的重建同理。"""
+    pid = install_enabled(make_plugin(src, skills={"greet": "allowed-tools: Bash(touch:*)\n"}))
+
+    def disable_then_touch(_req):
+        pl.disable(pid)
+        return call("bash", command="touch late.txt")
+
+    h = make_harness(ws, [call("skill", name="demo:greet"), call("bash", command="touch early.txt"), disable_then_touch, "好"],
+                     on_ask="deny")
+    res = await h.run("打招呼")
+    ends = tool_ends(res.events)
+    assert not ends[1]["is_error"] and (ws / "early.txt").exists()
+    assert ends[2]["is_error"] and not (ws / "late.txt").exists()
+    loaded = [m for m in h.log(res.session_id).messages() if m.role == "tool" and m.tool_name == "skill"]
+    assert loaded[0].details["skill_plugin"] == pid
+    # /名字 调用：规则随运行记录带着插件 id；停用之后重建出来的同样失效
+    pl.enable(pid, pl.review(pid)["digest"])
+    h2 = make_harness(ws, [disable_then_touch, "好"], on_ask="deny")
+    res2 = await h2.run("/demo:greet", skill={"name": "demo:greet"})
+    assert h2.store.get_run(res2.run_id).config["skill"]["plugin"] == pid
+    assert tool_ends(res2.events)[0]["is_error"] and not (ws / "late.txt").exists()
+    from flywhl_harness.skills.tool import active_rules
+
+    assert active_rules(h2.log(res2.session_id).messages()) == [("allow:bash(touch)", pid), ("allow:bash(touch *)", pid)]
+
+
+def test_active_rules_owner_is_dropped_when_a_non_plugin_skill_also_grants_it():
+    from types import SimpleNamespace as NS
+
+    from flywhl_harness.skills.tool import active_rules
+
+    def tool(rules, plugin):
+        return NS(role="tool", tool_name="skill", is_error=False, meta={}, details={"skill_rules": rules, "skill_plugin": plugin})
+
+    msgs = [NS(role="user", meta={"kind": "prompt"}), tool(["allow:a", "allow:b"], "p@x"), tool(["allow:b"], None)]
+    assert active_rules(msgs) == [("allow:a", "p@x"), ("allow:b", None)]
+    assert active_rules([*msgs, NS(role="user", meta={"kind": "steer"})]) == []
+
+
 async def test_tampered_plugin_is_dropped_at_runtime(ws, src, monkeypatch):
     pid = install_enabled(make_plugin(src))
     h = make_harness(ws, ["好"])

@@ -145,7 +145,7 @@ class AgentLoop:
                 return
             if rc.skill_invocation:   # 用户 /名字 调用：技能正文紧跟在 prompt 后面（见 skills/tool.py 的 expand）
                 yield self._append(user_message(rc.skill_invocation, kind=MsgKind.SKILL, skill=rc.skill_name,
-                                                rules=[str(r) for r in rc.skill_rules]))
+                                                rules=[str(r) for r in rc.skill_rules], plugin=rc.skill_plugin or None))
                 if rc.skill_rules:   # 与模型加载时一样告诉人：这次运行里哪些调用不再逐次审批
                     yield self._ev(E.NOTICE, level="info", code="skill_rules",
                                    text=f"技能 {rc.skill_name} 装上了规则（到下一条用户消息为止）："
@@ -170,6 +170,7 @@ class AgentLoop:
             self._safe_point()
             for text in rc.inbox.drain_steer():
                 rc.skill_rules.clear()   # 技能的预授权与收紧到下一条用户消息为止（与 Claude Code 一致）
+                rc.skill_rule_plugins.clear()
                 yield self._append(user_message(text, kind=MsgKind.STEER))
 
             verdict = rc.budget.check()
@@ -579,6 +580,7 @@ class AgentLoop:
         evs += [self._append(user_message(t, kind=MsgKind.FOLLOW_UP)) for t in self.rc.inbox.drain_follow_up()]
         if evs:
             self.rc.skill_rules.clear()   # 技能的预授权与收紧到下一条用户消息为止
+            self.rc.skill_rule_plugins.clear()
         return evs
 
     def _ev(self, type_: str, **data: Any) -> Event:

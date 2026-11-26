@@ -237,19 +237,25 @@ def refuse_reason(cat: Catalog, name: str, *, by: str) -> str:
 HUMAN_INPUTS = ("prompt", "steer", "follow_up")
 
 
-def active_rules(messages: list[Any]) -> list[str]:
-    """最后一条人的输入之后装上的技能规则（skill 结果、/名字 调用）：暂停、崩溃恢复时据此重建。
-    只看人的输入：SKILL、REMINDER、RESUME_NOTE 也是 user 角色，但它们不是“下一条用户消息”。"""
-    out: list[str] = []
+def active_rules(messages: list[Any]) -> list[tuple[str, str | None]]:
+    """最后一条人的输入之后装上的技能规则（skill 结果、/名字 调用）及装上它的插件 id（不是插件技能为 None）：
+    暂停、崩溃恢复时据此重建。只看人的输入：SKILL、REMINDER、RESUME_NOTE 也是 user 角色，但它们不是“下一条用户消息”。
+    同一条规则有非插件的技能也装过，就不归插件：插件停用时它照样有效。"""
+    out: dict[str, str | None] = {}
     for m in messages:
         kind = (m.meta or {}).get("kind") if m.role == "user" else None
         if kind in HUMAN_INPUTS:
-            out = []
-        elif kind == "skill":
-            out += [r for r in (m.meta or {}).get("rules") or [] if r not in out]
+            out = {}
+            continue
+        if kind == "skill":
+            rules, owner = (m.meta or {}).get("rules") or [], (m.meta or {}).get("plugin")
         elif m.role == "tool" and m.tool_name == "skill" and not m.is_error:
-            out += [r for r in (m.details or {}).get("skill_rules") or [] if r not in out]
-    return out
+            rules, owner = (m.details or {}).get("skill_rules") or [], (m.details or {}).get("skill_plugin")
+        else:
+            continue
+        for r in rules:
+            out[r] = owner if out.get(r, owner) is not None else None
+    return list(out.items())
 
 
 class SkillTool(Tool):
@@ -300,7 +306,7 @@ class SkillTool(Tool):
             # 正文省掉，规则照常下发：上一次装上的预授权可能已经随用户的新消息清掉了
             rules, _ = rules_for(sk, ctx.workspace.root)
             return ToolResult(f"技能 {name} 已经加载过（内容没变，见前面 {prev} 的结果），按其中的说明继续。",
-                              details={"skill": name, "skill_dup": True, "skill_rules": rules})
+                              details={"skill": name, "skill_dup": True, "skill_rules": rules, "skill_plugin": sk.plugin})
         try:
             out = expand(sk, arguments, session_id=rc.session_id, workspace=ctx.workspace.root, invoked="model")
         except (OSError, SkillError) as e:
@@ -311,7 +317,7 @@ class SkillTool(Tool):
         untrusted = sk.source == "project" and not sk.trusted
         return ToolResult(out["text"], details={"skill": name, "skill_source": sk.source, "skill_etag": sk.etag,
                                                 "skill_args": arguments, "skill_block": True, "skill_rules": out["rules"],
-                                                "trusted": sk.trusted}, tainted=untrusted)
+                                                "skill_plugin": sk.plugin, "trusted": sk.trusted}, tainted=untrusted)
 
     @staticmethod
     def _loaded(rc: Any, sk: Skill, arguments: str) -> str | None:

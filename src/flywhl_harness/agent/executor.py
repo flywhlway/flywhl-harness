@@ -395,6 +395,25 @@ class ToolExecutor:
             return replace(perm, decision=Decision.ASK, reason=f"技能的预授权只按命令前缀放行，这条{why}，需要人工确认")
         return replace(perm, reason=f"技能预授权：{perm.reason}", source="skill")
 
+    def _live_skill_rules(self) -> list[Any]:
+        """插件技能装上的放行跟着插件走：停用、卸载、文件被改之后立即失效，和它的 hook、MCP 每次调用前看状态一样。
+        收紧（deny）留着。没有插件运行时（关了插件；回放是 bypass，用不上这些规则）时一律失效。"""
+        rc = self.rc
+        if not rc.skill_rule_plugins:
+            return rc.skill_rules
+        host = getattr(rc.harness, "plugins", None)
+        live: dict[str, bool] = {}
+        out = []
+        for r in rc.skill_rules:
+            pid = rc.skill_rule_plugins.get(str(r))
+            if pid is not None and r.decision == Decision.ALLOW:
+                if pid not in live:
+                    live[pid] = host is not None and host.state(pid) is not None
+                if not live[pid]:
+                    continue
+            out.append(r)
+        return out
+
     def _install_skill_rules(self, call: ToolCall, result: ToolResult, publish) -> None:
         """skill 结果里带的预授权与收紧（见 skills/tool.py）：从 details 取，回放用录制的结果时照样装上。
         规则只到下一条用户消息为止，不进 rc.grants：“本会话总是允许”持久化授权时不能把它们一起写进会话。"""
@@ -404,6 +423,7 @@ class ToolExecutor:
 
         rc = self.rc
         added = []
+        owner = (result.details or {}).get("skill_plugin")
         for text in (result.details or {}).get("skill_rules") or []:
             try:
                 r = Rule.parse(str(text), "skill")
@@ -412,6 +432,10 @@ class ToolExecutor:
             if r not in rc.skill_rules:
                 rc.skill_rules.append(r)
                 added.append(str(r))
+                if owner:
+                    rc.skill_rule_plugins[str(r)] = str(owner)
+            elif not owner:
+                rc.skill_rule_plugins.pop(str(r), None)   # 非插件的技能也装了它：插件停用时它照样有效
         if added:
             publish(E.NOTICE, {"level": "info", "code": "skill_rules",
                                "text": f"技能 {(result.details or {}).get('skill', '')} 装上了规则（到下一条用户消息为止）：{'、'.join(added)}"})
@@ -432,9 +456,10 @@ class ToolExecutor:
     def _evaluate(self, tool: Tool, args: dict[str, Any], publish: Any = None) -> PermissionResult:
         """权限判定，再叠加联网工具自己的范围与外传检查（只收紧：deny 直接拒绝，ask 把放行改成要确认）。"""
         rc = self.rc
-        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=[*rc.grants, *rc.skill_rules],
+        skill_rules = self._live_skill_rules()
+        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=[*rc.grants, *skill_rules],
                                        session=rc.session_id)
-        if perm.decision == Decision.ALLOW and any(r.decision == Decision.ALLOW for r in rc.skill_rules):
+        if perm.decision == Decision.ALLOW and any(r.decision == Decision.ALLOW for r in skill_rules):
             perm = self._skill_strict(tool, args, perm)
         pre = getattr(tool, "precheck", None) if tool.egress else None
         if pre is None or perm.decision == Decision.DENY:
