@@ -66,7 +66,7 @@ def split_marker(args: list[str]) -> tuple[list[str], str | None]:
 
 
 def default_marker(cwd: Path) -> str | None:
-    """命令行没给 ``-m`` 时沿用 pyproject 的 addopts（本仓库是 ``not live``）：两段各自追加的 ``-m`` 会覆盖它。"""
+    """命令行没给 ``-m`` 时沿用 pyproject 的 addopts（本仓库是 ``not live and not e2e``）：两段各自追加的 ``-m`` 会覆盖它。"""
     try:
         import tomllib
 

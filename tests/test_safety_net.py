@@ -79,7 +79,7 @@ def test_runner_splits_the_marker_expression():
     assert r.split_marker(["--maxfail=1"]) == (["--maxfail=1"], None)
     assert r.phase_marker("not live", inside=True) == "(not live) and not os_sandbox"
     assert r.phase_marker(None, inside=False) == "os_sandbox"
-    assert r.default_marker(ROOT) == "not live"
+    assert r.default_marker(ROOT) == "not live and not e2e"
 
 
 def test_runner_exit_codes_and_cleanup_target(monkeypatch):

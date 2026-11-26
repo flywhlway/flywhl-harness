@@ -383,7 +383,7 @@ class HarnessPool:
         self._locks: dict[str, asyncio.Lock] = {}
         # 项目事件（open / close / trust / trust-config）的订阅者：控制台的变更推送把它们转给页面
         self.listeners: list[Callable[[str, str], None]] = []
-        # 项目里还活着的终端数：开了集成终端时由 create_app 换成 TerminalManager.count。
+        # 项目里还活着的终端数：开了集成终端时由 create_app 换成终端管理器的计数方法（这里只拿到一个回调，碰不到终端本身）。
         # 终端不依赖 Harness，所以按 LRU 关掉项目不受影响；只有移除项目时要先关终端
         self.terminal_count: Callable[[str], int] = lambda pid: 0
         now = time.time()
