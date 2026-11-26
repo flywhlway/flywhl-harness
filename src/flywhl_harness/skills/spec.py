@@ -44,6 +44,9 @@ UNSUPPORTED = {
 }
 
 READ_ONLY_AGENTS = frozenset({"explore", "plan"})   # Claude Code 内置的只读子代理：技能按它们的工具集收紧
+# context: fork 能认的 agent：内置的三个。自定义子代理（.claude/agents/）的工具限制在 flywhl 里不存在，
+# 配了它的技能停用，不能悄悄换成不受限的执行
+KNOWN_AGENTS = READ_ONLY_AGENTS | {"general-purpose"}
 _INVISIBLE = re.compile("[​-‏‪-‮⁠-⁤⁦-⁩﻿\U000e0000-\U000e007f]")
 
 

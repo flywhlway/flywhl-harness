@@ -151,3 +151,11 @@ def test_usage_counts():
     record_use("a")
     record_use("p:b")
     assert usage() == {"a": 2, "p:b": 1}
+
+
+def test_fork_with_custom_agent_is_disabled(repo: Path):
+    put(flywhl_home() / "skills", "custom", front="context: fork\nagent: my-reviewer\n")
+    put(flywhl_home() / "skills", "builtin", front="context: fork\nagent: general-purpose\n")
+    cat = discover(repo, trusted=True)
+    assert "my-reviewer" in cat.lookup("custom").disabled
+    assert cat.get("builtin") is not None

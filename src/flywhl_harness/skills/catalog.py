@@ -23,7 +23,7 @@ from typing import Any, Iterable
 
 from ..config import SkillsConfig, flywhl_home
 from ..policy.sensitive import sensitivity
-from .spec import MAX_SKILL_BYTES, Skill, SkillError, parse_skill, read_regular
+from .spec import KNOWN_AGENTS, MAX_SKILL_BYTES, Skill, SkillError, parse_skill, read_regular
 
 MAX_PER_ROOT = 200      # 一个目录最多读多少项：仓库里放几千个技能，扫描也不能拖慢每次运行
 MAX_TOTAL = 1000
@@ -285,6 +285,9 @@ def discover(workspace: str | Path, *, trusted: bool, cfg: SkillsConfig | None =
             continue
         if _matches(sk.name, cfg.disabled):
             sk.disabled = "用户配置 skills.disabled 停用了它"
+        elif sk.fork and sk.agent and sk.agent.lower() not in KNOWN_AGENTS:
+            sk.disabled = (f"技能要在自定义子代理 {sk.agent} 里运行，flywhl 没有这个子代理，也就没有它的工具限制，"
+                           "所以停用；改成 Explore、Plan 或 general-purpose 之后可用")
         elif sk.has_hooks and not _matches(sk.name, cfg.ignore_hooks):
             sk.disabled = ("技能自带 hooks，flywhl 不运行技能里的 hooks，它们常是这个技能的护栏，所以默认停用；"
                            "确认不需要这些 hooks 的话，在用户配置的 skills.ignore_hooks 里写上它的名字")

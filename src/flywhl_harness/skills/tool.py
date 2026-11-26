@@ -27,9 +27,10 @@ from typing import Any
 from ..policy.bash_analyzer import INTERPRETERS, SHELLS, WRAPPERS
 from ..policy.permissions import Rule
 from ..policy.sensitive import sensitivity
+from ..prompts import quote_channel
 from ..tools.base import Effect, Tool, ToolContext, ToolResult
 from .catalog import SOURCE_LABEL, Catalog
-from .context import skill_block
+from .context import one_line, skill_block
 from .spec import Skill, SkillError, body_of, read_regular, render, split_args
 
 PIN_BYTES = 64 * 1024          # 技能正文进上下文的上限（结果不外置、不清理）
@@ -208,7 +209,10 @@ def expand(sk: Skill, arguments: str, *, session_id: str, workspace: Path, invok
     extra += [f"不支持的字段：{u}" for u in sk.unsupported]
     text = skill_block(sk, body + cut, invoked=invoked)
     if extra:
-        text += "\n" + "\n".join(extra)
+        # 说明里带着 frontmatter 原值（allowed-tools、agent……）、仓库里的文件名和映射出来的规则模式：每条压成一行，
+        # 整段过 quote_channel。skill 的结果在 shape_tool_result 里不再统一转义，这里不处理，项目技能就能在
+        # </skill> 之后伪造一段 <skills-context> 或别的通道标签
+        text += "\n" + quote_channel("\n".join(one_line(x, 2000) for x in extra))
     return {"text": text, "rules": rules, "notes": notes, "body_bytes": len(data)}
 
 
