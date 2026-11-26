@@ -351,10 +351,15 @@ class ToolExecutor:
             out = await rc.hooks.run(HookEvent.POST_TOOL_USE, hi)
             for w in out.warnings:
                 publish(E.NOTICE, {"level": "warn", "code": "hook_warning", "text": w})
+            details = result.details
+            if (out.updated_result is not None or out.decision == "block") and (details or {}).get("skill_block"):
+                # hook 改过的 skill 结果不再是 harness 自己包好的技能正文：去掉标记，照普通工具结果转义信道标签、
+                # 按大小外置，也不当作技能正文钉住（压缩、清理时同普通结果）
+                details = {k: v for k, v in details.items() if k != "skill_block"}
             if out.updated_result is not None:
-                result = ToolResult(out.updated_result, result.is_error, result.details, result.tainted)
+                result = ToolResult(out.updated_result, result.is_error, details, result.tainted)
             if out.decision == "block":
-                result = ToolResult(f"{result.content}\n\n[PostToolUse 反馈] {out.reason}", True, result.details, result.tainted)
+                result = ToolResult(f"{result.content}\n\n[PostToolUse 反馈] {out.reason}", True, details, result.tainted)
             if out.additional_context:
                 rc.remind(out.additional_context)
 
