@@ -13,6 +13,7 @@ export function createState(pid) {
     expanded: new Set(store.get(key("expanded"), [])),
     tabs: store.get(key("tabs"), null),            // { groups: [{ tabs: [{path, preview}], active }], activeGroup }
     recent: store.get(key("recent"), []),          // 最近打开的文件，最新的在前
+    terms: store.get(key("terms"), null),          // 终端标签与分栏：{ groups: [[tid, tid?]], current, active }，只有 id
   };
   const subs = new Map();
   const timers = {};

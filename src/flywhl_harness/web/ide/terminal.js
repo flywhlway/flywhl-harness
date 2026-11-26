@@ -10,6 +10,7 @@ import { h, isMac } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, promptDialog, toast } from "../lib/ui.js";
 import { isBackquote, registerPanel } from "./shell.js";
+import { arrangeTerminals, layoutOf } from "./termlayout.js";
 
 const ACK_EVERY = 64 * 1024;
 const RESIZE_DELAY = 50;
@@ -350,8 +351,10 @@ class TerminalPanel {
   async restore() {
     let list = [];
     try { list = await fetchJson("GET", this.base()); } catch (e) { toast(e.message, { tone: "danger", title: "终端" }); }
-    for (const info of list) this.addGroup([new TermView(this, info)], { select: false });
-    if (this.groups.length) this.select(this.groups.at(-1));
+    // 按上次的标签和分栏排回去（本地只存了 id）；已经回收的丢掉，新的各占一个标签
+    const plan = arrangeTerminals(list, this.wb.state.get("terms"));
+    for (const panes of plan.groups) this.addGroup(panes.map((info) => new TermView(this, info)), { select: false });
+    if (this.groups.length) this.select(this.groups[plan.current], plan.active);
     else await this.newTerminal();
   }
 
@@ -429,6 +432,7 @@ class TerminalPanel {
       this.tabs.append(b);
     });
     markActivePane(this);
+    this.wb.state.set("terms", layoutOf(this.groups, this.current));   // 增删、拆分、切换、重启都会走到这里
   }
 
   async rename(v) {
@@ -509,7 +513,12 @@ class TerminalPanel {
 function markActivePane(panel) {
   for (const g of panel.groups) for (const [i, v] of g.panes.entries()) {
     v.el.classList.toggle("active", g.panes.length > 1 && i === g.active);
-    v.el.onfocusin = () => { if (g.active !== i) { g.active = i; markActivePane(panel); } };
+    v.el.onfocusin = () => {
+      if (g.active === i) return;
+      g.active = i;
+      markActivePane(panel);
+      panel.wb.state.set("terms", layoutOf(panel.groups, panel.current));
+    };
   }
 }
 
