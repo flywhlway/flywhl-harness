@@ -21,13 +21,15 @@ glob 用 ``fnmatch`` 匹配完整路径，``*`` 可以跨目录；权限层同�
 
 匹配 **不区分大小写**：macOS（APFS 默认）和 Windows 的文件系统不区分大小写，``.SSH/config`` 打开的就是 ``.ssh/config``，
 ``Path.resolve()`` 却保留调用时的写法——早期版本按原样匹配，改个大小写就绕过了硬拒绝。区分大小写的系统上多拒几个
-名字恰好只差大小写的文件，代价可以接受。
+名字恰好只差大小写的文件，代价可以接受。光 ``.lower()`` 还不够：APFS 按 Unicode 做大小写折叠，``ſ`` 当 ``s``、
+``ß`` 当 ``ss``、``ﬆ`` 当 ``st``，``id_rſa`` 打开的就是 ``id_rsa``。所以先按 ``fold`` 折叠再匹配。
 """
 
 from __future__ import annotations
 
 import fnmatch
 import re
+import unicodedata
 from pathlib import Path
 
 CREDENTIAL_GLOBS: tuple[str, ...] = (
@@ -70,10 +72,17 @@ CREDENTIAL_HINTS = re.compile(
 SECRET_HINTS = re.compile(CREDENTIAL_HINTS.pattern + r"|\.env\b|credentials|\.npmrc|_history\b", re.I)
 
 
+def fold(s: str) -> str:
+    """按不区分大小写的文件系统的口径折叠路径：Unicode 完整大小写折叠，再统一成 NFC（APFS 也不区分 NFC / NFD）。"""
+    if s.isascii():
+        return s.lower()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", s).casefold())
+
+
 def sensitivity(path: str | Path) -> str | None:
     """路径落在哪一档：``"deny"`` / ``"ask"`` / ``None``。用于目录遍历时逐个文件判断（权限层只看得到遍历的根）。
     不区分大小写，理由见模块注释。"""
-    s = str(path).lower()
+    s = fold(str(path))
     if any(fnmatch.fnmatchcase(s, g) for g in CREDENTIAL_GLOBS):
         return "deny"
     if any(fnmatch.fnmatchcase(s, g) for g in SECRET_HINT_GLOBS):
@@ -81,4 +90,4 @@ def sensitivity(path: str | Path) -> str | None:
     return None
 
 
-__all__ = ["CREDENTIAL_GLOBS", "CREDENTIAL_HINTS", "SECRET_HINT_GLOBS", "SECRET_HINTS", "sensitivity"]
+__all__ = ["CREDENTIAL_GLOBS", "CREDENTIAL_HINTS", "SECRET_HINT_GLOBS", "SECRET_HINTS", "fold", "sensitivity"]

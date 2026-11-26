@@ -124,3 +124,25 @@ async def test_rollback_preview_marks_human_edits(tmp_path):
         assert same.json()["human"] == body["human"]
         assert (await c.get(f"/api/sessions/{s.id}/rollback-preview", params={"sha": "zz"})).status_code == 400
         assert (await c.get("/api/sessions/nope/rollback-preview", params={"sha": sha})).status_code == 404
+
+
+async def test_session_pointing_outside_the_project_gets_no_snapshot_operations(tmp_path):
+    """会话库在工作区里时可能是随仓库带进来的：里面的会话写着项目外的工作区，控制台不对它列快照、预览或回滚。"""
+    ws_dir, outside = tmp_path / "ws", tmp_path / "elsewhere"
+    ws_dir.mkdir()
+    outside.mkdir()
+    (outside / "mine.txt").write_text("别动")
+    h = make_harness(ws_dir, ["好"], snapshots=True)
+    app = create_app(h, auto_recover=False)
+    s = h.create_session("forged", workspace=str(outside))
+    sha = await h.workspace(s).shadow.snapshot("伪造的快照")
+    (outside / "later.txt").write_text("快照之后才有")
+    assert h.foreign_workspace(h.create_session("ok", workspace=str(ws_dir / "sub"))) is None
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:
+        hdr = {"Origin": ORIGIN}
+        assert (await c.get(f"/api/sessions/{s.id}/snapshots")).json() == []
+        r = await c.get(f"/api/sessions/{s.id}/rollback-preview", params={"sha": sha})
+        assert r.status_code == 409 and r.json()["code"] == "foreign_workspace" and "不在本项目里" in r.json()["detail"]
+        r = await c.post(f"/api/sessions/{s.id}/rollback", json={"sha": sha}, headers=hdr)
+        assert r.status_code == 409 and "不在本项目里" in r.json()["detail"]
+    assert (outside / "later.txt").exists() and (outside / "mine.txt").read_text() == "别动"

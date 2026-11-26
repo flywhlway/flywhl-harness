@@ -33,9 +33,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from ..policy.sensitive import CREDENTIAL_GLOBS, SECRET_HINT_GLOBS
+from ..policy.sensitive import CREDENTIAL_GLOBS, SECRET_HINT_GLOBS, fold
 from ..tools import regex_search
-from ..tools.fs import _atomic_write
+from ..tools.fs import _atomic_write, atomic_write_bytes
 from .trash import Trash, TrashError
 from .workspace import IGNORED_DIRS, IGNORED_FILES, ShadowGit
 
@@ -82,7 +82,7 @@ class FileError(Exception):
 
 def sensitivity_fast(path: str) -> str | None:
     """与 ``policy.sensitive.sensitivity`` 结论相同（测试逐条核对），只是编译成了一个正则。path 是绝对路径。"""
-    s = path.lower()
+    s = fold(path)
     if _DENY_RX.match(s):
         return "deny"
     if _ASK_RX.match(s):
@@ -262,7 +262,9 @@ class FileService:
         return "" if r == "." else r
 
     def zone(self, rel: str) -> str | None:
-        """``"hidden"``（harness 数据，不显示不给读写）、``"git"``（只读）或 None。按字面路径判断。"""
+        """``"hidden"``（harness 数据，不显示不给读写）、``"git"``（只读）或 None。按字面路径判断，
+        但先按 ``fold`` 折叠：macOS 上 ``.FLYWHL/``、``.GIT/config`` 打开的就是 ``.flywhl/``、``.git/config``。"""
+        rel = fold(rel)
         parts = rel.split("/") if rel else []
         for i, seg in enumerate(parts):
             if seg == _FLYWHL:
@@ -273,7 +275,7 @@ class FileService:
                     return "hidden"
             if seg == ".git":
                 return "git"
-        for d in self.data_rels:
+        for d in map(fold, self.data_rels):
             if rel == d or rel.startswith(d + "/"):
                 return "hidden"
         return None
@@ -595,7 +597,7 @@ class FileService:
         withhold = (*CREDENTIAL_GLOBS, *SECRET_HINT_GLOBS)
         try:
             res = await regex_search.grep_paths(pat, flags, str(self.root), paths, cap=cap, withhold=withhold,
-                                                timeout=timeout)
+                                                hidden=(_FLYWHL,), timeout=timeout)
         except regex_search.RegexTimeout as e:
             raise FileError(422, "search_timeout", f"{e}：可能是会灾难性回溯的正则，或者范围太大") from None
         groups: dict[str, list[dict]] = {}
@@ -615,8 +617,8 @@ class FileService:
         full = self.root / rel
         if full.is_file():
             real_rel = self.rel_of(full.resolve())
-            if real_rel is None or self._sensitive(rel, full.resolve()) is not None:
-                raise FileError(403, "outside", f"{rel} 指向项目之外或敏感位置")
+            if real_rel is None or self.zone(real_rel) == "hidden" or self._sensitive(rel, full.resolve()) is not None:
+                raise FileError(403, "outside", f"{rel} 指向项目之外、harness 数据目录或敏感位置")
             if full.stat().st_size > FULL_READ:
                 raise FileError(413, "too_large", f"{rel} 超过 5MB，不做对比")
             cur = full.read_bytes()
@@ -658,7 +660,7 @@ class FileService:
 
     def _check_writable(self, *rels: str) -> None:
         for r in rels:
-            if r.rsplit("/", 1)[-1] in (_FLYWHL, ".git"):
+            if fold(r.rsplit("/", 1)[-1]) in (_FLYWHL, ".git"):
                 raise FileError(403, "protected", f"{r} 不能在控制台里改动")
             z = self.zone(r)
             if z == "hidden":
@@ -767,14 +769,7 @@ class FileService:
 
             def put() -> os.stat_result:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_name(f".{target.name}.flywhl-tmp")
-                with tmp.open("wb") as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                if exists:
-                    os.chmod(tmp, target.stat().st_mode)
-                os.replace(tmp, target)
+                atomic_write_bytes(target, data)
                 return target.stat()
 
             st = await asyncio.to_thread(put)
@@ -945,7 +940,7 @@ class FileService:
                 if not any(rel.startswith(k + "/") for k, _ in keep):
                     keep.append((rel, t))
             snap = await self.snapshots.before(force=True)
-            tid, res = await asyncio.to_thread(self.trash.put, keep)
+            tid, res = await asyncio.to_thread(self._trash_call, self.trash.put, keep)
             await asyncio.to_thread(self.maybe_clean_trash)
             results.extend(res)
             self._changed([(r["path"], "removed") for r in res if r["ok"]])

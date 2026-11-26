@@ -92,9 +92,16 @@ class Trash:
         self.rename = rename
         self._cleaned_at: float | None = None
 
+    def _check_dir(self) -> None:
+        """``.flywhl/`` 和回收站目录都不能是软链接：它们可能是随仓库带进来的，删除的文件会顺着链接挪到项目外。"""
+        for p in (self.dir.parent, self.dir):
+            if p.is_symlink():
+                raise TrashError(409, "unsafe", f"{p.relative_to(self.root).as_posix()} 是软链接，回收站不能用")
+
     # ------------------------------------------------------------------ 放入
     def put(self, items: list[tuple[str, Path]]) -> tuple[str, list[dict[str, Any]]]:
         """把 (相对路径, 绝对路径) 逐个移进同一个回收站条目，返回 (条目 id, 每项结果)。"""
+        self._check_dir()
         now = self.clock()
         tid = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + "-" + secrets.token_hex(2)
         base = self.dir / tid
@@ -156,6 +163,7 @@ class Trash:
 
     def list(self) -> list[dict[str, Any]]:
         out = []
+        self._check_dir()
         if not self.dir.is_dir():
             return out
         for d in sorted(self.dir.iterdir(), reverse=True):
@@ -177,7 +185,11 @@ class Trash:
         ``guard(src, dest, label)`` 在换名恢复时核对目录里的凭证文件到了新名字下仍受保护（不通过就抛错，条目留在回收站）。"""
         if conflict not in ("rename", "fail"):
             raise TrashError(400, "invalid", 'conflict 只能是 "rename" 或 "fail"')
+        self._check_dir()
         base = self._entry_dir(tid)
+        if base.is_symlink() or base.resolve().parent != self.dir.resolve():
+            raise TrashError(400, "invalid", "回收站条目不是普通目录")
+        items_dir = os.path.realpath(base / "items")
         manifest = self.manifest(tid)
         left, results = [], []
         for item in manifest:
@@ -190,6 +202,9 @@ class Trash:
                 rel, dest = check(orig)
                 if not os.path.lexists(src):
                     raise TrashError(404, "not_found", f"回收站里已经没有 {orig}")
+                # 条目里路径中间的一段可能被换成了软链接：源头必须真的在这个条目里，不能从项目外挪东西进来
+                if not (os.path.realpath(src.parent) + os.sep).startswith(items_dir + os.sep):
+                    raise TrashError(400, "invalid", f"回收站里的 {orig} 指向条目之外")
                 if os.path.lexists(dest):
                     if conflict == "fail":
                         raise TrashError(409, "exists", f"{rel} 已存在")
@@ -217,6 +232,7 @@ class Trash:
 
     def purge(self, tid: str) -> int:
         """永久删除一个条目（界面上要二次确认）。返回释放的字节数。"""
+        self._check_dir()
         base = self._entry_dir(tid)
         if base.resolve().parent != self.dir.resolve():   # 条目目录本身被换成了软链接：不跟着删
             raise TrashError(400, "invalid", "回收站条目不是普通目录")
@@ -234,7 +250,7 @@ class Trash:
 
     def clean(self) -> list[str]:
         """删掉超过 7 天的条目；总量还超过 2GB 时从最旧的删起。返回删掉的条目 id。"""
-        if not self.dir.is_dir():
+        if self.dir.parent.is_symlink() or self.dir.is_symlink() or not self.dir.is_dir():
             return []
         now = self.clock()
         entries = []

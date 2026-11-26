@@ -21,7 +21,8 @@ function inline(s, opts = {}) {
   s = esc(s)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    // 地址里不收占位符：图片、行内代码换回 HTML 时会落进 href 属性，引号把属性提前闭合
+    .replace(/\[([^\]]+)\]\((https?:[^)\s\u0000\u0001]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[+i])}</code>`).replace(/\u0001(\d+)\u0001/g, (_, i) => marks[+i]);
 }
 

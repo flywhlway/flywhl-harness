@@ -164,6 +164,8 @@ def session_files_router(dep: Callable[..., Awaitable[Harness]]) -> APIRouter:
         s = h.store.get_session(sid)
         if s is None:
             return _error(FileError(404, "not_found", f"会话不存在：{sid}"))
+        if why := h.foreign_workspace(s):
+            return _error(FileError(409, "foreign_workspace", why))
         ws = h.workspace(s)
         if ws.shadow is None or not ws.shadow.enabled:
             return {"sha": sha, "enabled": False, "overwritten": [], "deleted": [], "restored": [], "human": []}

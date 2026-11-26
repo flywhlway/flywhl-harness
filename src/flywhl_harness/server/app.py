@@ -509,7 +509,10 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
 
     @r.get("/sessions/{sid}/snapshots")
     async def snapshots(sid: str, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
-        ws = h.workspace(_session_or_404(h, sid))
+        s = _session_or_404(h, sid)
+        if h.foreign_workspace(s):
+            return []
+        ws = h.workspace(s)
         return await ws.shadow.log() if ws.shadow else []
 
     @r.post("/sessions/{sid}/rollback")
@@ -517,6 +520,8 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
         s = _session_or_404(h, sid)
         if h.active_run_of(sid):
             raise HTTPException(409, "会话正在运行，无法回滚")
+        if why := h.foreign_workspace(s):
+            raise HTTPException(409, why)
         ws = h.workspace(s)
         if ws.shadow is None:
             raise HTTPException(400, "未启用快照")

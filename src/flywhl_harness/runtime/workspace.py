@@ -13,10 +13,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +34,16 @@ IGNORED_DIRS = {
 
 IGNORED_FILES = {".DS_Store", "Thumbs.db"}
 _SHA = re.compile(r"[0-9a-f]{7,64}")
+log = logging.getLogger(__name__)
+
+# git init 写进影子仓库 config 的键（不同平台、版本多几项）。别的键都可能让 git 在沙箱外执行命令：
+# filter.<名字>.clean / smudge、diff.external、diff.<名字>.textconv、core.fsmonitor、include.path……
+_INIT_KEYS = frozenset({
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.worktree",
+    "core.ignorecase", "core.precomposeunicode", "core.symlinks", "extensions.objectformat", "extensions.refstorage",
+})
+# 有了它们，git 会去别处读配置（commondir、config.worktree）、读属性（info/attributes）或对象（alternates）
+_FOREIGN_FILES = ("commondir", "config.worktree", "info/attributes", "objects/info/alternates")
 
 
 class PathEscape(Exception):
@@ -139,10 +152,74 @@ class ShadowGit:
         self.enabled = shutil.which("git") is not None
         self._lock = asyncio.Lock()
         self.taken = 0   # 成功打过的快照数：控制台据此判断两次人工保存之间 agent 有没有打过快照
+        self._vetted: tuple | None = None   # 上次核对通过时的文件状态，没变就不再核对
+        self.quarantined: list[tuple[str, str]] = []   # 挪开的外来影子仓库：(新位置, 原因)
+
+    # ------------------------------------------------------------------ 外来影子仓库
+    def _state(self) -> tuple:
+        def st(p: Path) -> tuple | None:
+            try:
+                s = os.lstat(p)
+            except OSError:
+                return None
+            return (s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns)
+        return tuple(st(p) for p in (self.git_dir, self.git_dir / "config", *(self.git_dir / f for f in _FOREIGN_FILES)))
+
+    def _config_keys(self, cfg: Path) -> set[str] | None:
+        """只解析不执行：``git config --file`` 不读别的配置文件，也不跟 include。在 / 下运行，不会发现任何仓库。"""
+        env = {"PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+        r = subprocess.run(["git", "config", "--file", str(cfg), "--no-includes", "--list", "--name-only", "-z"],
+                           cwd=os.sep, env=env, capture_output=True, timeout=30)
+        if r.returncode != 0:
+            return None
+        return {k.decode("utf-8", "replace").lower() for k in r.stdout.split(b"\0") if k}
+
+    def _foreign(self) -> str | None:
+        """影子仓库不像 harness 自己建的：返回原因，否则 None。
+
+        影子仓库放在工作区的 ``.flywhl/`` 里，仓库可以把一个现成的 ``shadow.git`` 一起提交进来：它的 config 里写一个
+        clean 过滤器、``info/attributes`` 里让所有文件都过它，harness 打快照时的 ``git add -A`` 就在沙箱外替它执行命令。
+        ``-c`` 只能盖住已知的键，过滤器的名字却是任意的，所以反过来核对：config 只许有 git init 写的那几个键。"""
+        d = self.git_dir
+        if d.is_symlink():
+            return "影子仓库目录是软链接"
+        if not d.exists():
+            return None
+        if not d.is_dir():
+            return "影子仓库的位置不是目录"
+        for rel in _FOREIGN_FILES:
+            if os.path.lexists(d / rel):
+                return f"有 {rel}"
+        cfg = d / "config"
+        if not os.path.lexists(cfg):
+            return None   # 空目录：git init 会新写一份
+        if cfg.is_symlink() or not cfg.is_file():
+            return "config 不是普通文件"
+        keys = self._config_keys(cfg)
+        if keys is None:
+            return "config 解析不了"
+        extra = sorted(keys - _INIT_KEYS)
+        return f"config 里有 {'、'.join(extra[:5])}" if extra else None
+
+    def _vet(self) -> None:
+        """每次调 git 之前核对影子仓库；不像自己建的就原样挪开（不删，误判时快照还在），之后新建一个。"""
+        state = self._state()
+        if state == self._vetted:
+            return
+        why = self._foreign()
+        if why:
+            dest = self.git_dir.with_name(f"{self.git_dir.name}.untrusted-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}")
+            os.replace(self.git_dir, dest)
+            self.quarantined.append((str(dest), why))
+            log.warning("影子仓库 %s 不像 harness 建的（%s），已挪到 %s，改用新的影子仓库", self.git_dir, why, dest)
+            state = self._state()
+        self._vetted = state
 
     def _git(self, *args: str, check: bool = True, errors: str = "strict") -> str:
         from ..tools.shell import _clean_env   # 延迟导入：tools 依赖 runtime
 
+        self._vet()
         # 影子仓库跑在系统沙箱外，读写的却是沙箱里的命令写过的工作区：不带密钥，不读全局配置，不跑任何 hook
         env = {
             **_clean_env(True),
@@ -160,6 +237,7 @@ class ShadowGit:
         return r.stdout
 
     def _ensure(self) -> None:
+        self._vet()   # 只有 config、没有 HEAD 的外来目录也要先挪开：git init 会沿用已有的 config
         if (self.git_dir / "HEAD").exists():
             return
         self.git_dir.mkdir(parents=True, exist_ok=True)
@@ -247,7 +325,7 @@ class ShadowGit:
             def run() -> str:
                 self._commit(sha)
                 self._add_all()
-                return self._git("diff", "--cached", sha, check=False)
+                return self._git("diff", "--cached", "--no-ext-diff", "--no-textconv", sha, check=False)
             return await asyncio.to_thread(run)
 
     def _show_sync(self, sha: str, path: str) -> bytes | None:
@@ -256,6 +334,8 @@ class ShadowGit:
         if not (self.git_dir / "HEAD").exists():
             return None
         from ..tools.shell import _clean_env
+
+        self._vet()
 
         env = {**_clean_env(True), "GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.work_tree),
                "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}

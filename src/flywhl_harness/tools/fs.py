@@ -14,9 +14,12 @@ pi 的核心工具只有 read / write / edit / bash 四个，外加 grep / find 
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import os
 import re
+import secrets
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -69,16 +72,44 @@ def _read_text_strict(p: Path) -> tuple[str | None, str | None]:
         return None, f"{p.name} 不是 UTF-8 编码（可能是 GBK 等），为避免损坏内容拒绝修改。请先转换编码，或用 bash 处理。"
 
 
+_TMP_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _tmp_token() -> str:
+    return secrets.token_hex(4)
+
+
+def atomic_write_bytes(p: Path, data: bytes) -> None:
+    """原子写入：写临时文件 → fsync → os.replace。进程在写一半时被杀，原文件要么是旧内容，要么是新内容。
+
+    临时文件名带随机段，并用 ``O_CREAT | O_EXCL | O_NOFOLLOW`` 新建：固定的名字可以被仓库预先放一个同名软链接，
+    写入就会顺着它落到项目之外（比如 ``~/.zshrc``），替换时再把软链接本身换到目标位置上。
+    新文件的权限照常受 umask 约束；覆盖已有文件时沿用原来的权限。"""
+    for _ in range(16):
+        tmp = p.with_name(f".{p.name}.{_tmp_token()}.flywhl-tmp")
+        try:
+            fd = os.open(tmp, _TMP_FLAGS, 0o666)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"{p.parent} 里建不出临时文件")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            if p.exists():
+                os.fchmod(f.fileno(), stat.S_IMODE(p.stat().st_mode))
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def _atomic_write(p: Path, text: str) -> None:
-    """原子写入：写临时文件 → fsync → os.replace。进程在写一半时被杀，原文件要么是旧内容，要么是新内容。"""
-    tmp = p.with_name(f".{p.name}.flywhl-tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    if p.exists():
-        os.chmod(tmp, p.stat().st_mode)
-    os.replace(tmp, p)
+    atomic_write_bytes(p, text.encode("utf-8"))
 
 
 def _resolve(ctx: ToolContext, path: str, *, allow_outside: bool = False) -> Path:

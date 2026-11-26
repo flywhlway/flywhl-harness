@@ -50,6 +50,28 @@ async def test_write_requires_matching_etag(proj):
     assert new["created"] and (proj / "b.txt").read_text() == "fresh"
 
 
+async def test_planted_temp_symlink_cannot_redirect_a_save(proj, tmp_path, monkeypatch):
+    """仓库预先放一个指向项目外的“临时文件”软链接：保存和上传都不能顺着它写出去，也不能把软链接换到目标位置上。"""
+    import flywhl_harness.tools.fs as fs_mod
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("原样")
+    (proj / "a.txt").write_text("one")
+    (proj / ".a.txt.flywhl-tmp").symlink_to("../outside.txt")          # 以前的固定临时文件名
+    names = iter(["dead", "dead", "beef", "c0de", "f00d"])
+    monkeypatch.setattr(fs_mod, "_tmp_token", lambda: next(names))
+    (proj / ".a.txt.dead.flywhl-tmp").symlink_to("../outside.txt")     # 猜中了随机段也一样：O_EXCL 不跟随，换个名字重试
+    (proj / ".up.bin.c0de.flywhl-tmp").symlink_to("../outside.txt")
+    svc = _svc(proj)
+    await svc.write("a.txt", "two", svc.read("a.txt")["etag"])
+    await svc.upload("up.bin", b"\x00data")
+    assert outside.read_text() == "原样"
+    for name, body in (("a.txt", b"two"), ("up.bin", b"\x00data")):
+        assert not (proj / name).is_symlink() and (proj / name).read_bytes() == body
+    assert sorted(p.name for p in proj.iterdir() if p.is_symlink()) == [".a.txt.dead.flywhl-tmp", ".a.txt.flywhl-tmp", ".up.bin.c0de.flywhl-tmp"]
+    assert not [p for p in proj.iterdir() if p.name.endswith(".flywhl-tmp") and not p.is_symlink()]   # 没留下自己的临时文件
+
+
 async def test_two_concurrent_writes_only_one_wins(proj):
     (proj / "a.txt").write_text("base")
     svc = _svc(proj)
@@ -99,7 +121,10 @@ async def test_binary_non_utf8_and_too_large_are_refused(proj):
 
 
 @pytest.mark.parametrize("path", [".git/config", ".git/hooks/pre-commit", ".flywhl/harness.db", ".flywhl/trash/x",
-                                  "sub/.flywhl/server_token", ".flywhl"])
+                                  "sub/.flywhl/server_token", ".flywhl",
+                                  # macOS 不区分大小写，按 Unicode 折叠：这些打开的都是上面的位置
+                                  ".GIT/config", ".Git/hooks/pre-commit", ".FLYWHL/harness.db", ".FLYWHL",
+                                  ".flywhl/CONFIG.TOML/x"])
 async def test_protected_zones_cannot_be_written(proj, path):
     (proj / ".git").mkdir()
     svc = _svc(proj)

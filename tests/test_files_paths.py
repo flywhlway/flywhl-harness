@@ -141,9 +141,31 @@ def test_sensitive_files_deny_and_ask(tmp_path):
 
 @pytest.mark.parametrize("path", ["/w/.ssh/config", "/w/.SSH/Config", "/w/a/id_rsa.pub", "/w/.env", "/w/x/.env.local",
                                   "/w/.npmrc", "/w/.zsh_history", "/w/.kube/config", "/w/src/main.py", "/w/.envrc",
-                                  "/w/.flywhl/server_token", "/w/.docker/config.json", "/w/docs/env.md"])
+                                  "/w/.flywhl/server_token", "/w/.docker/config.json", "/w/docs/env.md",
+                                  "/w/deploy/id_r\u017fa", "/w/.aw\u017f/credentials", "/w/.\u017f\u017fh/config"])
 def test_fast_sensitivity_matches_policy(path):
     assert sensitivity_fast(path) == sensitivity(path)
+
+
+@pytest.mark.parametrize("path", ["/w/deploy/id_r\u017fa",            # ſ（长 s）：APFS 当 s
+                                  "/w/.aw\u017f/credentials",
+                                  "/h/.\u017f\u017fh/id_ed25519",
+                                  "/w/.SSH/ID_RSA",
+                                  "/w/.sSh/config"])
+def test_case_folding_variants_still_hit_the_credential_tier(path):
+    """macOS 的文件系统按 Unicode 大小写折叠：这些路径打开的都是凭证文件，判定要和文件系统一个口径。"""
+    assert sensitivity(path) == "deny" and sensitivity_fast(path) == "deny"
+
+
+def test_case_folded_protected_zone_cannot_be_read(tmp_path):
+    (tmp_path / ".flywhl").mkdir()
+    (tmp_path / ".flywhl" / "notes.txt").write_text("内部数据")
+    svc = _svc(tmp_path)
+    for path in (".FLYWHL/notes.txt", ".Flywhl/notes.txt"):
+        with pytest.raises(FileError) as e:
+            svc.read(path)
+        assert e.value.code == "protected", path
+    assert svc.zone(".GIT/config") == "git" and svc.zone(".flywhl/Skills/a.md") is None
 
 
 # ---------------------------------------------------------------------- 忽略
@@ -322,6 +344,22 @@ async def test_search_groups_by_file_and_reports_ranges(tmp_path):
     assert {f["path"] for f in (await svc.search("foo", include="*.txt"))["files"]} == {"b.txt"}
     assert {f["path"] for f in (await svc.search("foo", exclude="*.txt"))["files"]} == {"a.py"}
     assert (await svc.search(r"fo+\(", regex=True))["total"] == 1
+
+
+async def test_symlinks_into_the_data_dir_stay_out_of_search_and_diff(tmp_path):
+    """项目里放一个指向 .flywhl/ 的软链接：搜索和对比按真实路径判，数据目录里的内容不能借道出来。"""
+    ws = Workspace(tmp_path)
+    (tmp_path / "a.txt").write_text("plain\n")
+    (tmp_path / ".flywhl" / "notes.txt").write_text("NEEDLE 内部数据\n")
+    (tmp_path / "peek").symlink_to(".flywhl")
+    (tmp_path / "peek.txt").symlink_to(".flywhl/notes.txt")
+    (tmp_path / "ok.txt").write_text("NEEDLE 正常文件\n")
+    svc = _svc(tmp_path, shadow=ws.shadow)
+    assert {f["path"] for f in (await svc.search("NEEDLE"))["files"]} == {"ok.txt"}
+    sha = await ws.shadow.snapshot("基线")
+    with pytest.raises(FileError) as e:
+        await svc.diff("peek.txt", sha)
+    assert e.value.status == 403
 
 
 async def test_search_bad_regex_and_catastrophic_backtracking(tmp_path):

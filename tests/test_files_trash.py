@@ -125,6 +125,41 @@ async def test_tampered_manifest_cannot_restore_outside(proj, tmp_path):
     assert res["results"][0]["code"] == "protected"
 
 
+async def test_trash_shipped_as_a_symlink_is_not_used(proj, tmp_path):
+    """仓库把 .flywhl/trash 提交成指向项目外的软链接：删除不能把文件挪出去，列表和清理也不跟着走。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (proj / ".flywhl").mkdir()
+    (proj / ".flywhl" / "trash").symlink_to(outside)
+    (proj / "a.txt").write_text("a")
+    svc = FileService(proj)
+    with pytest.raises(FileError) as e:
+        await svc.delete(["a.txt"])
+    assert (e.value.status, e.value.code) == (409, "unsafe")
+    assert (proj / "a.txt").read_text() == "a" and list(outside.iterdir()) == []
+    with pytest.raises(FileError):
+        svc.trash_list()
+    assert svc.trash.clean() == []
+
+
+async def test_restore_source_must_stay_inside_the_entry(proj, tmp_path):
+    """条目里路径中间的一段被换成指向项目外的软链接：恢复不能借道把项目外的文件挪进来。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim.txt").write_text("别动")
+    (proj / "d").mkdir()
+    (proj / "d" / "victim.txt").write_text("v")
+    svc = FileService(proj)
+    tid = (await svc.delete(["d/victim.txt"]))["trash_id"]
+    items = proj / ".flywhl" / "trash" / tid / "items"
+    (items / "d" / "victim.txt").unlink()
+    (items / "d").rmdir()
+    (items / "d").symlink_to(outside)
+    res = await svc.trash_restore(tid)
+    assert not res["ok"] and res["results"][0]["code"] == "invalid"
+    assert (outside / "victim.txt").read_text() == "别动" and not (proj / "d" / "victim.txt").exists()
+
+
 async def test_sensitive_items_in_trash_are_0600(proj):
     (proj / ".env").write_text("K=1")
     os.chmod(proj / ".env", 0o644)
