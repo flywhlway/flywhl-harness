@@ -131,6 +131,20 @@ async def test_origin_human_agent_external(tmp_path):
     await hub.aclose()
 
 
+async def test_delete_and_recreate_in_one_batch_is_reported_by_what_is_on_disk(tmp_path):
+    """回滚、git 检出会先删后写：同一批里同一路径的多种变更合成一条，按磁盘现状定，不能报成“已删除”。"""
+    h, pool, ws = _pool(tmp_path)
+    hub = FileEvents(pool, force_poll=True)
+    c, _ = hub.connect("client-0009")
+    await hub.subscribe("client-0009", pool.default_id, [""], [])
+    (ws / "back.txt").write_text("回来了")
+    hub._changes(pool.default_id, [("back.txt", "removed"), ("back.txt", "added"), ("gone.txt", "added"),
+                                   ("gone.txt", "removed"), ("new.txt", "added"), ("new.txt", "added")])
+    got = {x["path"]: (x["kind"], x["size"]) for x in c.queue.get_nowait()["changes"]}
+    assert got == {"back.txt": ("modified", len("回来了".encode())), "gone.txt": ("removed", None), "new.txt": ("added", None)}
+    await hub.aclose()
+
+
 async def test_only_subscribed_paths_are_delivered_and_ignore_changes_flagged(tmp_path):
     h, pool, ws = _pool(tmp_path)
     hub = FileEvents(pool, force_poll=True)

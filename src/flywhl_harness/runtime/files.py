@@ -451,18 +451,27 @@ class FileService:
         start = max(0, min(int(offset), st.st_size))
         n = max(1, min(int(length or CHUNK), CHUNK))
         with real.open("rb") as f:
-            f.seek(start)
-            data = f.read(n + 4)
+            f.seek(start - 1 if start else 0)   # 多读前一个字节：看段首是不是刚好在行首
+            data = f.read(n + 5)
+        at_line_start = start == 0 or data[:1] == b"\n"
+        if start:
+            data = data[1:]
         if start == 0 and b"\0" in data[:8192]:
             return {**base, "text": None, "binary": True, "encoding": None, "etag": etag_of(st, None),
                     "truncated": True, "range": [0, 0], "readonly": True}
+        # 段首段尾尽量落在行边界：显示的都是整行，“下一段”从下一行开头接上；一行比一段还长时退回按字符切
         lead = 0
+        if not at_line_start and (nl := data.find(b"\n", 0, n)) >= 0:
+            lead = nl + 1
         while lead < min(3, len(data)) and data[lead] & 0xC0 == 0x80:   # 段首落在多字节字符中间：跳过续字节
             lead += 1
         end = min(n, len(data))
-        if start + end < st.st_size:   # 段尾不能切开多字节字符
-            while end > lead and data[end] & 0xC0 == 0x80:
-                end -= 1
+        if start + end < st.st_size:
+            if (nl := data.rfind(b"\n", lead, end)) >= 0:
+                end = nl + 1
+            else:   # 段尾不能切开多字节字符
+                while end > lead and data[end] & 0xC0 == 0x80:
+                    end -= 1
         chunk = data[lead:end]
         return {**base, "text": chunk.decode("utf-8", "replace"), "binary": False, "encoding": "utf-8",
                 "etag": etag_of(st, None), "truncated": True, "range": [start + lead, start + end], "readonly": True,
@@ -755,7 +764,8 @@ class FileService:
                 "created": not exists, "snapshot": snap, "config_changed": _is_config(rel)}
 
     async def upload(self, path: str | None, data: bytes, *, overwrite: bool = False) -> dict[str, Any]:
-        """原始字节上传（≤8MB，不用 multipart）。覆盖已有文件前照常打快照。"""
+        """原始字节上传（≤8MB，不用 multipart）。覆盖已有文件时先打快照，再把原文件移进回收站：
+        和改名、复制的覆盖一样，没开快照的项目也找得回原来的内容。"""
         if len(data) > UPLOAD_MAX:
             raise FileError(413, "too_large", "上传的单个文件不能超过 8MB")
         rel, target = self.resolve_struct(path)
@@ -766,6 +776,12 @@ class FileService:
             if exists and (target.is_symlink() or not target.is_file()):
                 raise FileError(409, "exists", f"{rel} 已存在且不是普通文件，不能覆盖")
             snap = await self.snapshots.before() if exists else {"enabled": self.snapshots.shadow is not None, "sha": None}
+            trashed = None
+            if exists:
+                tid, res = await asyncio.to_thread(self.trash.put, [(rel, target)])
+                if not res[0]["ok"]:
+                    raise FileError(409, res[0]["code"], res[0]["detail"])
+                trashed = tid
 
             def put() -> os.stat_result:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -775,7 +791,7 @@ class FileService:
             st = await asyncio.to_thread(put)
         self._changed([(rel, "modified" if exists else "added")])
         return {"path": rel, "size": st.st_size, "etag": etag_of(st, data if len(data) <= FULL_READ else None),
-                "created": not exists, "snapshot": snap}
+                "created": not exists, "snapshot": snap, "trashed": trashed}
 
     # ------------------------------------------------------------------ 写：结构
     async def mkdir(self, path: str | None) -> dict[str, Any]:

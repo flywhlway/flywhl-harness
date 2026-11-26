@@ -317,14 +317,22 @@ class FileEvents:
             svc.invalidate_ignore()
         p = self.pool.project(pid)
         root = Path(p.root) if p is not None else None
-        out = []
+        # 同一批里一个路径可能既删除又新建（git 检出、快照回滚、先删后写的保存）。watchfiles 给的是无序集合，
+        # 分不出先后：合成一条，按磁盘上现在的状态定——还在是 modified，不在是 removed。不合并的话界面会把
+        # 刚写回来的文件标成“已删除”
+        merged: dict[str, str] = {}
         for rel, kind in changes:
+            merged[rel] = kind if merged.get(rel, kind) == kind else "mixed"
+        out = []
+        for rel, kind in merged.items():
             origin = "human" if svc is not None and svc.recent_human(rel) else "agent" if busy else "external"
             size = mtime = None
             if kind != "removed" and root is not None:
                 with contextlib.suppress(OSError):
                     st = (root / rel).lstat()
                     size, mtime = st.st_size, st.st_mtime_ns
+            if kind == "mixed":
+                kind = "removed" if size is None else "modified"
             out.append({"path": rel, "kind": kind, "origin": origin, "size": size, "mtime_ns": mtime})
         for c in self.clients.values():
             sub = c.subs.get(pid)

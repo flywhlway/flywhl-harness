@@ -275,6 +275,24 @@ def test_read_large_file_in_utf8_aligned_chunks(tmp_path):
     assert "�" not in nxt["text"] and nxt["range"][0] % 3 == 0
 
 
+def test_large_file_chunks_start_and_end_on_line_boundaries(tmp_path):
+    """分段显示的都是整行：从任意字节偏移（比如“末尾”= 总长 - 一段）开始，也会跳到下一行开头；段尾停在换行后。"""
+    line = "0000000 日志行 lorem ipsum\n".encode()
+    body = b"".join(f"{i:07d}".encode() + line[7:] for i in range(FULL_READ // len(line) + 5000))
+    (tmp_path / "log.txt").write_bytes(body)
+    svc = _svc(tmp_path)
+    first = svc.read("log.txt")
+    a, b = first["range"]
+    assert a == 0 and body[b - 1:b] == b"\n" and first["text"].endswith("\n")
+    nxt = svc.read("log.txt", offset=b)   # 正好在行首：原样接上
+    assert nxt["range"][0] == b and nxt["text"].startswith(f"{first['text'].count(chr(10)):07d}")
+    off = len(body) - CHUNK   # 前端“末尾”按钮的偏移，这里落在行中间
+    assert off % len(line)
+    tail = svc.read("log.txt", offset=off)
+    assert body[tail["range"][0] - 1:tail["range"][0]] == b"\n" and tail["range"][1] == len(body)
+    assert all(ln[:7].isdigit() for ln in tail["text"].splitlines())
+
+
 def test_read_huge_file_gives_meta_only(tmp_path):
     p = tmp_path / "huge.bin"
     with p.open("wb") as f:

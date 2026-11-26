@@ -537,16 +537,18 @@ class Store:
         ]
 
     def list_notices(self, run_ids: list[str], codes: frozenset[str]) -> dict[str, list[dict[str, Any]]]:
-        """这些运行里 code 在 codes 之内的提示（notice 事件），按运行分组、按序号排列。"""
+        """这些运行里 code 在 codes 之内的提示（notice 事件），按运行分组、按序号排列。
+
+        每条带上事件时间 ``ts``：重绘历史时按它插回对应的位置，和实时显示的顺序一致。"""
         out: dict[str, list[dict[str, Any]]] = {}
         if not run_ids:
             return out
-        rows = self._q(f"SELECT run_id, data FROM events WHERE type='notice' AND run_id IN ({','.join('?' * len(run_ids))})"
+        rows = self._q(f"SELECT run_id, data, ts FROM events WHERE type='notice' AND run_id IN ({','.join('?' * len(run_ids))})"
                        " ORDER BY run_id, seq", run_ids)
         for r in rows:
             d = json.loads(r["data"])
             if d.get("code") in codes:
-                out.setdefault(r["run_id"], []).append(d)
+                out.setdefault(r["run_id"], []).append({**d, "ts": r["ts"]})
         return out
 
     def max_event_seq(self, run_id: str) -> int:

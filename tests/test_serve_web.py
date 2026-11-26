@@ -47,6 +47,9 @@ async def test_disabled_web_keeps_settings_and_session_shape(ws):
         asked = (await c.post("/api/sessions", json={"title": "y", "capabilities": {"web": "search"}})).json()
     assert info["capabilities"]["web"]["available"] is False and "enabled = false" in info["capabilities"]["web"]["reason"]
     assert "web" not in settings
+    # 单价随模型信息一起给出：设置页据此说明费用为什么显示“—”
+    price = settings["model"]["price"]
+    assert set(price) == {"input", "output", "currency"} and price["currency"] in ("USD", "CNY")
     assert "capabilities" not in plain and "capabilities" not in plain["meta"]
     assert asked["capabilities"] == {"web": "off", "requested": "search",
                                      "reason": "联网工具没有启用（用户配置 [web] enabled = false）"}

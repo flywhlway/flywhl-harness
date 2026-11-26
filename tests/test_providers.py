@@ -20,7 +20,8 @@ from flywhl_harness.llm.base import ErrorKind, ModelRequest, ProviderError, clas
 from flywhl_harness.llm.openai_compat import OpenAICompatProvider, ThinkTagSplitter, to_openai_messages
 from flywhl_harness.llm.profiles import PROFILES, resolve, split_spec
 from flywhl_harness.runtime.retry import RetryPolicy
-from flywhl_harness.types import Message, TextBlock, ThinkingBlock, ToolCall
+from flywhl_harness.prompts import reminder
+from flywhl_harness.types import Message, MsgKind, TextBlock, ThinkingBlock, ToolCall, user_message
 
 FIX = Path(__file__).parent / "fixtures" / "sse"
 KEY_ENVS = {e for p in PROFILES.values() for e in p.key_env} | {"OPENAI_BASE_URL", "OLLAMA_BASE_URL"}
@@ -114,6 +115,28 @@ def test_reasoning_echo_styles():
     # 降级后别家产生的思考不回传：对当前供应商没有意义
     other = to_openai_messages("s", _history("dashscope"), echo="field", provider="deepseek")[2]
     assert other["reasoning_content"] == ""
+
+
+def test_reminder_after_tool_results_rides_on_the_last_result():
+    """工具结果后的 system-reminder 并进最后一条工具结果：最后一条仍是 tool，有状态网关才能续接挂起的工具会话。"""
+    a, b = ToolCall("call_a", "read", {"path": "a"}), ToolCall("call_b", "read", {"path": "b"})
+    note = reminder("当前计划：☐ 加测试")
+    hist = [
+        user_message("改一下"),
+        Message(role="assistant", content=[a, b], stop_reason="tool_use"),
+        Message(role="tool", content=[TextBlock("A")], tool_call_id="call_a", tool_name="read"),
+        Message(role="tool", content=[TextBlock("B")], tool_call_id="call_b", tool_name="read"),
+        user_message(note, kind=MsgKind.REMINDER),
+    ]
+    out = to_openai_messages("s", hist)
+    assert [m["role"] for m in out] == ["system", "user", "assistant", "tool", "tool"]
+    assert out[-1] == {"role": "tool", "tool_call_id": "call_b", "content": "B\n\n" + note}
+    assert out[-2]["content"] == "A"
+    # 人说的话（插话、恢复说明）照旧单独一条 user：不能冒充工具输出；跟在普通文本后的提醒也不动
+    for kind in (MsgKind.STEER, MsgKind.RESUME_NOTE):
+        assert to_openai_messages("s", [*hist[:4], user_message("等等", kind=kind)])[-1] == {"role": "user", "content": "等等"}
+    plain = [user_message("你好"), Message(role="assistant", content=[TextBlock("在")]), user_message(note, kind=MsgKind.REMINDER)]
+    assert to_openai_messages("s", plain)[-1] == {"role": "user", "content": note}
 
 
 async def test_deepseek_request_echoes_reasoning_and_maps_thinking_switch():

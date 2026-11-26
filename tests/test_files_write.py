@@ -336,6 +336,18 @@ async def test_copy_overwrite_checks_before_touching_the_target(proj):
     assert (proj / "a" / "a" / "keep.txt").read_text() == "k" and svc.trash_list()["entries"] == []
 
 
+async def test_upload_overwrite_moves_the_old_file_to_trash(proj):
+    """覆盖上传和改名、复制的覆盖一样：原文件进回收站，能原样恢复（确认框也是这么说的）。"""
+    svc = _svc(proj)
+    assert (await svc.upload("d/a.txt", b"old"))["trashed"] is None
+    out = await svc.upload("d/a.txt", b"new", overwrite=True)
+    assert (proj / "d" / "a.txt").read_bytes() == b"new" and out["trashed"]
+    entry = svc.trash_list()["entries"][0]
+    assert entry["id"] == out["trashed"] and [i["orig"] for i in entry["items"]] == ["d/a.txt"]
+    res = await svc.trash_restore(out["trashed"], conflict="rename")
+    assert res["ok"] and (proj / "d" / "a (restored).txt").read_bytes() == b"old"
+
+
 async def test_upload_limits_over_http(tmp_path):
     h, pool, app, ws = _app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:
