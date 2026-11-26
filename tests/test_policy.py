@@ -53,6 +53,20 @@ def test_rule_priority_deny_over_allow(tmp_path):
     assert p.evaluate(t.get("bash"), {"command": "ls"}).decision == Decision.ALLOW
 
 
+@pytest.mark.parametrize("mode, rules", [("default", ["allow:bash(cp *)", "allow:bash(echo *)"]),
+                                         ("accept_edits", ["allow:bash(cp *)", "allow:bash(echo *)"]), ("bypass", [])])
+def test_bash_writes_into_project_skill_dirs_ask_like_file_tools(tmp_path, mode, rules):
+    """只做静态判定，不执行命令。写进项目技能目录的说明以后每个会话都会读到：bash 写和 write/edit 一样要问人，读不问。"""
+    ws = Workspace(tmp_path, snapshots=False)
+    p, t = PermissionPolicy(mode, rules, workspace=ws), _tools()
+    for cmd in ("cp a.md .claude/skills/x/SKILL.md", "echo hi > .claude/commands/go.md", "cp a .Claude/Skills/x/b.md"):
+        r = p.evaluate(t.get("bash"), {"command": cmd})
+        assert r.decision == Decision.ASK and "项目技能目录" in r.reason and r.source == "managed", (cmd, r)
+    assert p.evaluate(t.get("write"), {"path": ".claude/skills/x/SKILL.md", "content": "x"}).decision == Decision.ASK
+    for cmd in ("ls .claude/skills", "cat .claude/commands/go.md", "cp a b"):
+        assert p.evaluate(t.get("bash"), {"command": cmd}).decision == Decision.ALLOW, cmd
+
+
 def test_compound_command_cannot_piggyback(tmp_path):
     ws = Workspace(tmp_path, snapshots=False)
     p = PermissionPolicy("default", ["allow:bash(git status*)"], workspace=ws)

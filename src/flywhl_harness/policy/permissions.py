@@ -144,6 +144,10 @@ MANAGED_BASELINE = [
     "deny:bash(rm -rf /)", "deny:bash(rm -rf /*)", "deny:bash(rm -rf ~*)", "deny:bash(mkfs*)", "deny:bash(:(){*)",
 ]
 
+# bash 写项目技能目录：文件工具有上面的托管 ask，bash 的写操作同样要问人（读不问：ls、cat 是常见操作）。
+# 按命令文本认目录，先 cd 再写这类间接写法认不出，和 ask:bash(*.flywhl*) 一样只是一道提示，不是沙箱那样的硬边界
+_SKILL_DIRS = re.compile(r"\.claude/(?:skills|commands)\b|\bskills/[^/\s]+/SKILL\.md\b", re.I)
+
 _FILE_TOOLS = {"read", "write", "edit", "ls", "grep"}
 _RISK = {Effect.READ: "low", Effect.WRITE: "medium", Effect.EXTERNAL: "high"}
 
@@ -275,6 +279,11 @@ class PermissionPolicy:
             # allow 规则（含“本会话总是允许”的授权）按命令前缀匹配：git status "$(rm -rf ~)" 会命中 git status*，
             # 但替换里的命令不受规则约束；仓库配置给 git diff 挂的 textconv 同理——这类命令一律交给人确认
             decision, reason = Decision.ASK, "命令实际执行的程序不在命令文本里（命令替换、进程替换、仓库配置或解析不了的命令），不受 allow 规则约束，需要人工确认"
+        if analysis and analysis.level != "read" and decision == Decision.ALLOW and self.baseline \
+                and _SKILL_DIRS.search(targets[0]):
+            # 与文件工具的托管 ask 同一档：allow 规则、会话授权、技能预授权、accept_edits、bypass 都不能自动放行
+            decision, reason, source = (Decision.ASK, "命令会写项目技能目录（.claude/skills、.claude/commands）："
+                                        "写进去的说明以后每个会话都会读到，需要人工确认", "managed")
         if tainted and effect != Effect.READ and decision == Decision.ALLOW and self.mode != Mode.BYPASS:
             decision, reason = Decision.ASK, "会话读取过不可信内容，副作用操作升级为人工确认（防提示注入）"
         if decision == Decision.ASK and analysis and analysis.reasons and analysis.reasons[0] not in reason:
