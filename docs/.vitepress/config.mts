@@ -70,6 +70,7 @@ const sidebar = [
       { text: "28 可删减的 Harness", link: "/advanced/evolving-harness" },
       { text: "29 对照 pi：极简 Harness 的取舍", link: "/advanced/pi-comparison" },
       { text: "30 扩展指南", link: "/advanced/extending" },
+      { text: "31 长期记忆与短期记忆", link: "/advanced/memory" },
     ],
   },
   {
@@ -88,6 +89,7 @@ const sidebar = [
       { text: "源码地图", link: "/reference/source-map" },
       { text: "术语表", link: "/reference/glossary" },
       { text: "参考资料", link: "/reference/references" },
+      { text: "调研：Claude Code 的记忆机制", link: "/reference/claude-code-memory" },
     ],
   },
 ];
