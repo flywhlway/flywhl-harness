@@ -6,10 +6,13 @@
 //   │      │                          │底部面板          │                 │
 //
 // 底部和右侧面板由其他模块注册：registerPanel(slot, id, mount, { title, icon, order })，
-// mount(el, wb) 返回 { focus?, show?, hide?, dispose? }；第一次打开那个面板时才调用。
+// mount(el, wb) 返回 { focus?, show?, hide?, dispose?, wbVisible?(on) }；第一次打开那个面板时才调用。
+// wbVisible：整个工作台显示 / 隐藏（切到别的页面、别的项目）时通知面板。
 import { $, h, isMac, modKey } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { announce, setTitle, toast } from "../lib/ui.js";
+import { announce, confirmDialog, setTitle, toast } from "../lib/ui.js";
+import { AgentActivity, selectionBlock } from "./agentlink.js";
+import { languageId } from "./cm.js";
 import { DocRegistry } from "./doc.js";
 import { EditorArea } from "./editors.js";
 import { onEvents, onStatus } from "./events.js";
@@ -22,6 +25,16 @@ import { FileTree } from "./tree.js";
 
 const PANELS = { bottom: new Map(), right: new Map() };
 const instances = new Map();   // pid → Workbench
+const pending = new Map();     // pid → [fn]：从别的页面跳进工作台后要做的事（打开对比、粘贴到终端）
+
+/** 在当前项目的工作台里做一件事：工作台正显示着就直接做，否则先跳过去，等它恢复完标签再做 */
+export function withWorkbench(app, fn) {
+  const wb = instances.get(app.pid);
+  if (wb?.visible) { wb.ready.then(() => fn(wb)); return; }
+  if (!pending.has(app.pid)) pending.set(app.pid, []);
+  pending.get(app.pid).push(fn);
+  app.navigate(app.link("/ide"));
+}
 
 /** 注册底部 / 右侧面板（终端、会话等）。已经建好的工作台会立刻出现对应的入口 */
 export function registerPanel(slot, id, mount, meta = {}) {
@@ -45,15 +58,18 @@ export function mountWorkbench(app, pid, query = {}) {
   for (const [id, other] of instances) other.el.hidden = id !== pid;
   host.hidden = false;
   $("#main").hidden = true;
+  $("#main").replaceChildren();   // 上一页（比如整页会话）的 DOM 不留着：右栏会话用的是同一套元素 id
   document.documentElement.classList.add("wb-mode");
   $("#app").classList.toggle("wb-nav-hidden", !!wb.state.get("layout").navHidden);
-  wb.visible = true;
+  wb.setVisible(true);
   setTitle(`工作台 · ${wb.name}`);
   if (query.open) wb.open(query.open, { preview: false, focus: true, line: +query.line || undefined });
+  const todo = pending.get(pid);
+  if (todo) { pending.delete(pid); wb.ready.then(() => { for (const fn of todo) fn(wb); }); }
   return {
     workbench: wb,
     commands: () => wb.commands(),
-    dispose() { wb.visible = false; host.hidden = true; $("#main").hidden = false; document.documentElement.classList.remove("wb-mode"); $("#app").classList.remove("wb-nav-hidden"); },
+    dispose() { wb.setVisible(false); host.hidden = true; $("#main").hidden = false; document.documentElement.classList.remove("wb-mode"); $("#app").classList.remove("wb-nav-hidden"); },
   };
 }
 
@@ -72,8 +88,17 @@ export class Workbench {
     this.fs = fsApi(pid);
     this.state = createState(pid);
     this.visible = false;
+    this.ready = Promise.resolve();
     this.panels = { bottom: new Map(), right: new Map() };   // 已挂载的面板实例
+    this.agent = new AgentActivity(pid, root);   // agent 正在改 / 刚改过的文件（会话视图转来的 Run 事件）
     this.build();
+    this.agent.onChange((path) => { this.tree.schedule(); this.editors.agentMark(path); });
+  }
+
+  setVisible(on) {
+    if (this.visible === on) return;
+    this.visible = on;
+    for (const slot of ["bottom", "right"]) for (const x of this.panels[slot].values()) x.api.wbVisible?.(on);
   }
 
   // ------------------------------------------------------------------ DOM
@@ -156,7 +181,7 @@ export class Workbench {
     });
     this.unstatus = onStatus((s) => { this.watchMode = s.mode; this.connected = s.connected; this.renderStatus(); });
     // 先列出根目录再恢复标签：预览要靠文件树的条目判断敏感文件，省掉不必要的请求
-    this.tree.start().catch((e) => toast(e.message, { tone: "danger", title: "无法列出项目文件" })).finally(() => this.editors.restore());
+    this.ready = this.tree.start().catch((e) => toast(e.message, { tone: "danger", title: "无法列出项目文件" })).finally(() => this.editors.restore());
     // 上次开着的底部 / 右侧面板（刷新页面后终端接着显示）：只挂载，不抢焦点
     const L = this.state.get("layout");
     if (L.bottomOpen && PANELS.bottom.has(L.bottomPanel)) this.openPanel("bottom", L.bottomPanel, { focus: false });
@@ -345,6 +370,42 @@ export class Workbench {
     api.openAt?.(cwd);
   }
 
+  /**
+   * ⌘L：把当前编辑器里选中的代码作为 ```语言 路径:L起-L止 代码块插进右栏会话的输入框（不发送）；
+   * 没有选区时只打开会话面板。敏感文件先确认。
+   */
+  async sendSelection() {
+    const t = this.editors.group().current();
+    const view = t && !t.diff ? t.viewer?.inner?.view : null;
+    const sel = view?.state.selection.main;
+    if (!sel || sel.empty) {
+      const api = this.openPanel("right", "session");
+      if (!api) toast("会话面板没有注册");
+      else if (t && !view) toast("这个视图不能选取文字发送：打开文本文件后再选。", { title: "没有可发送的选区" });
+      return;
+    }
+    const doc = view.state.doc;
+    const from = doc.lineAt(sel.from).number;
+    let to = doc.lineAt(sel.to).number;
+    if (sel.to > sel.from && doc.lineAt(sel.to).from === sel.to) to -= 1;   // 选到下一行行首：不算那一行
+    const text = view.state.sliceDoc(sel.from, sel.to);
+    if (await this.isSensitive(t.path)) {
+      const ok = await confirmDialog({ title: "发送敏感文件里的内容？", danger: true, confirmText: "仍然插入",
+        desc: `${t.path} 可能含密钥。选中的 ${to - from + 1} 行会插进会话输入框，发送后会交给模型。` });
+      if (!ok) return;
+    }
+    const api = this.openPanel("right", "session");
+    if (!api) { toast("会话面板没有注册"); return; }
+    api.insert(selectionBlock({ path: t.path, lang: languageId(t.path) || "", text, from, to }));
+    announce(`已把 ${t.path} 第 ${from}${to !== from ? `–${to}` : ""} 行插进会话输入框，没有发送`);
+  }
+
+  async isSensitive(path) {
+    const known = this.docs.find(path)?.sensitive || this.tree.nodes.get(path)?.sensitive;
+    if (known) return true;
+    try { return !!(await this.fs.stat(path)).sensitive; } catch { return false; }
+  }
+
   /** Ctrl+⇧+`：新开一个终端 */
   newTerminal() {
     const api = this.openPanel("bottom", "terminal");
@@ -374,6 +435,7 @@ export class Workbench {
       { group: g, label: "新建文件…", icon: "filePlus", keywords: "new file create", run: () => { this.showView("explorer", { focus: false }); this.tree.startNew(this.tree.targetDir(), "file"); } },
       { group: g, label: "新建文件夹…", icon: "folder", keywords: "new folder mkdir", run: () => { this.showView("explorer", { focus: false }); this.tree.startNew(this.tree.targetDir(), "dir"); } },
       { group: g, label: "全部折叠", icon: "layers", keywords: "collapse", run: () => this.tree.collapseAll() },
+      { group: g, label: "把选区发送到会话", icon: "chat", hint: `${modKey} L`, keywords: "send selection chat agent", run: () => this.sendSelection() },
       { group: g, label: this.state.get("layout").navHidden ? "显示主导航" : "隐藏主导航", icon: "menu", keywords: "nav sidebar", run: () => this.toggleNav() },
     ];
     const cur = this.activePath();
@@ -412,10 +474,13 @@ export class Workbench {
     if (e.altKey && !mod && (e.code === "BracketRight" || e.code === "BracketLeft")) { this.editors.cycle(e.code === "BracketRight" ? 1 : -1); return true; }
     if (mod && (e.key === "1" || e.key === "2")) { this.editors.focusGroup(+e.key - 1); return true; }
     if (e.ctrlKey && !e.metaKey && isBackquote(e)) { if (e.shiftKey) this.newTerminal(); else this.togglePanel("bottom", null); return true; }
+    // ⌘L 发送选区。Windows / Linux 上 Ctrl+L 在终端里是清屏，焦点在终端时留给 shell
+    if (mod && !e.shiftKey && !e.altKey && k === "l" && (isMac || !document.activeElement?.closest(".xterm"))) { this.sendSelection(); return true; }
     return false;
   }
 
   dispose() {
+    this.agent.dispose();
     this.unsub?.();
     this.unstatus?.();
     this.tree.dispose();

@@ -119,7 +119,7 @@ export class QuickOpen {
 }
 
 /** 文件名在前、目录在后，匹配到的字符加粗 */
-function label(r, line) {
+export function label(r, line) {
   const p = r.path, cut = p.lastIndexOf("/") + 1;
   const marks = new Set(r.pos || []);
   const part = (from, to) => {

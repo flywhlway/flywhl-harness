@@ -9,17 +9,29 @@ import { announce, confirmDialog, openMenu, setTitle, toast } from "../lib/ui.js
 import { createInspector } from "./inspector.js";
 import { md } from "../md.js";
 import * as T from "./timeline.js";
+import { agentEvent } from "../ide/agentlink.js";
+import { attachMention } from "../ide/mention.js";
 
-export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
+/**
+ * 挂载会话视图。compact：工作台右栏的紧凑模式（没有检查器和导航按钮，不改页面标题）；
+ * onOpen(id, opts)：紧凑模式下切换会话（新建后、打开子代理会话）改由面板处理，不跳页面；
+ * toolbar：放进页头操作区的额外按钮；autoFocus：挂载后是否把焦点给输入框。
+ */
+export function mountSession(root, app, sid, { pendingPrompt = null, compact = false, onOpen = null, toolbar = [], autoFocus = true } = {}) {
   const V = {
     sid, detail: null, run: null, running: false, es: null, lastSeq: 0, events: [], trail: [], trailFor: null,
     usage: null, live: null, inject: "steer", conn: "idle", showDeltas: false, evFilter: "all", evQuery: "", disposed: false,
     web: null,   // 草稿态选的联网能力（null = 取服务端默认值）
   };
+  const pid = app.pid;   // 视图属于挂载时的项目：Run 事件里改到的文件按这个项目标记
+  const caps = app.info.capabilities || {};
   const ctx = {
     get sid() { return V.sid; },
     toolFx: app.toolFx,
-    openSession: (id) => { app.navigate(app.link("/s/" + id)); toast("这是子代理的隔离会话：它看不到父会话的历史，只收到了任务简报。", { title: "子代理会话" }); },
+    // 带 diff 的卡片“在编辑器中对比”、bash 卡片“粘贴到终端”：服务没开文件接口 / 终端时不显示按钮
+    openDiff: caps.files?.enabled === false ? null : app.ide?.openDiff,
+    pasteToTerminal: caps.terminal?.enabled ? app.ide?.pasteToTerminal : null,
+    openSession: (id) => { if (compact && onOpen) onOpen(id); else app.navigate(app.link("/s/" + id)); toast("这是子代理的隔离会话：它看不到父会话的历史，只收到了任务简报。", { title: "子代理会话" }); },
     onResolved: (a) => { removeApproval(a.call_id); app.refreshApprovals(); },
     onSubApproval: (d, card) => attachApproval(d, card),
   };
@@ -28,14 +40,14 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
   root.innerHTML = "";
   const header = h("header", { class: "page-header" });
   header.innerHTML = `
-    <button class="btn ghost icon menu-toggle" type="button" data-action="open-nav" aria-label="打开导航">${icon("menu")}</button>
+    ${compact ? "" : `<button class="btn ghost icon menu-toggle" type="button" data-action="open-nav" aria-label="打开导航">${icon("menu")}</button>`}
     <div class="title"><h1 id="s-title">新任务</h1><span id="s-status"></span><span class="meta" id="s-meta"></span></div>
     <div class="actions">
       <span class="live-ind hide-sm" id="s-live" data-state="idle" aria-live="polite"><span class="dot"></span><span class="t">未连接</span></span>
       <span class="divider-v hide-sm"></span>
       <button class="btn" type="button" id="s-mode" aria-haspopup="menu" aria-expanded="false"></button>
       <span class="actions" id="s-run-actions"></span>
-      <button class="btn ghost icon" type="button" id="s-insp" aria-label="检查器" data-tip="显示或隐藏检查器（${modKey} + \\）">${icon("panel")}</button>
+      ${compact ? "" : `<button class="btn ghost icon" type="button" id="s-insp" aria-label="检查器" data-tip="显示或隐藏检查器（${modKey} + \\）">${icon("panel")}</button>`}
       <button class="btn ghost icon" type="button" id="s-more" aria-label="会话操作" aria-haspopup="menu" aria-expanded="false" data-tip="重命名、导出、归档">${icon("more")}</button>
     </div>`;
   const ws = h("div", { class: "workspace" });
@@ -46,23 +58,26 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
   const jump = h("button", { class: "btn sm jump-latest", type: "button", hidden: true, html: `${icon("arrowDown", "sm")}跳到最新` });
   const composerWrap = buildComposer();
   conv.append(timeline, jump, composerWrap);
-  const insp = createInspector(V, {
+  // 紧凑模式不建检查器（右栏放不下），事件照常进时间线
+  const insp = compact ? { el: null, render() {}, onEvent() {} } : createInspector(V, {
     get info() { return app.info; },
     resumeRun: (r) => resumeRun(r),
   });
   const scrim = h("div", { class: "inspector-scrim", "aria-hidden": "true" });   // 窄屏覆盖层外的遮罩（样式见 style.css）
-  ws.append(conv, insp.el, scrim);
+  if (insp.el) ws.append(conv, insp.el, scrim); else ws.append(conv);
+  if (compact) { root.classList.add("session-compact"); $(".actions", header).append(...toolbar); }
   root.append(header, ws);
   const overlay = matchMedia("(max-width: 1279px)");
 
   const setInspector = (open, remember = true) => {
+    if (compact) { ws.classList.add("no-inspector"); return; }
     if (remember) app.prefs.inspector = open;      // 只记住用户的主动选择；按屏幕宽度推断的默认值不写入偏好
     ws.classList.toggle("no-inspector", !open);
     $("#s-insp", header).setAttribute("aria-pressed", String(open));
     if (open) insp.render();
   };
   setInspector(innerWidth >= 1280 ? app.prefs.inspector ?? true : false, false);
-  $("#s-insp", header).onclick = () => setInspector(ws.classList.contains("no-inspector"));
+  if (!compact) $("#s-insp", header).onclick = () => setInspector(ws.classList.contains("no-inspector"));
   scrim.onclick = () => setInspector(false, false);   // 收起覆盖层不改桌面宽度下的偏好
   $("#s-mode", header).onclick = (e) => openModeMenu(e.currentTarget);
   $("#s-more", header).onclick = (e) => openSessionMenu(e.currentTarget);
@@ -96,6 +111,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     const autosize = () => { ta.style.height = "auto"; ta.style.height = Math.min(240, ta.scrollHeight) + "px"; send.disabled = !ta.value.trim(); };
     ta.addEventListener("input", () => { hist.i = -1; autosize(); });
     ta.addEventListener("keydown", (e) => {
+      if (mention?.onKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
       else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.isComposing) browseHistory(e);
     });
@@ -104,6 +120,8 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     return w;
   }
   const input = $("#c-input", composerWrap);
+  // @文件补全：只插入路径引用；服务没开文件接口时不挂
+  const mention = caps.files?.enabled === false || !pid ? null : attachMention(input, { pid, host: composerWrap, onInsert: () => composerWrap.autosize() });
 
   // 输入历史（像 shell 一样）：输入框为空时按 ↑ 进入翻阅，翻阅中 ↑ ↓ 切换，一打字就退出；↓ 越过最新一条回到草稿
   const HISTORY_KEY = "flywhl-history";
@@ -225,7 +243,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     const s = V.detail?.session;
     const title = s?.title || "新任务";
     $("#s-title", header).textContent = title;
-    setTitle(`${title} · flywhl harness`);
+    if (!compact) setTitle(`${title} · flywhl harness`);
     const web = sessionWeb();
     $("#s-status", header).innerHTML = (V.run ? statusBadge(V.run.status) : "")
       + (s?.meta?.archived ? `<span class="badge outline">${icon("archive")}已归档</span>` : "")
@@ -304,6 +322,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
         const s = await api.post("/api/sessions", { title: text.slice(0, 40), ...(wi?.available ? { capabilities: { web: want } } : {}) });
         if (s.capabilities && s.capabilities.web !== want) toast(s.capabilities.reason || "已按配置上限调整。", { title: `联网已调整为「${webLevel(s.capabilities.web).label}」`, tone: "warning" });
         input.value = "";
+        if (compact && onOpen) { onOpen(s.id, { pendingPrompt: text }); return; }
         app.navigate(app.link("/s/" + s.id), { pendingPrompt: text });
         return;
       }
@@ -427,9 +446,9 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
       }
       add(T.noticeItem({ level: "warn", text: `模型调用失败（${d.kind}），${d.delay}s 后第 ${d.attempt} 次重试${d.discard_partial ? "；已丢弃不完整的输出" : ""}` }));
     },
-    tool_start(d) { T.markRunning(ensureCard({ id: d.call_id, name: d.name, arguments: d.args }), d); follow(); },
+    tool_start(d) { T.markRunning(ensureCard({ id: d.call_id, name: d.name, arguments: d.args }), d); follow(); agentEvent(pid, V.sid, "start", d); },
     tool_update(d) {
-      const card = $("#tc-" + CSS.escape(d.call_id));
+      const card = $("#tc-" + CSS.escape(d.call_id), inner);
       if (!card) return;
       const u = d.update || {};
       if (u.output) T.appendLiveOutput(card, u.output);
@@ -440,6 +459,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
       T.setToolResult(ensureCard({ id: d.call_id, name: d.name, arguments: {} }), d.message, ctx);
       if (d.name === "web_search") T.noteCites(ctx, d.message?.details);
       follow();
+      agentEvent(pid, V.sid, "end", d);
     },
     approval_request(d) { attachApproval(d); app.refreshApprovals(); },
     approval_resolved(d) { removeApproval(d.call_id); app.refreshApprovals(); },
@@ -453,6 +473,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     usage(d, ev) { V.usage = d; V.usageFor = ev?.run_id || V.run?.id; renderComposerStatus(); },
     error(d) { add(T.noticeItem({ level: "error", text: "运行时错误：" + d.error })); },
     async run_end(d) {
+      agentEvent(pid, V.sid, "run_end");
       setRunning(false);
       const m = RUN_STATUS[d.status];
       announce(`运行结束：${m ? m.label : d.status}`);
@@ -500,16 +521,16 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     follow();
   }
   function ensureCard(call) {
-    let card = $("#tc-" + CSS.escape(call.id));
+    let card = $("#tc-" + CSS.escape(call.id), inner);
     if (!card) { card = T.toolCard(call, null, ctx); add(card); }
     return card;
   }
 
   // ------------------------------------------------------------------ 审批
   function attachApproval(a, hostCard) {
-    if ($("#ap-" + CSS.escape(a.id))) return;
+    if ($("#ap-" + CSS.escape(a.id), inner)) return;
     const card = T.approvalCard(a, ctx);
-    const tool = $("#tc-" + CSS.escape(a.call_id));
+    const tool = $("#tc-" + CSS.escape(a.call_id), inner);
     if (tool) T.setToolState(tool, `${icon("shieldAlert", "sm")}等待审批`, "warn");
     const host = hostCard || tool;
     if (host) host.after(card); else add(card);
@@ -517,7 +538,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
   }
   function removeApproval(callId) {
     $$(`.approval[data-call="${CSS.escape(callId)}"]`, inner).forEach((x) => x.remove());
-    const tool = $("#tc-" + CSS.escape(callId));
+    const tool = $("#tc-" + CSS.escape(callId), inner);
     if (tool?.classList.contains("running")) T.setToolState(tool, `<span class="spinner" style="width:12px;height:12px;border-width:1.5px"></span>执行中`, "run");
   }
 
@@ -575,14 +596,15 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
       V.detail = null;
       renderTimeline(); renderHeader(); setRunning(false);
       insp.render();
-      input.focus();
+      if (autoFocus) input.focus();
       return;
     }
     try { await reload(); }
     catch (e) {
       inner.innerHTML = "";
       inner.append(h("div", { class: "empty-state", html: `<span class="ic">${icon("alert", "lg")}</span><h3>无法打开这个会话</h3><p>${esc(e.message)}</p>` }));
-      const back = h("a", { class: "btn", href: app.link("/") }, "返回开始页");
+      const back = compact && onOpen ? h("button", { class: "btn", type: "button", onclick: () => onOpen(null) }, "新建会话")
+        : h("a", { class: "btn", href: app.link("/") }, "返回开始页");
       inner.firstElementChild.append(back);
       return;
     }
@@ -592,13 +614,22 @@ export function mountSession(root, app, sid, { pendingPrompt = null } = {}) {
     if (ar) connect(ar.id, ar.last_seq);
     insp.render();
     if (pendingPrompt) await startRun(pendingPrompt).catch((e) => toast(e.message, { tone: "danger", title: "启动运行失败" }));
-    if (!isTyping({ target: document.activeElement })) input.focus({ preventScroll: true });
+    if (autoFocus && !isTyping({ target: document.activeElement })) input.focus({ preventScroll: true });
   }
   init();
 
   return {
-    dispose() { V.disposed = true; disconnect(); },
+    dispose() { V.disposed = true; disconnect(); mention?.dispose(); },
     focusComposer() { input.focus(); },
+    /** 在光标处插入一段文本（⌘L 发送选区用）：不发送，只放进输入框 */
+    insertText(text) {
+      const s = input.selectionStart ?? input.value.length, e = input.selectionEnd ?? s;
+      const before = input.value.slice(0, s);
+      const pad = before && !before.endsWith("\n") ? "\n" : "";
+      input.setRangeText(pad + text, s, e, "end");
+      composerWrap.autosize();
+      input.focus();
+    },
     toggleInspector() { setInspector(ws.classList.contains("no-inspector")); },
     closeInspectorOverlay() {   // Esc：只在窄屏覆盖层打开时生效，返回是否处理了
       if (!overlay.matches || ws.classList.contains("no-inspector")) return false;

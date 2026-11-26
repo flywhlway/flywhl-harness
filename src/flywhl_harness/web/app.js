@@ -13,6 +13,7 @@ import { mountSession } from "./views/session.js";
 import { mountSettings } from "./views/settings.js";
 import { mountWorkbench } from "./ide/shell.js";
 import { registerTerminal } from "./ide/terminal.js";
+import { openSnapshotDiff, pasteToTerminal, registerSessionPanel } from "./ide/agent.js";
 
 const app = {
   info: null,
@@ -43,6 +44,11 @@ const app = {
   openProject: (pid) => { closeNav(); app.navigate(linkFor(pid || app.defaultPid, "/")); },
   refreshProjects: () => loadProjects(),
   reloadProject: () => { app.pid = null; route(); },   // 项目的 Harness 重建后：重新取信息、会话与审批
+  /** 会话里跳到工作台的动作（整页和右栏会话都用）：快照对比、粘贴到终端 */
+  ide: {
+    openDiff: (path, snap) => openSnapshotDiff(app, path, snap),
+    pasteToTerminal: (cmd) => pasteToTerminal(app, cmd),
+  },
 };
 window.flywhl = app;   // 便于在浏览器控制台里观察状态（学习与调试用）
 let navState = {};
@@ -334,6 +340,8 @@ function shortcutsHelp() {
     [`${modKey} ⇧ P`, "命令面板（同 ⌘K）"], [`${modKey} P`, "工作台：按名字打开文件，输入 :行号 跳到行"], [`${modKey} ⇧ F`, "工作台：在文件中搜索"],
     [`${modKey} B`, "工作台：显示或收起侧面板"], [`${modKey} W / ⌥ W`, "工作台：关闭标签（浏览器占用 ⌘W 时用 ⌥W）"],
     [`${modKey} ⇧ T / ⌥ ⇧ T`, "工作台：重新打开刚关闭的标签"], ["⌃ Tab / ⌥ ]", "工作台：按最近使用切换标签"],
+    [`${modKey} L`, "工作台：把编辑器里的选区插进右栏会话的输入框（不发送）；没有选区时打开会话"], ["@", "会话输入框：引用项目里的文件（只插入路径）"],
+    ["⌃ `", "工作台：显示或收起终端"], ["⌃ ⇧ `", "工作台：新开一个终端"],
     ["F2", "文件树：重命名"], [`${modKey} ⌫`, "文件树：删除（可撤销）"], [`${modKey} Z`, "文件树：撤销删除"], ["Space / Enter", "文件树：预览 / 打开并固定"]];
   const body = h("div", { html: `<table class="table" style="font-size:var(--fs-sm)"><tbody>${rows.map(([k, d]) => `<tr><td style="width:40%">${k.split(" ").map((x) => `<span class="kbd">${esc(x)}</span>`).join(" ")}</td><td>${esc(d)}</td></tr>`).join("")}</tbody></table>` });
   dialog({ title: "键盘快捷键", iconName: "keyboard", body, confirmText: "知道了", hideCancel: true });
@@ -386,6 +394,7 @@ async function boot() {
   for (const t of app.info.tools) app.toolFx[t.name] = t.effect;
   app.defaultPid = app.pid = app.info.projects?.default || null;
   if (app.info.capabilities?.terminal?.enabled) registerTerminal();   // 关着时右键菜单里的“在终端中打开”显示为不可用
+  registerSessionPanel();   // 工作台右栏的会话（紧凑模式）
   renderFoot();
   renderSwitcher(app);
   await Promise.all([loadSessions(), loadApprovals()]);
