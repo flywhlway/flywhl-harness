@@ -61,6 +61,7 @@ from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
 from .routes_config import config_router
 from .routes_memory import memory_router
+from .routes_skills import skills_router
 from .routes_files import events_router, files_router, session_files_router
 from .routes_projects import projects_info, projects_router
 from .ws_guard import WebSocketGuard
@@ -825,6 +826,8 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     app.include_router(session_files_router(project_harness), prefix="/api/p/{pid}")
     app.include_router(memory_router(default_harness, policy=config_policy), prefix="/api")
     app.include_router(memory_router(project_harness, policy=config_policy), prefix="/api/p/{pid}")
+    app.include_router(skills_router(default_harness, policy=config_policy), prefix="/api")
+    app.include_router(skills_router(project_harness, policy=config_policy), prefix="/api/p/{pid}")
     if terminals is not None:
         from .routes_terminal import terminal_router
 

@@ -116,6 +116,8 @@ def _cfg(**flat):
     ({}, {"web.fetch_allow": ["example.com"]}, "自动放行读取"),
     ({}, {"web.backend": {"bocha": {"endpoint": "https://x"}}}, "后端设置"),
     ({"web.deny_domains": ["evil.com"]}, {}, "禁止的域名"),
+    ({"skills.plugins": False}, {}, "启用插件"),
+    ({}, {"skills.plugin_network": ["tool@team"]}, "允许插件联网：tool@team"),
 ])
 def test_loosening_is_detected(before, after, needle):
     risky = ce.loosened(_cfg(**before), _cfg(**after))
@@ -134,6 +136,8 @@ def test_loosening_is_detected(before, after, needle):
     ({}, {"web.deny_domains": ["evil.com"]}),
     ({"hooks": [{"event": "stop", "command": "true"}]}, {"hooks": [{"event": "stop", "command": "true"}]}),
     ({}, {"base_url": None}),
+    ({}, {"skills.plugins": False, "skills.disabled": ["deploy"], "skills.project": False}),   # 关插件、停用技能都是收紧
+    ({}, {"skills.extra_dirs": ["/opt/skills"]}),      # 额外目录里的技能不预授权
 ])
 def test_tightening_or_neutral_changes_need_no_confirmation(before, after):
     assert ce.loosened(_cfg(**before), _cfg(**after)) == []

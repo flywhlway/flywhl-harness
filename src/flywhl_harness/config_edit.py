@@ -502,6 +502,10 @@ def loosened(a: HarnessConfig, b: HarnessConfig) -> list[str]:
     out += [f"后端设置有改动：{n}" for n in sorted({*wa.backend, *wb.backend})
             if _canon(wb.backend.get(n)) != _canon(wa.backend.get(n)) and n in wb.backend]
     out += [f"删除禁止的域名：{d}" for d in wa.deny_domains if d not in wb.deny_domains]
+    # ---- 插件：确认过的插件的 hook 与 MCP 服务器在本机执行代码 ----
+    if b.skills.plugins and not a.skills.plugins:
+        out.append("启用插件：已确认的插件的 hook 与 MCP 服务器会运行")
+    out += [f"允许插件联网：{n}" for n in b.skills.plugin_network if n not in a.skills.plugin_network]
     return ["".join(c if c.isprintable() else repr(c)[1:-1] for c in s) for s in out]
 
 
