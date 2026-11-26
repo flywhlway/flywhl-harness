@@ -72,6 +72,22 @@ async def test_planted_temp_symlink_cannot_redirect_a_save(proj, tmp_path, monke
     assert not [p for p in proj.iterdir() if p.name.endswith(".flywhl-tmp") and not p.is_symlink()]   # 没留下自己的临时文件
 
 
+def test_atomic_write_gives_up_on_endless_collisions_and_cleans_up_after_failure(proj, monkeypatch):
+    import flywhl_harness.tools.fs as fs_mod
+
+    (proj / ".a.txt.same.flywhl-tmp").write_text("占着")
+    monkeypatch.setattr(fs_mod, "_tmp_token", lambda: "same")
+    with pytest.raises(FileExistsError):
+        fs_mod.atomic_write_bytes(proj / "a.txt", b"x")
+    assert not (proj / "a.txt").exists() and (proj / ".a.txt.same.flywhl-tmp").read_text() == "占着"
+    monkeypatch.undo()
+    (proj / "d").mkdir()
+    with pytest.raises(OSError):
+        fs_mod.atomic_write_bytes(proj / "d", b"x")        # 目标是目录：替换失败
+    assert (proj / "d").is_dir()
+    assert sorted(p.name for p in proj.iterdir()) == [".a.txt.same.flywhl-tmp", "d"]   # 失败时临时文件清掉了
+
+
 async def test_two_concurrent_writes_only_one_wins(proj):
     (proj / "a.txt").write_text("base")
     svc = _svc(proj)

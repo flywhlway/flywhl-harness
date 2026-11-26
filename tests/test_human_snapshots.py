@@ -146,3 +146,12 @@ async def test_session_pointing_outside_the_project_gets_no_snapshot_operations(
         r = await c.post(f"/api/sessions/{s.id}/rollback", json={"sha": sha}, headers=hdr)
         assert r.status_code == 409 and "不在本项目里" in r.json()["detail"]
     assert (outside / "later.txt").exists() and (outside / "mine.txt").read_text() == "别动"
+
+
+def test_shared_data_dir_does_not_restrict_session_workspaces(tmp_path):
+    """会话库在工作区之外（共用数据目录）：一个 Harness 本来就服务多个工作区，不按项目限制。"""
+    ws_dir, other = tmp_path / "ws", tmp_path / "other"
+    ws_dir.mkdir()
+    other.mkdir()
+    h = make_harness(ws_dir, ["好"], data_dir=str(tmp_path / "shared-data"))
+    assert h.foreign_workspace(h.create_session("别处", workspace=str(other))) is None
