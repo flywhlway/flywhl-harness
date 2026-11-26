@@ -613,6 +613,11 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
     async def replay(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
         from ..observe.replay import replay_run
 
+        run = h.store.get_run(rid)
+        s = h.store.get_session(run.session_id) if run is not None else None
+        # 回放先把会话记录的工作区整个复制一份再执行：在项目外的（会话库可能是随仓库带进来的）不复制
+        if s is not None and (why := h.foreign_workspace(s, "不回放：回放会先把那个目录整个复制一份")):
+            raise HTTPException(409, why)
         # 页面上的回放只看报告，用完就删临时副本；要检查副本用 CLI 的 flywhl replay
         rep = await replay_run(h.store, rid, config=h.config, base_tools=h.tools, keep_workspace=False)
         return rep.to_dict()

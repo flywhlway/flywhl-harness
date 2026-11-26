@@ -39,7 +39,7 @@ from .events import E, Event
 from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
 from .policy.permissions import outside_rule
-from .runtime.manager import Harness
+from .runtime.manager import ForeignWorkspace, Harness
 from .runtime.projects import HarnessPool, ServeOverrides
 from .tools.confine import OFF_HINT, Confinement
 from .tools.mcp import MCPError
@@ -250,6 +250,14 @@ def _print_sandbox(h: Harness) -> None:
         print(_c("yellow", "工作区没有信任过：读到的文件算不可信内容，写操作和外部操作都要人确认。确认可信后加 --trust"))
 
 
+def _print_data_warning(h: Harness) -> None:
+    """数据目录看起来是随仓库带进来的（被 git 跟踪、会话库不是本机建的）：启动时说清楚，给出隔离办法。只提示，不动文件。
+    写到 stderr：``flywhl run --json`` 的标准输出只能是事件。"""
+    w = h.data_warning()
+    for i, line in enumerate(w.lines() if w is not None else []):
+        print(_c("red" if i == 0 else "yellow", line), file=sys.stderr)
+
+
 async def _stream_run(h: Harness, session_id: str, prompt: str, as_json: bool, show_thinking: bool) -> str:
     render = TerminalRenderer(show_thinking)
     run = await h.start_run(session_id, prompt)
@@ -307,6 +315,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     if rules and cfg.permissions.on_ask == "wait":
         print(_c("yellow", "--approve-outside 只在无人值守时生效，这次有人在场，沙箱外命令照样问你"), file=sys.stderr)
     async with Harness(cfg, approval_resolver=None if args.json else terminal_approval, approve_outside=outside) as h:
+        _print_data_warning(h)
         s = h.create_session(args.prompt[:30])
         status = await _stream_run(h, s.id, args.prompt, args.json, args.thinking)
     return 0 if status == "completed" else 1
@@ -320,6 +329,7 @@ async def cmd_chat(args: argparse.Namespace) -> int:
         print(_c("bold", f"flywhl-harness {__version__}") + _c("dim", f"  {h.provider.name}/{h.model} · 模式 "
               f"{cfg.permissions.mode} · 工作区 {h.workspace_root}"))
         _print_sandbox(h)
+        _print_data_warning(h)
         print(_c("dim", "输入任务开始；/help 查看命令；Ctrl-D 退出"))
         while True:
             try:
@@ -398,6 +408,7 @@ async def cmd_serve(args: argparse.Namespace) -> int:
     print(_c("bold", f"flywhl-harness {__version__}") + f"  {url}  "
           + _c("dim", f"({h.provider.name}/{h.model}，工作区 {h.workspace_root})"))
     _print_sandbox(h)
+    _print_data_warning(h)
     if is_wildcard(args.host) and not allow:
         print(_c("yellow", "从别的机器访问要加 --allow-host <主机名或IP>"))
     if term.warning:
@@ -503,6 +514,9 @@ async def cmd_replay(args: argparse.Namespace) -> int:
     from .observe.replay import replay_run
 
     h = Harness(_config(args))
+    run = h.store.get_run(args.run_id)
+    if run is not None and (s := h.store.get_session(run.session_id)) is not None:
+        h.refuse_foreign(s, "不回放：回放会先把那个目录整个复制一份")
     live = h.provider if args.fork_at is not None else None
     rep = await replay_run(h.store, args.run_id, config=h.config, live=live, live_model=h.model,
                            fork_at=args.fork_at, base_tools=h.tools, allow_web=bool(getattr(args, "allow_web", False)))
@@ -731,7 +745,7 @@ def main(argv: list[str] | None = None) -> None:
         code = asyncio.run(args.fn(args))
     except KeyboardInterrupt:
         code = 130
-    except MCPError as e:   # 起不来多半是沙箱拦的，消息里写了怎么办，不用打调用栈
+    except (MCPError, ForeignWorkspace) as e:   # 原因和办法都写在消息里，不用打调用栈
         print(_c("red", f"✗ {e}"), file=sys.stderr)
         code = 1
     sys.exit(code)

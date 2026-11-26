@@ -8,7 +8,8 @@
 - **数据目录冲突**：用户配置里 ``data_dir`` 写成绝对路径（或设了 ``FLYWHL_DATA_DIR``）时，各项目会共用同一个会话库，
   两个 Harness 的恢复循环会互相接管对方的 Run。所以打开时发现数据目录与已打开的项目相同，直接拒绝；
 - **会话库来自项目目录**：克隆来的仓库可以自带一份 ``.flywhl/harness.db``，里面的“运行中”记录一恢复就会接着执行。
-  所以没信任过的项目打开时只把中断的运行标成 interrupted，不自动继续，要人在页面上点“继续”；
+  所以没信任过的项目打开时只把中断的运行标成 interrupted，不自动继续，要人在页面上点“继续”。数据目录被 git 跟踪、
+  会话库不是本机建的（``runtime/origin.py``）时，项目卡片上给出说明和隔离办法（``data_warning``），信任过也不自动继续；
 - **嵌套项目**：项目可以嵌套，外层项目的 Agent 却不能改写内层项目的会话库。已登记项目的数据目录落在别的项目工作区里时，
   加进外层项目的只读清单（bash 沙箱与文件工具的人工门共用这份清单）。
 
@@ -42,7 +43,8 @@ from ..config import HarnessConfig, TrustRequest, flywhl_home, is_workspace_trus
 from ..keystore import secrets_path
 from ..policy.permissions import auto_approve_rule
 from ..policy.sensitive import sensitivity
-from .manager import Harness
+from .manager import DATA_CHECK_TTL, Harness
+from .origin import DataWarning, check_data_dir
 
 MAX_OPEN = 8          # 同时打开的项目上限（含默认项目）
 NAME_MAX = 80
@@ -465,6 +467,7 @@ class HarnessPool:
         # 项目里还活着的终端数：开了集成终端时由 create_app 换成终端管理器的计数方法（这里只拿到一个回调，碰不到终端本身）。
         # 终端不依赖 Harness，所以按 LRU 关掉项目不受影响；只有移除项目时要先关终端
         self.terminal_count: Callable[[str], int] = lambda pid: 0
+        self._data_checks: dict[str, tuple[float, DataWarning | None]] = {}   # 没打开的项目的来源核对，复用一会儿
         now = time.time()
         root = default.workspace_root
         self._default_record = Project(self.default_id, root.name or str(root), str(root), now, now)
@@ -520,16 +523,37 @@ class HarnessPool:
         return sum(1 for a in h._active.values() if a.rc.role == "main")
 
     def describe(self, project: Project) -> dict[str, Any]:
-        """``GET /api/projects`` 的一项。没打开的项目不读它的会话库：审批数、运行数都是 0。"""
+        """``GET /api/projects`` 的一项。没打开的项目不读它的会话库：审批数、运行数都是 0，来源只读记录、不补写。"""
         h = self.opened(project.id)
         pending = self.config_trust(project.id)
         trusted = h.workspace_trusted(project.root) if h is not None else is_workspace_trusted(project.root)
         registered = project.id != self.default_id or self.registry.get(project.id) is not None
+        data = h.data_warning() if h is not None else self.data_warning_of(project)
         return {**project.to_dict(), "default": project.id == self.default_id, "registered": registered, "open": h is not None,
                 "trusted": trusted, "active_runs": self.active_runs(h) if h is not None else 0,
                 "pending_approvals": len(h.store.list_approvals("pending")) if h is not None else 0,
                 "terminals": self.terminal_count(project.id), "warnings": list(pending.risky) if pending else [],
-                "config_trust": {"path": str(pending.path), "digest": pending.digest} if pending else None}
+                "config_trust": {"path": str(pending.path), "digest": pending.digest} if pending else None,
+                "data_warning": data.to_dict() if data is not None else None}
+
+    def data_warning_of(self, project: Project) -> DataWarning | None:
+        """没打开的项目的数据目录核对（被 git 跟踪的文件、会话库的来源记录），结果复用 ``DATA_CHECK_TTL`` 秒。
+        数据目录按它的配置算（信任过的项目配置可以改 ``data_dir``），配置读不了时按默认的 ``<根>/.flywhl``。"""
+        t = time.monotonic()
+        hit = self._data_checks.get(project.id)
+        if hit is not None and t - hit[0] <= DATA_CHECK_TTL:
+            return hit[1]
+        root = Path(project.root)
+        try:
+            data = data_dir_of(self.load_config(root)[0])
+        except Exception:  # noqa: BLE001 - 配置写坏了：打开时再报错，这里按默认位置核对
+            data = root / ".flywhl"
+        try:
+            w = check_data_dir(root, data)
+        except Exception:  # noqa: BLE001 - 核对本身出错不能让项目清单打不开
+            w = None
+        self._data_checks[project.id] = (t, w)
+        return w
 
     # ---------------------------------------------------------------- 打开与关闭
     async def get(self, pid: str) -> Harness:

@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -51,12 +52,21 @@ from ..tools.confine import Confinement
 from ..tools.registry import ToolRegistry
 from ..types import unpaired_tool_calls
 from .capabilities import clamp, current_web, session_native, session_web
+from .origin import DataWarning, check_data_dir
 from .session import SessionLog
 from .state import ACTIVE, IllegalTransition, RunStateMachine, RunStatus, TERMINAL, TransitionConflict
 from .store import RunRecord, SessionRecord, Store
 from .workspace import Workspace
 
 log = logging.getLogger(__name__)
+
+DATA_CHECK_TTL = 30.0   # 数据目录来源核对（git ls-files、来源记录）的结果复用多久
+_RUN_HERE = "不在这里开跑：要在那个目录里工作，把它添加为项目（或用 flywhl serve -w 指向它）后新建会话"
+
+
+class ForeignWorkspace(RuntimeError):
+    """会话库在工作区里，会话记录的工作区却在项目外：不在这里开跑、续跑或回放（判定见 ``Harness.foreign_workspace``）。"""
+
 
 _CLOSED = object()   # 枢纽关闭：Run 结束
 _LAGGED = object()   # 订阅者太慢被踢下线：需要从数据库补齐后重新订阅
@@ -228,6 +238,9 @@ class Harness:
         # 配置热更新时被新 Harness 替换：之后不再接受新的运行。拿着旧引用的请求不能在关掉的对象上起运行
         self.retired: str | None = None
         self.config_sig = ""   # 池算的“生效配置 + 密钥”摘要：没变就不重建
+        self._data_checked: tuple[float, DataWarning | None] | None = None
+        # 恢复时没有自动继续的 Run（工作区在项目外），空字符串代表“数据目录可疑、都不自动继续”：各记一次日志
+        self._held: set[str] = set()
 
     class Retired(RuntimeError):
         """这个 Harness 已被热更新替换。"""
@@ -446,18 +459,44 @@ class Harness:
     def workspace(self, session: SessionRecord) -> Workspace:
         return self.workspace_at(session.workspace)
 
-    def foreign_workspace(self, session: SessionRecord) -> str | None:
-        """会话记录的工作区不在本项目里时返回原因（给控制台的快照、回滚接口用）。
+    def data_in_workspace(self) -> bool:
+        """数据目录（会话库所在处）落在工作区里。字面路径或解析后的路径有一个在就算：仓库可以提交一个指向别处的
+        ``.flywhl`` 软链接，那份会话库照样是仓库指定的。"""
+        root = self.workspace_root
+        return any(p == root or root in p.parents for p in (Path(os.path.abspath(self.data_dir)), self.data_dir.resolve()))
 
-        会话库放在工作区里（默认的 ``.flywhl/harness.db``）时，它可能是随仓库一起提交进来的，里面的会话可以写任意路径，
-        回滚就会在那里覆盖、删除文件。这种情况只认工作区根和它下面的目录；会话库在工作区之外（共用数据目录）时不限制。"""
-        root, data = self.workspace_root, self.data_dir.resolve()
-        if data != root and root not in data.parents:
+    def foreign_workspace(self, session: SessionRecord, doing: str = "不对它做快照操作") -> str | None:
+        """会话记录的工作区不在本项目里时返回原因（控制台的快照、回滚接口，以及开跑、续跑、回放都用它）。
+
+        会话库放在工作区里（默认的 ``.flywhl/harness.db``）时，它可能是随仓库一起提交进来的，里面的会话可以写任意路径：
+        回滚会在那里覆盖、删除文件，开跑时 agent 的工作区就是那个路径。这种情况只认工作区根和它下面的目录；
+        会话库在工作区之外（共用数据目录）时不限制。``doing`` 接在原因后面，说明这次拒绝了什么。"""
+        if not self.data_in_workspace():
             return None
+        root = self.workspace_root
         ws = Path(session.workspace).expanduser().resolve()
         if ws == root or root in ws.parents:
             return None
-        return f"这个会话记录的工作区 {ws} 不在本项目里（会话库可能是随仓库带进来的），不对它做快照操作"
+        return f"这个会话记录的工作区 {ws} 不在本项目里（会话库可能是随仓库带进来的），{doing}"
+
+    def refuse_foreign(self, session: SessionRecord, doing: str = _RUN_HERE) -> None:
+        """会话记录的工作区不在本项目里时抛 ``ForeignWorkspace``：开跑、续跑、回放之前调用。"""
+        if why := self.foreign_workspace(session, doing):
+            raise ForeignWorkspace(why)
+
+    def data_warning(self, *, refresh: bool = False) -> DataWarning | None:
+        """数据目录看起来是随仓库带进来的（被 git 跟踪、会话库不是本机建的，见 ``runtime/origin.py``）时返回说明。
+
+        结果复用 ``DATA_CHECK_TTL`` 秒。第一次核对时顺带认下旧版本建的库（补写本机的来源记录）。核对本身出错不挡运行。"""
+        t = time.monotonic()
+        if refresh or self._data_checked is None or t - self._data_checked[0] > DATA_CHECK_TTL:
+            try:
+                w = check_data_dir(self.workspace_root, self.data_dir, store=self.store)
+            except Exception as e:  # noqa: BLE001
+                log.warning("核对数据目录 %s 的来源失败：%s", self.data_dir, e)
+                w = None
+            self._data_checked = (t, w)
+        return self._data_checked[1]
 
     def workspace_at(self, path: str | Path) -> Workspace:
         """按路径取缓存里的 Workspace。控制台的文件服务也走这里：和 agent 用同一个实例，才共用影子仓库的锁，快照不会互相踩。"""
@@ -488,6 +527,7 @@ class Harness:
         """``memory`` 是要用的记忆（回放用录制时的那份，可以带 ``text`` / ``update_text``）；不给时按会话的快照算。"""
         self._check_live()
         s = self._session(session_id)
+        self.refuse_foreign(s)   # 先于建 Run：拒绝时不留下排队的孤儿记录
         if (busy := self.active_run_of(session_id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}：请用 steer / follow_up 追加输入，或等待其结束")
         warnings: list[str] = []
@@ -795,6 +835,7 @@ class Harness:
         if run_id in self._active:
             raise RuntimeError("该 Run 正在执行中")
         s = self._session(run.session_id)
+        self.refuse_foreign(s)
         if (busy := self.active_run_of(s.id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}")
         note = self._resume_note(run, s)
@@ -858,7 +899,15 @@ class Harness:
 
     # ================================================================== 崩溃恢复
     async def recover(self, auto_resume: bool = True) -> list[str]:
-        """接管心跳过期的 Run（其 Worker 已崩溃）。CAS 迁移本身就是 fencing：两个 Worker 同时接管只有一个成功。"""
+        """接管心跳过期的 Run（其 Worker 已崩溃）。CAS 迁移本身就是 fencing：两个 Worker 同时接管只有一个成功。
+
+        数据目录看起来是随仓库带进来的（``data_warning``）时只做标记、不自动继续，和没信任过的项目一样要人点“继续”；
+        会话工作区在项目外的 Run 一律不自动继续。"""
+        if auto_resume and (w := self.data_warning()) is not None:
+            if "" not in self._held:   # 恢复循环每隔几秒跑一次：只记一次
+                self._held.add("")
+                log.warning("中断的运行不自动继续：数据目录 %s 看起来是随仓库带进来的（项目卡片上有隔离办法）", w.data_dir)
+            auto_resume = False
         stale = self.store.stale_runs(tuple(ACTIVE), self.config.stale_after_seconds)
         recovered = []
         for run in stale:
@@ -883,7 +932,7 @@ class Harness:
                 self._offline_transition(run.id, RunStatus.INTERRUPTED, f"Worker {run.worker_id} 心跳超时",
                                          expect_version=run.version)
                 self._expire_approvals(run.id)
-                if auto_resume:
+                if auto_resume and self._runnable(run):
                     await self.resume(run.id)
             except Exception as e:
                 # 被别的 Worker 抢先接管（CAS 失败），或者这个会话还有任务在跑：不能让一个 Run 挡住后面的接管。
@@ -902,17 +951,26 @@ class Harness:
                     if self.active_run_of(s.id) is not None:    # 两个 Loop 不能写同一个会话日志：等下一轮
                         continue
                     started = any(e.run_id == run.id for e in self.store.path(s.id))
-                    if auto_resume:
+                    if auto_resume and self._runnable(run, s):
                         self._launch(run, s, prompt=None if started else run.prompt, resume=started,
                                      resume_note=self._resume_note(run, s) if started else None)
                     recovered.append(run.id)
                 elif run.status == RunStatus.PAUSED and (run.checkpoint or {}).get("paused_by") == "shutdown":
-                    if auto_resume:
+                    if auto_resume and self._runnable(run):
                         await self.resume(run.id)
                     recovered.append(run.id)
             except Exception as e:
                 log.warning("Run %s 没有接管成功：%s", run.id, e)
         return recovered
+
+    def _runnable(self, run: RunRecord, s: SessionRecord | None = None) -> bool:
+        """恢复时能不能自动继续：会话的工作区在项目外的不继续（每个 Run 只记一次日志），手动续跑同样会被拒绝。"""
+        s = s or self.store.get_session(run.session_id)
+        why = self.foreign_workspace(s, "恢复时没有自动继续") if s is not None else None
+        if why and run.id not in self._held:
+            self._held.add(run.id)
+            log.warning("Run %s：%s", run.id, why)
+        return why is None
 
     def _expire_approvals(self, run_id: str) -> None:
         for ap in self.store.list_approvals("pending", run_id):
