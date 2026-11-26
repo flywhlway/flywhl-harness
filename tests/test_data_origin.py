@@ -141,6 +141,30 @@ def test_a_record_without_any_machine_key_can_only_come_from_elsewhere(tmp_path)
     assert peek(db) == "foreign"
 
 
+def test_garbled_record_is_flagged_not_trusted(tmp_path):
+    """记录被改得不成样子（不是 JSON、缺字段）：签名核对不了，按别处建的算，不当作没有记录去认下。"""
+    ws = tmp_path / "ws"
+    db = _db(ws)
+    for raw in ("{坏", json.dumps({"id": "x"})):
+        con = sqlite3.connect(db)
+        con.execute("UPDATE meta SET value=? WHERE key='origin'", (raw,))
+        con.commit()
+        con.close()
+        assert peek(db) == "foreign"
+        w = check_data_dir(ws, ws / ".flywhl", store=Store(db))
+        assert w is not None and w.reasons == ["foreign"]
+
+
+def test_files_that_are_not_a_session_db_decide_nothing(tmp_path):
+    """没打开的项目里放着空文件或别的东西：只读核对下不了结论，也不报错（打开时 Store 自己会报）。"""
+    db = tmp_path / "ws" / ".flywhl" / "harness.db"
+    db.parent.mkdir(parents=True)
+    machine_key()
+    for content in (b"", b"not a sqlite file" * 100):
+        db.write_bytes(content)
+        assert peek(db) is None
+
+
 def test_broken_machine_key_is_left_alone_and_decides_nothing(tmp_path):
     ws = tmp_path / "ws"
     db = _db(ws)
@@ -148,6 +172,8 @@ def test_broken_machine_key_is_left_alone_and_decides_nothing(tmp_path):
     assert peek(db) is None
     assert check_data_dir(ws, ws / ".flywhl", store=Store(db)) is None
     assert _key_file().read_text() == "坏了"   # 不覆盖：覆盖会让本机建的库全都对不上
+    fresh = Store(tmp_path / "new" / "harness.db")   # 新建会话库照常可用，只是不带来源记录
+    assert fresh.get_meta("origin") is None and fresh.create_session("t", str(ws)).id
 
 
 def test_machine_key_is_owner_only_and_a_concurrent_creator_wins(tmp_path, monkeypatch):
@@ -335,15 +361,33 @@ async def test_recovery_marks_foreign_runs_but_does_not_continue_them(tmp_path, 
     assert len(held) == 2 and {stale, orphan} == {m.split("：")[0].removeprefix("Run ") for m in held}
 
 
-async def test_flagged_data_dir_turns_off_auto_resume(tmp_path):
+async def test_flagged_data_dir_turns_off_auto_resume(tmp_path, caplog):
     """数据目录被 git 跟踪：项目里的会话也只做标记、不自动继续，和没信任过的项目一样要人点“继续”。"""
     ws = _repo(tmp_path / "ws")
     db = _db(ws)
     _git(ws, "add", "-f", ".flywhl/harness.db")
     h = make_harness(ws, ["不该被调用"], store=Store(db), stale_after_seconds=0)
     rid = _running(h, h.create_session("甲").id)
+    caplog.set_level("WARNING", logger="flywhl_harness.runtime.manager")
     await h.recover(auto_resume=True)
+    await h.recover(auto_resume=True)   # 恢复循环每隔几秒跑一次：日志只记一次
     assert h.store.get_run(rid).status == "interrupted" and not h._active
+    assert sum("中断的运行不自动继续" in r.getMessage() for r in caplog.records) == 1
+
+
+async def test_a_failing_check_does_not_block_the_project(tmp_path, monkeypatch, caplog):
+    """核对本身出错（git 坏了、权限问题……）：记日志、不下结论，项目照常开跑。"""
+    from flywhl_harness.runtime import manager
+
+    def boom(*a, **k):
+        raise RuntimeError("git 坏了")
+
+    monkeypatch.setattr(manager, "check_data_dir", boom)
+    h = make_harness(tmp_path / "ws", ["照常"])
+    caplog.set_level("WARNING", logger="flywhl_harness.runtime.manager")
+    assert h.data_warning() is None
+    assert any("核对数据目录" in r.getMessage() and "git 坏了" in r.getMessage() for r in caplog.records)
+    assert (await h.run("开工")).status == "completed"
 
 
 # ---------------------------------------------------------------------- 控制台与命令行
