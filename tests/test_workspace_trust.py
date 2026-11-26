@@ -184,7 +184,7 @@ def test_no_project_files_means_no_channel(ws):
 
 def test_loading_can_still_be_turned_off(ws):
     (ws / "AGENTS.md").write_text("x\n", encoding="utf-8")
-    assert build_project_context(ws, trusted=True, agents_md=False, skills=False) is None
+    assert build_project_context(ws, trusted=True, agents_md=False) is None
 
 
 async def test_sessions_created_before_the_channel_keep_their_frozen_prompt(ws):

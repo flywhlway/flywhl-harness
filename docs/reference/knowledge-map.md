@@ -42,7 +42,7 @@
 | 一轮多个调用的安全并行与原序回填 | [06](/core/tools) | `executor.py` · `run_batch()` | `test_parallel_read_batch_preserves_order` |
 | 所有失败都变成模型可读的错误 | [06](/core/tools) | `executor.py` · `_prepare()` / `_invoke()` | `test_five_failure_modes_become_readable_errors` |
 | 超大结果：截断、外置句柄、按会话隔离 | [06](/core/tools)、[07](/core/context-engineering) | `context.py` · `shape_tool_result()`、`BlobStore` | `test_large_tool_result_is_externalized` |
-| 工具数量膨胀与渐进披露、工具检索 | [27](/advanced/protocols) | `prompts.py` · `find_skills()` | — |
+| 工具数量膨胀与渐进披露、工具检索 | [27](/advanced/protocols) | `skills/context.py`（清单）、`skills/tool.py`（`skill` 工具） | `test_skills_runtime` |
 
 ## 上下文
 

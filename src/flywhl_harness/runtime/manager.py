@@ -587,8 +587,7 @@ class Harness:
         sp = system_prompt or build_system_prompt(ws, override=cfg.system_prompt, append=cfg.append_system_prompt)
         trusted = self.workspace_trusted(ws)
         # 技能清单不再放进项目指令：它有自己的前缀消息（skills/context.py），按会话冻结、变化时追加提醒
-        pc = project_context if system_prompt else build_project_context(ws, trusted=trusted, agents_md=cfg.load_agents_md,
-                                                                         skills=False)
+        pc = project_context if system_prompt else build_project_context(ws, trusted=trusted, agents_md=cfg.load_agents_md)
         cap = capabilities if capabilities is not None else self.web_capability()
         level = session_web({"capabilities": cap}) if cap is not None else "off"
         native = session_native(cap)
