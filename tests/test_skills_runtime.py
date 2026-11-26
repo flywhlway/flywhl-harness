@@ -16,6 +16,7 @@ from flywhl_harness.config import flywhl_home
 from flywhl_harness.events import E
 from flywhl_harness.observe.replay import replay_run, replay_trajectory
 from flywhl_harness.observe.trace import export_trajectory
+from flywhl_harness.policy.hooks import HookEvent, HookOutput
 from flywhl_harness.runtime.manager import Harness
 from flywhl_harness.types import MsgKind
 
@@ -62,13 +63,37 @@ async def test_listing_is_a_prefix_message_and_frozen(ws):
     listing = req.messages[0].text
     assert "deploy" in listing and 'source="user"' in listing and 'trust="trusted"' in listing
     assert "available_skills" not in (s.meta.get("project_context") or "")
-    # 新增一个技能：前缀不变，这次运行的输入后面追加变化提醒
+    # 新增一个技能：前缀不变，这次运行的输入前面追加变化提醒
     put(user_skills(), "lint")
     await h.run("再来", session_id=s.id)
     req2 = h.provider.requests[-1]
     assert req2.messages[0].text == listing
     upd = [m for m in req2.messages if m.kind == MsgKind.SKILLS_CONTEXT][1:]
     assert len(upd) == 1 and "lint" in upd[0].text and "新增或修改" in upd[0].text
+
+
+async def test_update_notice_precedes_the_prompt_and_survives_a_blocked_prompt(ws):
+    """变化提醒排在这次输入前面，人的输入是模型最后看到的一条（真实模型回归里，提醒排在后面时模型只回应了提醒）。
+    输入被 UserPromptSubmit hook 拦下：准备运行时已经记成“提醒过”，提醒照样落盘，下一次运行不再重复。"""
+    put(user_skills(), "deploy")
+    h = make_harness(ws, ["一", "三"])
+    s = h.create_session("t")
+    await h.run("一", session_id=s.id)
+    put(user_skills(), "lint")
+
+    @h.hooks.on(HookEvent.USER_PROMPT_SUBMIT)
+    async def gate(inp):
+        return HookOutput(decision="block", reason="不收") if inp.prompt == "二" else None
+
+    res = await h.run("二", session_id=s.id)
+    assert res.status == "failed" and "输入被 hook 拦截" in res.reason
+    last = h.log(s.id).messages()[-1]
+    assert last.kind == MsgKind.SKILLS_CONTEXT and "lint" in last.text         # 输入没进历史，提醒进了
+    await h.run("三", session_id=s.id)
+    req = h.provider.requests[-1]
+    assert req.messages[-1].kind == MsgKind.PROMPT and req.messages[-1].text == "三"
+    upd = [m for m in req.messages if m.kind == MsgKind.SKILLS_CONTEXT][1:]
+    assert len(upd) == 1 and "lint" in upd[0].text                               # 只提醒了一次
 
 
 async def test_removed_skill_rebuilds_listing(ws):

@@ -150,10 +150,6 @@ class AgentLoop:
                     yield self._ev(E.NOTICE, level="info", code="skill_rules",
                                    text=f"技能 {rc.skill_name} 装上了规则（到下一条用户消息为止）："
                                         f"{'、'.join(str(r) for r in rc.skill_rules)}")
-            if rc.skills_update:   # 会话开始之后新增、修改的技能：同样追加进历史，不动前缀
-                yield self._append(user_message(rc.skills_update, kind=MsgKind.SKILLS_CONTEXT, digest=rc.skills_update_digest))
-            if rc.memory_update:   # 会话开始之后别处新增、修改的记忆：追加进历史，不动前缀（见 memory/context.py）
-                yield self._append(user_message(rc.memory_update, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_update_digest))
         # 修复/恢复：上一次中断遗留的、尚未得到结果的工具调用（崩溃恢复的关键一步）。
         # 必须先于恢复说明处理：tool 结果要紧跟在它的 assistant 调用之后，中间插入任何 user 消息
         # 都会让 OpenAI 兼容协议拒绝请求，也会让 prepare_history 把真实结果当作孤立结果丢弃。
@@ -324,7 +320,7 @@ class AgentLoop:
     # ================================================================== 阶段实现
     async def _accept_prompt(self, prompt: str) -> AsyncIterator[Event]:
         rc = self.rc
-        extra = None
+        extra = blocked = None
         if rc.hooks.has(HookEvent.USER_PROMPT_SUBMIT):
             out = await self._hook(HookEvent.USER_PROMPT_SUBMIT, HookInput(
                 event=HookEvent.USER_PROMPT_SUBMIT, run_id=rc.run_id, session_id=rc.session_id,
@@ -332,9 +328,20 @@ class AgentLoop:
             for ev in self._hook_notices():
                 yield ev
             if out.decision in ("block", "deny"):
-                self.outcome = Outcome("failed", f"输入被 hook 拦截：{out.reason}", by="hook")
-                return
-            extra = out.additional_context
+                blocked = out.reason
+            else:
+                extra = out.additional_context
+        # 会话开始之后别处新增、修改的技能与记忆：追加进历史、不动前缀（见 skills/context.py、memory/context.py）。
+        # - 排在这条输入前面：人的输入是模型最后看到的那条，否则模型容易只回应提醒；
+        # - 等 hook 放行之后再写：恢复时按“这次运行有没有落盘的条目”判断开始没有，hook 跑着时崩溃不能把输入弄丢；
+        # - 输入被拦下也照样写：准备运行时已经记成“提醒过”，这次不写，以后就不会再提醒
+        if rc.skills_update:
+            yield self._append(user_message(rc.skills_update, kind=MsgKind.SKILLS_CONTEXT, digest=rc.skills_update_digest))
+        if rc.memory_update:
+            yield self._append(user_message(rc.memory_update, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_update_digest))
+        if blocked is not None:
+            self.outcome = Outcome("failed", f"输入被 hook 拦截：{blocked}", by="hook")
+            return
         yield self._append(user_message(prompt, kind=MsgKind.PROMPT))
         if extra:
             rc.remind(extra)
