@@ -47,7 +47,7 @@ READ_ONLY_AGENTS = frozenset({"explore", "plan"})   # Claude Code 内置的只�
 # context: fork 能认的 agent：内置的三个。自定义子代理（.claude/agents/）的工具限制在 flywhl 里不存在，
 # 配了它的技能停用，不能悄悄换成不受限的执行
 KNOWN_AGENTS = READ_ONLY_AGENTS | {"general-purpose"}
-_INVISIBLE = re.compile("[​-‏‪-‮⁠-⁤⁦-⁩﻿\U000e0000-\U000e007f]")
+_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
 
 
 class SkillError(ValueError):
@@ -72,7 +72,7 @@ def etag_of(data: bytes) -> str:
 # ====================================================================== frontmatter
 def split_frontmatter(text: str) -> tuple[str | None, str, int]:
     """(frontmatter 原文, 正文, 正文起始行号)。没有 frontmatter 时第一项是 None。"""
-    text = text.lstrip("﻿").replace("\r\n", "\n")
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
     if not text.startswith("---\n") and text.rstrip() != "---":
         return None, text, 1
     lines = text.split("\n")
