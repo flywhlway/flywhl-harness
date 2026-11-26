@@ -810,7 +810,23 @@ def test_protected_dirs_in_the_workspace_cannot_be_renamed_away_or_created(ws, b
     profile = sandbox.seatbelt_profile(ws, protected=protected, writable=[str(state)])
     assert f'(subpath "{real(home)}")' in profile and f'(subpath "{real(ghost)}")' in profile
     assert f'(require-not (require-any (subpath "{real(state)}")))' in profile
+    assert f'(literal "{real(state)}")' in profile        # 扣出来的只是内容：目录本身删了换成符号链接，下次放行的就是链接指向的地方
     assert "require-all" not in sandbox.seatbelt_profile(ws, protected=protected)   # 没有落在里面的可写目录：规则不变
+
+
+def test_hooks_overlay_comes_after_every_self_bind_of_git(ws, bwrap):
+    """没有 hooks 的仓库盖一层只读 tmpfs。保护位置里有 .git 下的东西时 .git 会再挂到自己身上，
+    这一挂要是排在 tmpfs 后面，就把它盖掉了，沙箱里照样能建 hooks（容器里实测过）。"""
+    real = os.path.realpath
+    (ws / ".git").mkdir()
+    (ws / ".git" / "config").write_text("", encoding="utf-8")
+    git, hooks = real(ws / ".git"), real(ws / ".git" / "hooks")
+    argv = sandbox.bwrap_argv("true", ws, executable=bwrap)
+    triples = list(zip(argv, argv[1:], argv[2:]))
+    binds = [i for i, t in enumerate(triples) if t == ("--bind", git, git)]
+    overlay = triples.index(("--tmpfs", hooks, "--remount-ro"))
+    assert binds and max(binds) < overlay
+    assert triples.index(("--ro-bind", real(ws / ".git" / "config"), real(ws / ".git" / "config"))) > max(binds)
 
 
 def test_scoped_confinement_inherits_readable_dirs():

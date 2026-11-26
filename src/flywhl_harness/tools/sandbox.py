@@ -259,10 +259,12 @@ def seatbelt_profile(workspace: str | Path, *, writable: Iterable[str] | None = 
     frozen += [f"(literal {_str(p)})" for p in sorted({ws, *(str(q) for f in (ws, *read_only) for q in Path(f).parents)})]
     deny = (f"(subpath {_str(os.path.join(ws, '.flywhl'))}) (literal {_str(os.path.join(ws, 'flywhl.toml'))}) "
             f"{' '.join(frozen)}")
-    # 可写目录落在只读位置里（FLYWHL_HOME 在临时目录或工作区里时，hook、插件各自的状态目录）：从只读里扣出来
+    # 可写目录落在只读位置里（hook、插件各自的状态目录，都在 FLYWHL_HOME 下）：里面的内容从只读里扣出来，目录本身不扣。
+    # 目录本身能删能建，就能换成指向技能目录、家目录的符号链接，下一次运行按解析后的路径放行的就是那里
     carve = [p for p in extra if any(_under(p, f) and p != f for f in (os.path.join(ws, ".flywhl"), *read_only))]
     if carve:
-        deny = f"(require-all (require-any {deny}) (require-not (require-any {' '.join(f'(subpath {_str(p)})' for p in carve)})))"
+        deny = (f"(require-all (require-any {deny}) (require-not (require-any {' '.join(f'(subpath {_str(p)})' for p in carve)})))"
+                f" {' '.join(f'(literal {_str(p)})' for p in carve)}")
     lines = [
         "(version 1)",
         "(allow default)",
@@ -530,14 +532,14 @@ def bwrap_argv(command: str | list[str], workspace: str | Path, *, writable: Ite
     for p in binds:
         argv += ["--bind", p, p]
     argv += ["--bind", ws, ws]
+    # .git 挂到自己身上（挂载点改不了名，整个 .git 换掉就绕过了里面的只读）、没有 hooks 时盖的只读 tmpfs，
+    # 都交给 _freeze_in_workspace：上级目录的自绑定必须排在所有只读覆盖前面，后绑的 .git 会把 hooks 的覆盖盖掉
+    dirs = {os.path.realpath(q) for q in protected}
     git = os.path.join(ws, ".git")
-    if os.path.isdir(git) and not os.path.islink(git):   # 挂载点改不了名：整个 .git 换掉就绕过了里面的只读
-        argv += ["--bind", git, git]
-        hooks = os.path.join(git, "hooks")
-        if not os.path.lexists(hooks):   # 不存在的路径没法 ro-bind：盖一层只读的空 tmpfs。bwrap 会在 .git 里留下一个空目录做挂载点
-            argv += ["--tmpfs", hooks, "--remount-ro", hooks]
+    if os.path.isdir(git) and not os.path.islink(git):   # 没有 hooks 也要保护：git init --template= 建出来的仓库就没有它
+        dirs.add(os.path.join(git, "hooks"))
     frozen = [os.path.join(ws, ".flywhl"), os.path.join(ws, "flywhl.toml"), *_read_only(ws, protected)]
-    argv += _freeze_in_workspace(ws, frozen, {os.path.realpath(q) for q in protected})
+    argv += _freeze_in_workspace(ws, frozen, dirs)
     # 可写目录落在只读位置里（FLYWHL_HOME 在工作区里时，hook、插件各自的状态目录）：盖完再挂回可写
     for p in binds:
         if any(_under(p, f) and p != f for f in frozen if _under(f, ws)):

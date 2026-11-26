@@ -803,6 +803,22 @@ async def test_failure_at_launch_says_how_to_go_without_a_sandbox(ws, monkeypatc
             pass
 
 
+async def test_a_state_dir_swapped_for_a_link_is_refused(ws, tmp_path):
+    """状态目录或上一级换成了符号链接：拒绝执行，链接指向的地方什么都不建；处置说明是删掉链接，不是关沙箱。"""
+    target = tmp_path / "skills"
+    target.mkdir()
+    (tmp_path / "s").symlink_to(target)
+    (tmp_path / "p").symlink_to(target)
+    for state in (tmp_path / "s", tmp_path / "p" / "state"):
+        box = Confinement("macos", "deny", state_dir=state)
+        box._wrap = lambda argv, *_: argv
+        with pytest.raises(SandboxUnavailable, match="符号链接") as e:
+            async with box.enter(["x"], ws, {}):
+                pass
+        assert OFF_HINT not in str(e.value)
+    assert list(target.iterdir()) == []
+
+
 async def test_cancelled_verify_command_leaves_nothing_running(ws):
     from flywhl_harness.agent.loop import _run_verify
 
@@ -943,6 +959,27 @@ async def test_flywhl_home_in_the_workspace_stays_read_only_except_state_dirs(ws
     code, out = await in_box(hook, ws, f"touch {hook.state_dir}/ok && echo ok")
     assert code == 0 and (hook.state_dir / "ok").exists(), out
     assert (await in_box(box, ws, "touch elsewhere.txt"))[0] == 0                # 工作区别处照常能写
+
+
+@real_sandbox
+async def test_a_hook_cannot_swap_its_state_dir_for_a_link(ws, tmp_path, monkeypatch):
+    """状态目录按解析后的路径放行：换成指向技能目录的符号链接，下一次运行就能写技能了。
+    沙箱里删不掉、挪不走；从外面换了的，启动时拒绝执行。链接指向的是临时目录里的哨兵位置。"""
+    from flywhl_harness.tools.fs import sandbox_protected
+
+    home = tmp_path / "fh"
+    target = home / "skills"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("FLYWHL_HOME", str(home))
+    hook = Confinement(LEVEL, "deny", protected=sandbox_protected(str(ws / ".flywhl"))).scoped("hook", "t")
+    state = hook.state_dir
+    _, out = await in_box(hook, ws, f"touch {state}/ok; rmdir {state}; mv {state} moved; rm -rf {state}; ln -s {target} {state}")
+    assert state.is_dir() and not state.is_symlink() and not (ws / "moved").exists(), out
+    shutil.rmtree(state)
+    state.symlink_to(target)
+    with pytest.raises(SandboxUnavailable, match="符号链接"):
+        await in_box(hook, ws, f"touch {state}/x")
+    assert list(target.iterdir()) == []
 
 
 @real_sandbox

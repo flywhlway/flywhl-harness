@@ -172,10 +172,21 @@ class Confinement:
     def _scope_env(self) -> dict[str, str]:
         if self.state_dir is None:
             return {}
+        # 沙箱按解析后的路径放行这个目录。上一次运行里把它（或上一级）换成符号链接，下一次放行的就是链接指向的地方，
+        # 比如家目录、FLYWHL_HOME 里的技能目录：建之前、建之后各查一次，是链接就拒绝执行
+        self._refuse_linked_state()
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._refuse_linked_state()
         cache = self.state_dir / "cache"
         return {"FLYWHL_STATE_DIR": str(self.state_dir), "XDG_CACHE_HOME": str(cache),
                 "npm_config_cache": str(cache / "npm"), "UV_CACHE_DIR": str(cache / "uv")}
+
+    def _refuse_linked_state(self) -> None:
+        assert self.state_dir is not None
+        for p in (self.state_dir, self.state_dir.parent):
+            if p.is_symlink():
+                raise SandboxUnavailable(f"沙箱的状态目录 {p} 被换成了符号链接，已拒绝执行。"
+                                         "这通常是沙箱里运行的程序换的：确认后删掉这个链接，下次运行会重新建一个空目录")
 
     def _wrap(self, argv: list[str], workspace: str | Path, proxy: EgressProxy | None, chdir: str | None) -> list[str]:
         extra: Iterable[str] = [str(self.state_dir)] if self.state_dir else []
@@ -208,6 +219,8 @@ class Confinement:
                     await stack.enter_async_context(_git_redirect_watch(workspace))
                 proxy = await self._start_proxy(stack) if self.network == "allowlist" else None
                 wrapped = await asyncio.to_thread(self._wrap, argv, workspace, proxy, chdir)   # 大工作区要遍历一阵
+            except SandboxUnavailable:   # 自带处置说明，不是「关掉沙箱」能解决的
+                raise
             except (RuntimeError, OSError) as e:   # OSError：TMPDIR 太长，放不下 Unix 套接字的路径；状态目录建不出来
                 raise SandboxUnavailable(f"{e}。{OFF_HINT}") from None
             yield Launch(wrapped, {**env, **proxy.env(EGRESS_PORT if self.level == "linux" else None)} if proxy else env, proxy)
