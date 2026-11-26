@@ -422,6 +422,10 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
 .dialog-body { padding: var(--sp-4) var(--sp-5) 0; display: grid; gap: var(--sp-3); }
 .dialog-foot { padding: var(--sp-5); display: flex; justify-content: flex-end; gap: var(--sp-2); }
 .dialog.wide { width: min(640px, 100%); }
+/* 正文比窗口高时（比如长表单）：标题和按钮固定，正文区滚动，保存按钮不会被挤出窗口。命令面板有自己的布局 */
+.dialog:not(.palette) { display: flex; flex-direction: column; max-height: calc(100dvh - 12vh - var(--sp-4)); }
+.dialog:not(.palette) > .dialog-head, .dialog:not(.palette) > .dialog-foot { flex: none; }
+.dialog:not(.palette) > .dialog-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-bottom: 4px; }
 .dialog-head .ic.success { background: var(--success-soft); color: var(--success); }
 
 /* 回放报告 */
@@ -961,6 +965,26 @@ pre.diff .hunk { color: var(--info); background: var(--info-soft); }
 .switch[aria-checked="true"] span { transform: translateX(16px); }
 .switch:disabled { opacity: .5; }
 .switch:focus-visible { border-radius: 999px; }
+
+/* ---------------------------------------------------------------- 记忆页 */
+.mem-toolbar { margin-bottom: var(--sp-3); }
+.mem-toolbar .search-input .input { width: 260px; max-width: 100%; }
+.mem-list { gap: 2px; }
+.mem-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 8px; border-radius: var(--r-md); }
+.mem-row + .mem-row { border-top: 1px solid var(--border); }
+.mem-row:hover { background: var(--surface-2); }
+.mem-main { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.mem-name { font-size: var(--fs-sm); font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.mem-desc { font-size: var(--fs-sm); color: var(--text-2); line-height: 1.55; overflow-wrap: anywhere; }
+.mem-acts { flex: none; display: flex; gap: 4px; align-items: center; }
+.mem-form { display: grid; gap: var(--sp-3); }
+.mem-form .textarea { width: 100%; min-height: 180px; }
+.row-end { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: var(--sp-2); }
+.row-end .muted { font-size: var(--fs-xs); margin-right: auto; }
+.row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: var(--fs-xs); }
+.btn.danger-text { color: var(--danger); }
+.empty-state.compact { padding: var(--sp-6) var(--sp-4); }
+#mem-ins .textarea { width: 100%; }
 
 /* ===================================================================== 响应式 */
 /* ===================================================================== 工作台（文件树、编辑区、预览、面板）

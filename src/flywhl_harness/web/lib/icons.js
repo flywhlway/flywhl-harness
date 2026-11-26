@@ -80,6 +80,7 @@ const P = {
   sliders: '<path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/>',
   key: '<circle cx="8" cy="15.5" r="4"/><path d="m11 12.5 9-9M16.5 7l2.5 2.5M14 9.5l2 2"/>',
   coins: '<circle cx="9" cy="9" r="5.5"/><path d="M18.1 10.4a5.5 5.5 0 1 1-7.7 7.7"/><path d="M9 7v4M7.5 9h3"/>',
+  memory: '<path d="M6 3.5h10.5a1.5 1.5 0 0 1 1.5 1.5v15.5l-6-3.6-6 3.6V5a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M9 8.5h6M9 12h4"/>',
 };
 
 export function icon(name, cls = "") {
