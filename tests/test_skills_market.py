@@ -136,6 +136,16 @@ async def test_local_dir_market_is_referenced_in_place(tmp_path):
     assert (await mk.install("mine", "tool"))["id"] == "tool@mine"
 
 
+async def test_manifest_name_must_match_the_marketplace_entry(tmp_path):
+    """条目 other 指向的插件清单写的是 tool：装出来会是 tool@team，冒用另一个条目的身份，之后真正的 tool 也装不上。"""
+    repo = market_repo(tmp_path, plugins=[{"name": "tool", "source": "./plugins/tool"}, {"name": "other", "source": "./plugins/tool"}])
+    await mk.add(str(repo))
+    with pytest.raises(PluginError, match="名字对不上"):
+        await mk.install("team", "other")
+    assert (await mk.install("team", "tool"))["id"] == "tool@team"
+    assert not any(p.name.startswith(".staging-") for p in (pl.cache_dir()).iterdir())   # 拒绝时临时副本也删了
+
+
 @pytest.mark.parametrize("source, msg", [
     ("../outside", "./ 开头"), ("./../../etc", "出了市场目录"),
     ({"source": "url", "url": "file:///etc"}, "https"), ({"source": "npm", "package": "x"}, "不支持"),

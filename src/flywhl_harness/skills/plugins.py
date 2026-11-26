@@ -520,6 +520,9 @@ def stage(src: Path, *, alias: str, entry: dict[str, Any] | None = None) -> Stag
         if entry is not None and (entry.get("strict") is False or not (tmp / ".claude-plugin" / "plugin.json").exists()):
             synthesize_manifest(tmp, entry)
         man = read_manifest(tmp, fallback_name=(entry or {}).get("name") or src.name)
+        if entry is not None and man.name != entry.get("name"):
+            # id 是 清单名@别名：条目名是用户点名要装的那个，清单不能借它冒用同一市场里别的条目（保留名的市场尤其要紧）
+            raise PluginError(f"插件清单里的名字是 {man.name}，市场条目是 {entry.get('name')}：名字对不上的不装")
         final_entries = scan_tree(tmp)
         dg = digest_of(final_entries)
         final = cache / alias / man.name / f"{man.version}-{dg[:12]}"
