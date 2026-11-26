@@ -38,7 +38,8 @@ from ..skills.tool import support_files
 
 READONLY_TEXT = "控制台没有访问令牌（--no-token）：技能与插件只能查看"
 SAFE_TEXT = ("控制台对外监听且没有开集成终端：安装、启用、更新插件，添加市场和编辑用户技能不能在这里做"
-             "（插件的 hook 与 MCP、技能的预授权都等于在本机执行命令）。停用和卸载照样可以")
+             "（插件的 hook 与 MCP、技能的预授权都等于在本机执行命令）。停用和卸载照样可以，"
+             "带 hook 的插件除外：停用它就是拆掉它的 hook（可能是守卫），与删除配置里的 hook 一样算放宽")
 
 _OPS = asyncio.Lock()     # 插件与市场的写操作：两个标签页同时装同一个市场，不能交错着写目录
 
@@ -200,10 +201,12 @@ def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full
     @r.get("/plugins")
     async def plugins(h: Harness = Depends(dep)) -> dict[str, Any]:
         records = await _thread(pl.Registry().load)
+        guarding = set(await _thread(pl.guards))
         box = h.confinement
         return {"enabled": h.config.skills.plugins, "network": list(h.config.skills.plugin_network),
                 "sandbox": {"level": box.level, "network": box.network, "problem": box.problem},
-                "items": [{"id": pid, **rec} for pid, rec in sorted(records.items())], "problems": problems(h),
+                "items": [{"id": pid, **rec, "guards": pid in guarding} for pid, rec in sorted(records.items())],
+                "problems": problems(h),
                 "policy": policy}
 
     @r.get("/plugins/{plugin}/review")
@@ -232,7 +235,7 @@ def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full
 
     @r.post("/plugins/{plugin}/disable")
     async def disable(plugin: str) -> dict[str, Any]:
-        writable(loosen=False)
+        writable(loosen=bool(await _thread(pl.guards, plugin)))   # 带 hook 的插件：停用就是拆掉它的 hook，与删 hook 一样算放宽
         async with _OPS:
             return await _thread(pl.disable, plugin)
 
@@ -244,7 +247,7 @@ def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full
 
     @r.delete("/plugins/{plugin}")
     async def uninstall(plugin: str, keep_data: bool = False) -> dict[str, Any]:
-        writable(loosen=False)
+        writable(loosen=bool(await _thread(pl.guards, plugin)))
         async with _OPS:
             return await _thread(pl.uninstall, plugin, keep_data=keep_data)
 

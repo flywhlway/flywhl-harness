@@ -33,6 +33,9 @@ export function mountSkills(root, app) {
 
   const writable = () => skills && skills.policy !== "readonly";
   const loosenOk = () => skills && skills.policy === "full";
+  // 启用着、带 hook 的插件：停用、卸载就是拆掉它的 hook（可能是守卫），和删配置里的 hook 一样算放宽
+  const unhook = (p) => (p.guards ? loosenOk() : writable()) ? ""
+    : `disabled${p.guards && writable() ? ' title="它带 hook：停用、卸载算放宽，要在本机或 full 策略下做"' : ""}`;
 
   function shell() {
     inner.innerHTML = `<div class="tabs skl-tabs" role="tablist" aria-label="技能页">
@@ -251,9 +254,9 @@ export function mountSkills(root, app) {
     return `<li class="mem-row" data-id="${esc(p.id)}"><div class="mem-main"><div class="row1"><span class="mem-name mono">${esc(p.id)}</span>
         <span class="muted">${esc(p.version || "")}</span>${state}${pending}</div><div class="mem-desc">${esc(src)}</div></div>
       <div class="mem-acts"><button class="btn sm ${!p.enabled || p.pending ? "primary" : ""}" type="button" data-act="review">${icon("shieldCheck", "sm")}${!p.enabled || p.pending ? "确认并启用" : "确认页"}</button>
-        ${p.enabled ? `<button class="btn ghost sm" type="button" data-act="disable" ${writable() ? "" : "disabled"}>停用</button>` : ""}
+        ${p.enabled ? `<button class="btn ghost sm" type="button" data-act="disable" ${unhook(p)}>停用</button>` : ""}
         <button class="btn ghost sm" type="button" data-act="update" ${loosenOk() ? "" : "disabled"}>更新</button>
-        <button class="btn ghost icon sm" type="button" data-act="remove" ${writable() ? "" : "disabled"} aria-label="卸载 ${esc(p.id)}">${icon("archive", "sm")}</button></div></li>`;
+        <button class="btn ghost icon sm" type="button" data-act="remove" ${unhook(p)} aria-label="卸载 ${esc(p.id)}">${icon("archive", "sm")}</button></div></li>`;
   }
 
   async function install() {

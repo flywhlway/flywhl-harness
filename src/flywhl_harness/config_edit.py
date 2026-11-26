@@ -505,6 +505,11 @@ def loosened(a: HarnessConfig, b: HarnessConfig) -> list[str]:
     # ---- 插件：确认过的插件的 hook 与 MCP 服务器在本机执行代码 ----
     if b.skills.plugins and not a.skills.plugins:
         out.append("启用插件：已确认的插件的 hook 与 MCP 服务器会运行")
+    if a.skills.plugins and not b.skills.plugins:
+        from .skills.plugins import guards   # 延迟导入：插件模块依赖 config
+
+        if g := guards():   # 与“删除 hook”一致：插件的 hook 可能是守卫
+            out.append(f"关掉插件：这些插件的 hook 不再运行：{'、'.join(g)}")
     out += [f"允许插件联网：{n}" for n in b.skills.plugin_network if n not in a.skills.plugin_network]
     return ["".join(c if c.isprintable() else repr(c)[1:-1] for c in s) for s in out]
 

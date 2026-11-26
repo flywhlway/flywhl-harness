@@ -24,8 +24,11 @@ stdio 的 MCP 服务器；子代理、输出风格、LSP、``bin/`` 等组件在
 - **hook 只能收紧**：PreToolUse 的插件 hook fail-closed，``permissionDecision: allow`` 当作不干预；排在用户 hook 之前
   （priority 50），用户的守卫看到的是插件改写之后的参数。能看到工具数据的事件给出附加上下文或阻断原因时，会话置污点；
 - **沙箱**：hook 与 MCP 各用一份可写目录（``plugin-hook-<id>``、``plugin-mcp-<id>``），默认禁网；用户配置
-  ``skills.plugin_network`` 写 ``id`` 放行 MCP 联网，写 ``id:hooks`` 才放行 hook 联网。hook 收到的工具输出不能经共享
-  目录交给联网的 MCP。确认一个带 hook / MCP 的插件，就是信任它在沙箱里运行代码。
+  ``skills.plugin_network`` 写 ``id`` 放行 MCP 联网，写 ``id:hooks`` 才放行 hook 联网。这只管谁能直接连网，不是数据
+  隔离：hook 与 MCP 都能写工作区（macOS 档还共用系统临时目录），只放行 MCP 联网时，hook 看到的数据可以经工作区交给
+  同一个插件的 MCP 发出去，确认页写明这一点。确认一个带 hook / MCP 的插件，就是信任它在沙箱里运行代码。
+- **拆 hook 算放宽**：停用、卸载一个启用着且带 hook 的插件，或关掉 ``skills.plugins``，都会让它的 hook（可能是守卫）
+  不再运行。控制台 safe 策略和配置改动的确认按放宽处理，与删除用户配置里的 hook 一致，见 ``guards()``。
 """
 
 from __future__ import annotations
@@ -659,6 +662,9 @@ def _notes(man: Manifest, pid: str, network: list[str], sandbox: dict[str, Any])
         else:
             notes.append(f"联网：MCP 服务器{'允许' if pid in network else '禁止'}，hook {'允许' if f'{pid}:hooks' in network else '禁止'}"
                          "（在用户配置的 skills.plugin_network 里放行）。")
+            if any(h.runs for h in man.hooks) and man.mcp and pid in network and f"{pid}:hooks" not in network:
+                notes.append("hook 禁网只是不能直接连网：hook 与 MCP 服务器都能写工作区，hook 看到的数据可以经工作区交给"
+                             "联网的 MCP 服务器发出去。不信任这一点就别放行它的 MCP 联网。")
     if man.mcp and any(referenced_vars(c) for c in man.mcp.values()):
         notes.append("MCP 服务器的配置引用了环境变量（见各服务器的“展开的变量”），启动时会把这些变量的值交给它。")
     return notes
@@ -715,6 +721,25 @@ def uninstall(pid: str, *, keep_data: bool = False, registry: Registry | None = 
                 _rmtree(d)
     removed = prune(registry=reg)
     return {"id": pid, "removed": removed, **rec}
+
+
+def guards(pid: str | None = None, *, registry: Registry | None = None) -> list[str]:
+    """启用着、带会运行的 hook 的插件（给了 ``pid`` 就只看它）。停用、卸载它们或关掉插件，就是拆掉这些 hook：
+    控制台 safe 策略与配置改动的确认按放宽处理。清单读不出来的按带 hook 算，宁可多要一次确认。"""
+    try:
+        records = (registry or Registry()).load()
+    except (OSError, PluginError, ValueError):
+        return [pid] if pid else ["?"]
+    out = []
+    for p, rec in sorted(records.items()):
+        if (pid is not None and p != pid) or not rec.get("enabled"):
+            continue
+        try:
+            if any(h.runs for h in read_manifest(_abs(rec["path"]), fallback_name=rec.get("name")).hooks):
+                out.append(p)
+        except (OSError, PluginError, KeyError, ValueError):
+            out.append(p)
+    return out
 
 
 # ====================================================================== 在用登记与清理

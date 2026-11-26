@@ -343,6 +343,27 @@ def test_hook_sandbox_denies_network_unless_allowed(src):
         host.release()
 
 
+def test_guards_and_turning_plugins_off_counts_as_loosening(src):
+    from flywhl_harness.config import HarnessConfig
+    from flywhl_harness.config_edit import loosened
+
+    hooked = install_enabled(make_plugin(src, "hooked", hooks=guard_hooks("PreToolUse")))
+    plain = install_enabled(make_plugin(src, "plain"))
+    assert pl.guards() == [hooked] and pl.guards(plain) == [] and pl.guards(hooked) == [hooked]
+    on, off = HarnessConfig(), HarnessConfig()
+    on.skills.plugins, off.skills.plugins = True, False
+    assert any("关掉插件" in x and hooked in x for x in loosened(on, off))
+    pl.disable(hooked)
+    assert pl.guards() == [] and not any("关掉插件" in x for x in loosened(on, off))
+
+
+def test_review_says_hook_data_can_reach_a_networked_mcp(src):
+    pid = pl.install(make_plugin(src, hooks=guard_hooks("PreToolUse"), mcp={"s": {"command": "python3", "args": ["s.py"]}}))["id"]
+    notes = lambda net: " ".join(pl.review(pid, network=net, sandbox={"level": "linux"})["notes"])   # noqa: E731
+    assert "经工作区交给联网的 MCP" in notes([pid])
+    assert "经工作区交给联网的 MCP" not in notes([]) and "经工作区交给联网的 MCP" not in notes([pid, f"{pid}:hooks"])
+
+
 # ====================================================================== 运行时：MCP
 async def test_plugin_mcp_server_starts_and_stops_with_disable(ws, src):
     server = ROOT / "examples" / "mcp_echo_server.py"

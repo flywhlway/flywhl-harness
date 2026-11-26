@@ -206,6 +206,27 @@ async def test_safe_policy_blocks_loosening_but_allows_disable(tmp_path):
         assert (await c.delete(f"/api/plugins/{pid}")).status_code == 200
 
 
+async def test_safe_policy_cannot_take_down_a_plugins_hooks(tmp_path):
+    """带 hook 的插件：停用、卸载就是拆掉它的 hook（可能是 PreToolUse 守卫），和删除配置里的 hook 一样算放宽。"""
+    from flywhl_harness.skills import plugins as pl
+
+    _, app = _app(tmp_path, policy="safe")
+    src = _plugin(tmp_path, "guard")
+    (src / "hooks").mkdir()
+    (src / "hooks" / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}]}}), encoding="utf-8")
+    pid = pl.install(src)["id"]
+    pl.enable(pid, pl.review(pid)["digest"])
+    async with _client(app) as c:
+        assert [p["guards"] for p in (await c.get("/api/plugins")).json()["items"]] == [True]
+        for resp in (await c.post(f"/api/plugins/{pid}/disable"), await c.delete(f"/api/plugins/{pid}")):
+            assert resp.status_code == 403, resp.text
+        assert pl.Registry().load()[pid]["enabled"]
+    pl.disable(pid)                                  # 停用之后 hook 本来就不运行，卸载不再算放宽
+    async with _client(app) as c:
+        assert (await c.delete(f"/api/plugins/{pid}")).status_code == 200
+
+
 async def test_project_prefix_sees_its_own_project_skills(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
