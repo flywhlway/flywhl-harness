@@ -1129,5 +1129,13 @@ def files_for(h: Harness) -> FileService:
     return svc
 
 
-__all__ = ["FileError", "FileService", "HumanSnapshots", "add_listener", "remove_listener", "files_for", "norm_rel",
-           "natural_key", "etag_of", "sensitivity_fast", "zip_stream"]
+def carry_service(old: Harness, new: Harness) -> None:
+    """配置热更新时把文件服务交给新的 Harness：最近的人工编辑记录、忽略规则缓存、回收站清理时间都还在。
+    前提是工作区实例也一并交接了（同一个影子仓库的锁）。"""
+    svc = _SERVICES.get(old)
+    if svc is not None and new not in _SERVICES:
+        _SERVICES[new] = svc
+
+
+__all__ = ["FileError", "FileService", "HumanSnapshots", "add_listener", "carry_service", "remove_listener", "files_for",
+           "norm_rel", "natural_key", "etag_of", "sensitivity_fast", "zip_stream"]

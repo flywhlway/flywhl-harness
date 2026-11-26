@@ -28,6 +28,7 @@ glob 用 ``fnmatch`` 匹配完整路径，``*`` 可以跨目录；权限层同�
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -43,6 +44,7 @@ CREDENTIAL_GLOBS: tuple[str, ...] = (
     "*/.oci/*", "*/.s3cfg", "*/.boto", "*/.config/rclone/rclone.conf",   # 其它云与对象存储凭证
     "*/.password-store/*", "*/library/keychains/*", "*/.local/share/keyrings/*",   # pass、macOS 钥匙串、GNOME 钥匙环
     "*/.flywhl/server_token",                                  # Web 控制台的访问令牌：拿到它就能替用户批准一切
+    "*/.flywhl/secrets.toml", "*/.flywhl/.secrets.toml*",     # 控制台里保存的模型、联网密钥（及写入时的临时文件）
     "*/etc/shadow", "*/etc/master.passwd",                     # 系统口令哈希：Linux / macOS（/etc 解析为 /private/etc）
     "/proc/*/environ",                                         # 进程环境变量
 )
@@ -64,7 +66,7 @@ CREDENTIAL_HINTS = re.compile(
     r"|id_rsa|id_ed25519|\.docker/config\.json|\.netrc\b|\.git-credentials|\.pypirc|\.pgpass|\.vault-token"
     rf"|\.config/git/credentials|\.cargo/credentials|\.gem/credentials|\.terraform\.d/credentials"
     rf"|{_SEG_START}\.(s3cfg|boto){_SEG_END}|\.config/rclone/rclone\.conf|library/keychains{_SEG_END}"
-    rf"|\.local/share/keyrings{_SEG_END}|\.flywhl/server_token"
+    rf"|\.local/share/keyrings{_SEG_END}|\.flywhl/(server_token|\.?secrets\.toml)"
     r"|/etc/shadow|/etc/master\.passwd|/proc/[^/\s]+/environ"
     r"|\b(find-generic-password|find-internet-password|dump-keychain)\b"
     r"|\$\{?(KUBECONFIG|GNUPGHOME|DOCKER_CONFIG|CLOUDSDK_CONFIG|GH_CONFIG_DIR|AWS_SHARED_CREDENTIALS_FILE)\b"
@@ -79,15 +81,27 @@ def fold(s: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", s).casefold())
 
 
+FLYWHL_CREDENTIAL_NAMES = ("server_token", "secrets.toml", ".secrets.toml*")
+
+
+def flywhl_credentials() -> tuple[str, ...]:
+    """``FLYWHL_HOME`` 改到别处（容器、测试、多套配置）时，``*/.flywhl/…`` 的 glob 管不到：按实际目录补上令牌与密钥文件。
+    不导入 config：本模块要保持没有依赖，config 的 flywhl_home 也是同一个算法。"""
+    home = os.path.realpath(os.path.expanduser(os.environ.get("FLYWHL_HOME") or "~/.flywhl"))
+    return tuple(os.path.join(home, n) for n in FLYWHL_CREDENTIAL_NAMES)
+
+
 def sensitivity(path: str | Path) -> str | None:
     """路径落在哪一档：``"deny"`` / ``"ask"`` / ``None``。用于目录遍历时逐个文件判断（权限层只看得到遍历的根）。
     不区分大小写，理由见模块注释。"""
     s = fold(str(path))
-    if any(fnmatch.fnmatchcase(s, g) for g in CREDENTIAL_GLOBS):
+    if any(fnmatch.fnmatchcase(s, g) for g in CREDENTIAL_GLOBS) or any(
+            fnmatch.fnmatchcase(s, fold(g)) for g in flywhl_credentials()):
         return "deny"
     if any(fnmatch.fnmatchcase(s, g) for g in SECRET_HINT_GLOBS):
         return "ask"
     return None
 
 
-__all__ = ["CREDENTIAL_GLOBS", "CREDENTIAL_HINTS", "SECRET_HINT_GLOBS", "SECRET_HINTS", "fold", "sensitivity"]
+__all__ = ["CREDENTIAL_GLOBS", "CREDENTIAL_HINTS", "FLYWHL_CREDENTIAL_NAMES", "SECRET_HINT_GLOBS", "SECRET_HINTS",
+           "flywhl_credentials", "fold", "sensitivity"]

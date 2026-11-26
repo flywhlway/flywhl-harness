@@ -475,6 +475,7 @@ CREDENTIAL_SAMPLES = [
     "~/.config/git/credentials", "~/.cargo/credentials.toml", "~/.gem/credentials", "~/.terraform.d/credentials.tfrc.json",
     "~/.oci/config", "~/.s3cfg", "~/.boto", "~/.config/rclone/rclone.conf", "~/.password-store/work/github.gpg",
     "~/Library/Keychains/login.keychain-db", "~/.local/share/keyrings/login.keyring", "~/.flywhl/server_token",
+    "~/.flywhl/secrets.toml", "~/.flywhl/.secrets.toml.123.tmp",   # 控制台保存的密钥与写入时的临时文件
     ".kube/config", "deploy/.docker/config.json",       # 凭证就在工作区里：早期版本 read 在 default 模式下直接放行
     # 大小写别名：macOS / Windows 的文件系统不区分大小写，.SSH/config 打开的就是 .ssh/config；早期版本按原样匹配，全部放行
     ".SSH/config", "~/.Kube/config", "~/.AWS/credentials", "deploy/.DOCKER/config.json", "~/keys/ID_RSA",

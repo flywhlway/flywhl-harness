@@ -60,7 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from ..policy.sensitive import CREDENTIAL_GLOBS
+from ..policy.sensitive import CREDENTIAL_GLOBS, flywhl_credentials
 
 log = logging.getLogger(__name__)
 
@@ -219,12 +219,12 @@ def _glob_regex(glob: str) -> str:
             return ".*"
         if c.isalpha():
             return f"[{c.lower()}{c.upper()}]"
-        return "\\" + c if c in ".^$+?()[]{}|\\" else c
+        return "\\" + c if c in ".^$+?()[]{}|\\\"" else c
     return f'(regex #"^{"".join(one(c) for c in glob)}$")'
 
 
 def _credential_filters(env: dict[str, str]) -> list[str]:
-    out = [_glob_regex(g) for g in CREDENTIAL_GLOBS]
+    out = [_glob_regex(g) for g in (*CREDENTIAL_GLOBS, *flywhl_credentials())]
     for name in _CREDENTIAL_ENV_FILES:
         out += [f"(literal {_str(os.path.realpath(p))})" for p in env.get(name, "").split(os.pathsep) if p]
     for name in _CREDENTIAL_ENV_DIRS:
@@ -431,6 +431,7 @@ def _credential_paths(workspace: str, env: dict[str, str]) -> list[str]:
             found |= {p for base in homes for p in glob.glob(os.path.join(glob.escape(base), rel))}
         elif "*" not in g and os.path.exists(g):
             found.add(g)
+    found |= {p for g in flywhl_credentials() for p in glob.glob(g)}   # FLYWHL_HOME 不在家目录的 .flywhl 时
     for name in _CREDENTIAL_ENV_FILES:
         found |= {p for p in env.get(name, "").split(os.pathsep) if p and os.path.exists(p)}
     found |= {env[n] for n in _CREDENTIAL_ENV_DIRS if env.get(n) and os.path.exists(env[n])}

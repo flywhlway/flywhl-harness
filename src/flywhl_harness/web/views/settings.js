@@ -20,7 +20,7 @@ function posture(s) {
   const bound = new Set([...s.hooks, ...s.mcp].flatMap((x) => x.files || [])).size;
   return [
     { tone: ac.token ? "ok" : "warn", icon: "lock", label: "访问令牌", value: ac.token ? "已启用" : "已关闭",
-      why: ac.token ? "页面与 API 都要求令牌；令牌保存在 ~/.flywhl/server_token（仅属主可读）" : "以 --no-token 启动：本机任何程序都能在这里批准命令、切换权限" },
+      why: ac.token ? `页面与 API 都要求令牌；令牌保存在 ${ac.token_path || "~/.flywhl/server_token"}（仅属主可读）` : "以 --no-token 启动：本机任何程序都能在这里批准命令、切换权限" },
     { tone: "ok", icon: "globe", label: "Host 校验", value: ac.hosts.join(" · "), why: "其他主机名一律拒绝，挡住 DNS 重绑定" },
     { tone: P.mode === "bypass" ? "bad" : "ok", icon: mode.icon, label: "默认权限模式", value: mode.label, why: mode.desc },
     { tone: P.on_ask === "allow" ? "bad" : "ok", icon: "user", label: "无人值守时",

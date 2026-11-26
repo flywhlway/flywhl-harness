@@ -45,9 +45,12 @@ class ProviderProfile:
     reports_cost: bool = False           # usage 里直接带实际费用（OpenRouter），比按价格表估算准确
 
     def api_key(self, env_name: str | None = None) -> str | None:
+        """环境变量优先，其次是控制台里保存的密钥（``keystore``，不进 ``os.environ``）。"""
+        from ..keystore import lookup   # 延迟导入：keystore 依赖 config，config 又延迟依赖本模块
+
         for k in ((env_name,) if env_name else self.key_env):
-            if k and os.environ.get(k):
-                return os.environ[k]
+            if k and (v := lookup(k)):
+                return v
         return None
 
     def resolved_base_url(self) -> str | None:

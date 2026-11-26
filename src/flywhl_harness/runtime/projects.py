@@ -12,8 +12,17 @@
 - **嵌套项目**：项目可以嵌套，外层项目的 Agent 却不能改写内层项目的会话库。已登记项目的数据目录落在别的项目工作区里时，
   加进外层项目的只读清单（bash 沙箱与文件工具的人工门共用这份清单）。
 
-默认项目（``flywhl serve -w`` 指定的目录）的 Harness 由调用方创建、由应用的 lifespan 管理生命周期，池只引用它：
-它的配置从启动目录查找，与以前一样。
+默认项目（``flywhl serve -w`` 指定的目录）的 Harness 由调用方创建，配置从启动目录查找，与以前一样。
+池负责它的恢复循环（``start_default``）；给了 ``default_loader`` 时它也能像别的项目一样重建。
+
+**配置热更新**（``apply`` / ``apply_all``）：用磁盘上现在的配置重建项目的 Harness，不在原对象上逐项替换。
+
+- 空闲的项目马上重建：新的 ``start()`` 成功后再看一次是否空闲，在同一个事件循环片段里替换，再关掉旧的；
+- 有运行的项目记成“待应用”，每秒看一次，空闲了再重建。正在跑的运行用的是开跑时的配置；
+- 重建失败（MCP 起不来、与项目配置冲突、数据目录变了）保留旧的，记下原因；
+- 被替换的 Harness 标记退役（``Harness.retired``），拿着旧引用的请求不能在它上面起运行；
+- 生效的配置与密钥都没变时不重建；
+- 每 2 秒看一次用户配置和密钥文件，被外部修改时走同样的流程。
 """
 
 from __future__ import annotations
@@ -30,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import HarnessConfig, TrustRequest, flywhl_home, is_workspace_trusted
+from ..keystore import secrets_path
 from ..policy.permissions import auto_approve_rule
 from ..policy.sensitive import sensitivity
 from .manager import Harness
@@ -275,6 +285,23 @@ class ServeOverrides:
         """在 ``HarnessConfig.load`` 里作为显式参数生效的部分。"""
         return {"provider": self.provider, "model": self.model}
 
+    def keys(self) -> set[str]:
+        """被命令行改写的配置项（点分路径）：控制台把它们的来源标成“命令行”。"""
+        out = {k for k, v in self.load_kwargs().items() if v}
+        if self.mode:
+            out.add("permissions.mode")
+        if self.yes or self.approve:
+            out.add("permissions.on_ask")
+        if self.sandbox:
+            out.add("permissions.sandbox")
+        if self.net_allow:
+            out |= {"permissions.network_allow", "permissions.sandbox_network"}
+        if self.network:
+            out.add("permissions.sandbox_network")
+        if self.approve:
+            out.add("permissions.auto_approve")
+        return out
+
     def apply(self, cfg: HarnessConfig) -> HarnessConfig:
         """加载之后改写权限相关的设置。参数互相矛盾时抛 ``ValueError``（CLI 转成退出，池转成“打不开”）。"""
         pc = cfg.permissions
@@ -353,6 +380,47 @@ def _hidden_dir(p: Path) -> bool:
 
 
 # ====================================================================== Harness 池
+RETIRED = "配置刚刚更新，这次请求落在了更新前的设置上：请重试一次"
+APPLY_POLL = 1.0       # 待应用的项目多久看一次是否空闲
+WATCH_INTERVAL = 2.0   # 多久看一次用户配置、密钥文件有没有被外部修改
+
+Loader = Callable[..., "tuple[HarnessConfig, TrustRequest | None]"]
+
+
+@dataclass
+class ApplyState:
+    """一个已打开项目的配置应用状态：applied（与磁盘一致）| pending（等运行结束）| applying | failed。"""
+
+    state: str = "applied"
+    error: str = ""
+    at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def config_signature(cfg: HarnessConfig) -> str:
+    """生效配置加上密钥文件的摘要：都没变就不用重建（密钥变了配置不变，provider 仍要换新的）。"""
+    try:
+        secrets = hashlib.sha256(secrets_path().read_bytes()).hexdigest()
+    except OSError:
+        secrets = ""
+    body = json.dumps(asdict(cfg), ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(f"{body}\0{secrets}".encode()).hexdigest()
+
+
+def _carry(old: Harness, new: Harness) -> None:
+    """替换时带过去的进程内状态：工作区实例（影子仓库的锁）、控制台的文件服务、审批疲劳计数。"""
+    if old.workspace_root != new.workspace_root or old.data_dir != new.data_dir:
+        return
+    if old.config.snapshots == new.config.snapshots:
+        new._workspaces = old._workspaces
+        from .files import carry_service
+
+        carry_service(old, new)
+    new.approvals.fatigue = old.approvals.fatigue
+
+
 @dataclass
 class _Open:
     project: Project
@@ -370,7 +438,8 @@ class HarnessPool:
 
     def __init__(self, default: Harness, registry: ProjectRegistry | None = None, *,
                  overrides: ServeOverrides | None = None, factory: Callable[[HarnessConfig], Harness] | None = None,
-                 max_open: int = MAX_OPEN, auto_recover: bool = True, default_config_trust: TrustRequest | None = None):
+                 max_open: int = MAX_OPEN, auto_recover: bool = True, default_config_trust: TrustRequest | None = None,
+                 default_loader: Loader | None = None):
         self.registry = registry or ProjectRegistry()
         self.default = default
         self.default_id = project_id(default.workspace_root)
@@ -379,8 +448,18 @@ class HarnessPool:
         self.max_open = max(1, max_open)
         self.auto_recover = auto_recover
         self.default_config_trust = default_config_trust
+        # 默认项目的配置加载函数：``loader(user_data=None, trace=None) -> (配置, 等待信任的请求)``，与启动时同一套参数、
+        # 不弹交互确认。没有它时默认项目不能热更新（改了配置要重启）
+        self.default_loader = default_loader
         self._open: dict[str, _Open] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._default_loop: asyncio.Task | None = None
+        self._default_recover = False
+        default.config_sig = config_signature(default.config)
+        self._apply: dict[str, ApplyState] = {}
+        self._applier: asyncio.Task | None = None
+        self._watcher: asyncio.Task | None = None
+        self._stamp = self._config_stamp()
         # 项目事件（open / close / trust / trust-config）的订阅者：控制台的变更推送把它们转给页面
         self.listeners: list[Callable[[str, str], None]] = []
         # 项目里还活着的终端数：开了集成终端时由 create_app 换成终端管理器的计数方法（这里只拿到一个回调，碰不到终端本身）。
@@ -469,12 +548,29 @@ class HarnessPool:
                 raise KeyError(pid)
             return (await self._open_project(project)).harness
 
-    def load_config(self, root: Path) -> tuple[HarnessConfig, TrustRequest | None]:
-        """按项目根加载配置：未信任的高危项被丢掉，等待信任的那一份请求一并返回（不弹确认、不写信任记录）。"""
+    def load_config(self, root: Path, *, user_data: dict[str, Any] | None = None,
+                    trace: dict[str, Any] | None = None) -> tuple[HarnessConfig, TrustRequest | None]:
+        """按项目根加载配置：未信任的高危项被丢掉，等待信任的那一份请求一并返回（不弹确认、不写信任记录）。
+        ``user_data`` 代替用户配置文件（保存前的试加载），``trace`` 收集各层内容（见 ``HarnessConfig.load``）。"""
         pending: list[TrustRequest] = []
         ov = self.overrides or ServeOverrides()
-        cfg = HarnessConfig.load(project_root=root, trust=lambda req: pending.append(req) or False, **ov.load_kwargs())
+        cfg = HarnessConfig.load(project_root=root, trust=lambda req: pending.append(req) or False, user_data=user_data,
+                                 trace=trace, **ov.load_kwargs())
+        if trace is not None:
+            trace["cli"] = ov.keys()
         return ov.apply(cfg), (pending[0] if pending else None)
+
+    def load_for(self, pid: str, *, user_data: dict[str, Any] | None = None,
+                 trace: dict[str, Any] | None = None) -> tuple[HarnessConfig, TrustRequest | None]:
+        """按这个项目启动时的方式加载它现在的配置。默认项目没有加载函数时抛 ``ProjectError``。"""
+        if pid == self.default_id:
+            if self.default_loader is None:
+                raise ProjectError("这个控制台没有拿到默认项目的加载参数：改了配置要重启服务才生效")
+            return self.default_loader(user_data=user_data, trace=trace)
+        project = self.project(pid)
+        if project is None:
+            raise KeyError(pid)
+        return self.load_config(check_project_root(project.root), user_data=user_data, trace=trace)
 
     async def _open_project(self, project: Project) -> _Open:
         if self.overrides is None:
@@ -494,6 +590,7 @@ class HarnessPool:
                                    "请去掉用户配置里绝对路径的 data_dir（或环境变量 FLYWHL_DATA_DIR），让每个项目用自己的 .flywhl/")
         await self._make_room()
         h = self.factory(cfg)
+        h.config_sig = config_signature(cfg)
         task: asyncio.Task | None = None
         try:
             await h.start()
@@ -559,12 +656,168 @@ class HarnessPool:
         entry = self._open.pop(pid, None)
         if entry is None:
             return
-        if entry.loop_task is not None:
-            entry.loop_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await entry.loop_task
+        self._apply.pop(pid, None)
+        await _cancel(entry.loop_task)
         await entry.harness.aclose()
         self.emit(pid, "close")
+
+    # ---------------------------------------------------------------- 默认项目的生命周期
+    async def start_default(self, *, auto_recover: bool = True) -> list[str]:
+        """应用启动时：初始化默认项目，接管中断的运行，起恢复循环。返回恢复了哪些运行。"""
+        h = self.default
+        await h.start()
+        self._default_recover = auto_recover
+        recovered: list[str] = []
+        if auto_recover:
+            recovered = await h.recover(auto_resume=True)
+            self._default_loop = asyncio.create_task(h.recovery_loop())   # 之后周期性接管心跳过期的 Run
+        return recovered
+
+    async def close_default(self) -> None:
+        await _cancel(self._default_loop)
+        self._default_loop = None
+        await self.default.aclose()   # 活动 Run 在安全点暂停，重启后自动继续
+
+    # ---------------------------------------------------------------- 配置热更新
+    def apply_states(self) -> dict[str, dict[str, Any]]:
+        """已打开项目的应用状态。没有记录的就是与磁盘一致。"""
+        return {pid: self._apply.get(pid, ApplyState()).to_dict() for pid, _ in self.harnesses()}
+
+    def _set_state(self, pid: str, state: str, error: str = "") -> ApplyState:
+        st = self._apply[pid] = ApplyState(state, error, time.time())
+        self.emit(pid, "config")
+        return st
+
+    async def apply_all(self) -> dict[str, dict[str, Any]]:
+        """用户配置或密钥变了：每个已打开的项目都按新配置重建（忙的等运行结束）。"""
+        for pid, _ in list(self.harnesses()):
+            with contextlib.suppress(Exception):   # 单个项目的失败记在它自己的状态里
+                await self.apply(pid)
+        return self.apply_states()
+
+    async def apply(self, pid: str) -> ApplyState:
+        """用磁盘上现在的配置重建这个项目的 Harness。没打开的项目不用管：下次打开时读到的就是新配置。"""
+        h = self.opened(pid)
+        if h is None:
+            return ApplyState()
+        if self.busy(h):
+            st = self._set_state(pid, "pending")
+            self._ensure_applier()
+            return st
+        async with self._locks.setdefault(pid, asyncio.Lock()):
+            h = self.opened(pid)   # 等锁期间可能已被并发的 apply 换掉，或者被关掉了
+            if h is None:
+                return ApplyState()
+            try:
+                cfg, pending = self.load_for(pid)
+            except Exception as e:   # noqa: BLE001 —— 配置写坏了、与项目配置冲突：保留旧的
+                return self._set_state(pid, "failed", f"新配置加载失败，仍在用之前的设置：{e}")
+            sig = config_signature(cfg)
+            if sig == h.config_sig and pending == self.config_trust(pid):
+                self._apply.pop(pid, None)
+                return ApplyState()
+            if (why := self._unswappable(pid, h, cfg)) is not None:
+                return self._set_state(pid, "failed", why)
+            self._set_state(pid, "applying")
+            try:
+                new = self.factory(cfg)   # 构造本身也可能拒绝：require_pinned 下没锁版本的包、沙箱用不了……
+            except Exception as e:   # noqa: BLE001
+                return self._set_state(pid, "failed", f"按新配置启动失败，仍在用之前的设置：{e}")
+            try:
+                await new.start()
+            except BaseException as e:
+                with contextlib.suppress(Exception):
+                    await new.aclose()
+                if not isinstance(e, Exception):
+                    raise
+                return self._set_state(pid, "failed", f"按新配置启动失败，仍在用之前的设置：{e}")
+            if self.busy(h) or self.opened(pid) is not h:   # 构建期间有人开始了运行，或者项目被关掉了
+                with contextlib.suppress(Exception):
+                    await new.aclose()
+                if self.opened(pid) is not h:
+                    return ApplyState()
+                st = self._set_state(pid, "pending")
+                self._ensure_applier()
+                return st
+            self._swap(pid, h, new, pending, sig)   # 同一个事件循环片段：与上面的空闲检查之间没有 await
+        with contextlib.suppress(Exception):
+            await h.aclose()
+        self._apply.pop(pid, None)
+        self.emit(pid, "config")
+        return ApplyState("applied", "", time.time())
+
+    def _unswappable(self, pid: str, h: Harness, cfg: HarnessConfig) -> str | None:
+        """换掉会丢东西的改动：工作区或数据目录变了（会话库换了位置），或者与别的项目共用了数据目录。"""
+        ws, data = Path(cfg.workspace).expanduser().resolve(), data_dir_of(cfg)
+        if ws != h.workspace_root:
+            return f"工作区变了（{h.workspace_root} → {ws}）：要重启服务才生效，仍在用之前的设置"
+        if data != Path(h.data_dir).resolve():
+            return f"数据目录变了（{h.data_dir} → {data}）：要重启服务才生效，仍在用之前的设置"
+        for other, x in self.harnesses():
+            if other != pid and Path(x.data_dir).resolve() == data:
+                return f"数据目录 {data} 与别的项目相同，仍在用之前的设置"
+        return None
+
+    def _swap(self, pid: str, old: Harness, new: Harness, pending: TrustRequest | None, sig: str) -> None:
+        old.retired = RETIRED
+        _carry(old, new)
+        new.config_sig = sig
+        if pid == self.default_id:
+            if self._default_loop is not None:
+                self._default_loop.cancel()
+                self._default_loop = asyncio.create_task(new.recovery_loop())
+            self.default = new
+            self.default_config_trust = pending
+        else:
+            entry = self._open[pid]
+            if entry.loop_task is not None:
+                entry.loop_task.cancel()
+                entry.loop_task = asyncio.create_task(self._recovery_loop(new))
+            entry.harness, entry.config_trust = new, pending
+        self.refresh_guards()   # 新的沙箱清单里还没有别的项目的数据目录
+
+    def _ensure_applier(self) -> None:
+        if self._applier is None or self._applier.done():
+            self._applier = asyncio.create_task(self._apply_loop())
+
+    async def _apply_loop(self) -> None:
+        while waiting := [pid for pid, st in self._apply.items() if st.state == "pending"]:
+            await asyncio.sleep(APPLY_POLL)
+            for pid in waiting:
+                h = self.opened(pid)
+                if h is None:
+                    self._apply.pop(pid, None)
+                elif not self.busy(h):
+                    with contextlib.suppress(Exception):
+                        await self.apply(pid)
+
+    @staticmethod
+    def _config_stamp() -> tuple[Any, ...]:
+        out: list[Any] = []
+        for p in (flywhl_home() / "config.toml", secrets_path()):
+            try:
+                st = os.stat(p)
+                out.append((st.st_mtime_ns, st.st_size, st.st_ino))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def note_saved(self) -> None:
+        """控制台自己刚写过配置或密钥：调用方会马上应用，监视循环不必再来一次。"""
+        self._stamp = self._config_stamp()
+
+    def start_watch(self, interval: float = WATCH_INTERVAL) -> None:
+        if self._watcher is None or self._watcher.done():
+            self._watcher = asyncio.create_task(self._watch_loop(interval))
+
+    async def _watch_loop(self, interval: float) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            stamp = self._config_stamp()
+            if stamp != self._stamp:
+                self._stamp = stamp
+                with contextlib.suppress(Exception):
+                    await self.apply_all()
 
     async def reload(self, pid: str) -> Harness:
         """配置信任之后重建这个项目的 Harness。有活动 Run 时抛 ``ProjectBusy``。"""
@@ -587,10 +840,21 @@ class HarnessPool:
         return self.registry.remove(pid)
 
     async def aclose(self) -> None:
+        """关掉按需打开的项目（默认项目由 ``close_default`` 关）。"""
+        for t in (self._watcher, self._applier):
+            await _cancel(t)
         for pid in list(self._open):
             with contextlib.suppress(Exception):
                 await self.close(pid)
 
 
-__all__ = ["MAX_OPEN", "HarnessPool", "PoolFull", "Project", "ProjectBusy", "ProjectError", "ProjectExists",
+async def _cancel(task: asyncio.Task | None) -> None:
+    if task is None:
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
+__all__ = ["MAX_OPEN", "RETIRED", "ApplyState", "HarnessPool", "PoolFull", "Project", "ProjectBusy", "ProjectError", "ProjectExists",
            "ProjectRegistry", "ServeOverrides", "check_project_root", "data_dir_of", "list_dirs", "project_id"]

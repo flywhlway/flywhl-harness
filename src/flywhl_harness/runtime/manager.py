@@ -218,6 +218,16 @@ class Harness:
         self._winding_down: dict[str, asyncio.Task] = {}   # 事件流已关闭、run_end hook 还在跑的 Run
         self._workspaces: dict[str, Workspace] = {}
         self._mcp: list[Any] = []
+        # 配置热更新时被新 Harness 替换：之后不再接受新的运行。拿着旧引用的请求不能在关掉的对象上起运行
+        self.retired: str | None = None
+        self.config_sig = ""   # 池算的“生效配置 + 密钥”摘要：没变就不重建
+
+    class Retired(RuntimeError):
+        """这个 Harness 已被热更新替换。"""
+
+    def _check_live(self) -> None:
+        if self.retired:
+            raise Harness.Retired(self.retired)
 
     # ================================================================== 生命周期
     async def start(self) -> "Harness":
@@ -383,6 +393,7 @@ class Harness:
         return next((rid for rid, a in self._active.items() if a.session_id == session_id), None)
 
     async def start_run(self, session_id: str, prompt: str) -> RunRecord:
+        self._check_live()
         s = self._session(session_id)
         if (busy := self.active_run_of(session_id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}：请用 steer / follow_up 追加输入，或等待其结束")
@@ -469,6 +480,7 @@ class Harness:
 
     def _launch(self, run: RunRecord, s: SessionRecord, *, prompt: str | None, resume: bool = False,
                 resume_note: str | None = None) -> ActiveRun:
+        self._check_live()
         inbox = Inbox()
         carried = (run.checkpoint or {}).get("inbox") if resume else None
         for text in (carried or {}).get("steer", []):
@@ -661,6 +673,7 @@ class Harness:
 
     async def resume(self, run_id: str) -> RunRecord:
         """恢复 paused / interrupted 的 Run：重建上下文 + 告诉模型“暂停期间发生了什么”。"""
+        self._check_live()
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(run_id)
@@ -877,6 +890,7 @@ class Harness:
 
     async def compact(self, session_id: str) -> dict[str, Any] | None:
         """手动压缩（不在 Run 中）。"""
+        self._check_live()
         if self.active_run_of(session_id):
             raise RuntimeError("会话正在运行，请在运行结束后再手动压缩")
         log = self.log(session_id)

@@ -222,6 +222,24 @@ def _config(args: argparse.Namespace, *, declined: list[TrustRequest] | None = N
         raise SystemExit(str(e)) from None
 
 
+def default_loader(args: argparse.Namespace) -> Callable[..., tuple[HarnessConfig, TrustRequest | None]]:
+    """serve 的默认项目按启动时同一套参数重新加载配置（控制台热更新用）：不弹交互确认，没信任的项目配置照常过滤，
+    等待信任的那一份随结果返回。工作区的信任确认只在启动时问一次，这里不问。"""
+    ov = ServeOverrides.from_args(args)
+
+    def load(*, user_data: dict[str, Any] | None = None,
+             trace: dict[str, Any] | None = None) -> tuple[HarnessConfig, TrustRequest | None]:
+        pending: list[TrustRequest] = []
+        cfg = HarnessConfig.load(getattr(args, "config", None), trust=lambda req: pending.append(req) or False,
+                                 workspace=getattr(args, "workspace", None), user_data=user_data, trace=trace,
+                                 **ov.load_kwargs())
+        if trace is not None:
+            trace["cli"] = ov.keys() | ({"workspace"} if getattr(args, "workspace", None) else set())
+        return ov.apply(cfg), (pending[0] if pending else None)
+
+    return load
+
+
 def _print_sandbox(h: Harness) -> None:
     """启动时说清楚实际生效的沙箱：配置里写的是 auto，用户要知道它落到了哪一档；用不了时不能等到第一条命令才发现。"""
     box = h.confinement
@@ -344,8 +362,8 @@ async def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     from .server.app import create_app
-    from .server.exposure import (console_hosts, console_reachers, console_url, is_wildcard, no_token_refusal,
-                                  serve_refusal, terminal_available, terminal_policy)
+    from .server.exposure import (config_policy, console_hosts, console_reachers, console_url, is_wildcard,
+                                  no_token_refusal, serve_refusal, terminal_available, terminal_policy)
 
     allow = args.allow_host or []
     want_terminal = getattr(args, "terminal", False)   # 直接构造 Namespace 的调用方可能没有这一项
@@ -365,7 +383,7 @@ async def cmd_serve(args: argparse.Namespace) -> int:
     token = None if args.no_token else (args.token or server_token())
     # 之后在控制台里打开的项目同样套用这次的命令行覆盖项（--mode、--sandbox、--network、--yes、--approve……）
     pool = HarnessPool(h, overrides=ServeOverrides.from_args(args),
-                       default_config_trust=declined[0] if declined else None)
+                       default_config_trust=declined[0] if declined else None, default_loader=default_loader(args))
     term = terminal_policy(expose=args.expose, no_token=args.no_token, terminal=want_terminal,
                            available=terminal_available())
     terminals = None
@@ -374,7 +392,8 @@ async def cmd_serve(args: argparse.Namespace) -> int:
 
         terminals = TerminalManager()
     app = create_app(h, token=token, allowed_hosts=console_hosts(args.host, allow), pool=pool,
-                     terminals=terminals, terminal_off=term.reason)
+                     terminals=terminals, terminal_off=term.reason,
+                     config_policy=config_policy(expose=args.expose, no_token=args.no_token, terminal=term.enabled))
     url = console_url(args.host, args.port, token)
     print(_c("bold", f"flywhl-harness {__version__}") + f"  {url}  "
           + _c("dim", f"({h.provider.name}/{h.model}，工作区 {h.workspace_root})"))

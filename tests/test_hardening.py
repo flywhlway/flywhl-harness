@@ -702,7 +702,9 @@ async def test_settings_overview_reports_effective_security_posture(ws):
     h = make_harness(ws, ["好"], permissions__sandbox_network="deny", hooks=[HookConfig(event="pre_tool_use", command="exit 0")])
     async with _client(create_app(h, auto_recover=False, token="s3cret"), "127.0.0.1:8765") as c:
         d = (await c.get("/api/settings", headers={"Authorization": "Bearer s3cret"})).json()
+    token_path = d["access"].pop("token_path")
     assert d["access"] == {"token": True, "hosts": ["127.0.0.1", "::1", "localhost"]}
+    assert token_path.endswith("server_token")   # 设置页据此告诉用户令牌文件在哪
     assert d["sandbox"] == {"level": "off", "requested": "auto", "network": "deny", "allow": [], "unix_sockets": [], "problem": ""}
     assert d["permissions"]["baseline"] > 50
     assert d["hooks"][0]["fail_closed"] is True
