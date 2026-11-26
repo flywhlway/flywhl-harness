@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import re
-import shutil
 import secrets
+import shutil
+import socket
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,7 +69,7 @@ def parse_source(text: str) -> dict[str, Any]:
         raw, ref = raw.split("#", 1)
         if not _REF.fullmatch(ref) or ".." in ref:
             raise PluginError(f"ref {ref!r} 不合格")
-    if _REPO.fullmatch(raw) and not Path(raw).expanduser().exists():
+    if _REPO.fullmatch(raw) and raw.partition("/")[2].strip(".") and not Path(raw).expanduser().exists():
         return {"type": "git", "url": f"https://github.com/{raw}.git", "repo": raw, "ref": ref}
     if raw.startswith(("https://", "file://")):
         _check_url(raw, allow_file=True)
@@ -81,7 +83,13 @@ def parse_source(text: str) -> dict[str, Any]:
 
 
 def _check_url(url: str, *, allow_file: bool) -> None:
+    """``.``、``..`` 路径段、百分号编码和反斜杠一律拒绝：urlparse 看到的路径和 git 实际访问的路径不能有两种读法
+    （``https://github.com/anthropics/../evil/x.git`` 在 urlparse 眼里属于 anthropics，git 访问的却是 evil）。"""
+    if any(ch in url for ch in "%\\") or any(ord(ch) < 0x21 or ord(ch) == 0x7f for ch in url):
+        raise PluginError(f"地址里不能有百分号编码、反斜杠或空白：{url}")
     u = urlparse(url)
+    if any(seg in (".", "..") for seg in u.path.split("/")):
+        raise PluginError(f"地址的路径里不能有 . 或 .. 段：{url}")
     if u.scheme == "file" and allow_file:
         return
     if u.scheme != "https" or not u.hostname:
@@ -90,13 +98,45 @@ def _check_url(url: str, *, allow_file: bool) -> None:
         raise PluginError("地址里不能带账号密码：私有仓库请先在本机克隆，再按目录添加")
 
 
+_GITHUB_PATH = re.compile(r"/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100}?)(?:\.git)?/?")
+
+
 def _github_owner(source: dict[str, Any]) -> str | None:
+    """来源是不是 GitHub 上某个 owner 的仓库：只认严格的 ``/<owner>/<repo>(.git)`` 形式，用来判定保留名。"""
     if source.get("repo"):
-        return str(source["repo"]).split("/")[0].lower()
-    u = urlparse(str(source.get("url") or ""))
-    if u.scheme == "https" and u.hostname == "github.com":
-        return u.path.strip("/").split("/")[0].lower()
-    return None
+        owner, _, repo = str(source["repo"]).partition("/")
+        return owner.lower() if _REPO.fullmatch(str(source["repo"])) and repo.strip(".") else None
+    url = str(source.get("url") or "")
+    try:
+        _check_url(url, allow_file=False)
+    except PluginError:
+        return None
+    u = urlparse(url)
+    m = _GITHUB_PATH.fullmatch(u.path)
+    if u.hostname != "github.com" or u.port not in (None, 443) or u.query or u.fragment or m is None or not m.group(2).strip("."):
+        return None
+    return m.group(1).lower()
+
+
+def public_pin(url: str) -> list[str]:
+    """市场条目的地址由市场作者决定：解析主机名，落到回环、私网、链路本地、保留地址就拒绝（不让第三方市场借本机的
+    git 去访问内网），并用 ``http.curloptResolve`` 钉住解析结果，防 DNS 重绑定。重定向本来就关着。
+    用户自己添加的市场不受这条限制（内网镜像是正当用法）。"""
+    u = urlparse(url)
+    host, port = u.hostname or "", u.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as e:
+        raise PluginError(f"解析不了 {host}：{e}") from None
+    addrs = sorted({str(i[4][0]) for i in infos})
+    for a in addrs:
+        ip = ipaddress.ip_address(a.split("%")[0])
+        if not ip.is_global:
+            raise PluginError(f"市场条目的地址 {host} 解析到内网或保留地址 {a}：条目只能指向公网上的仓库")
+    if not addrs:
+        raise PluginError(f"解析不了 {host}")
+    first = addrs[0]
+    return ["-c", f"http.curloptResolve={host}:{port}:{f'[{first}]' if ':' in first else first}"]
 
 
 def check_alias(alias: str, source: dict[str, Any]) -> None:
@@ -163,9 +203,11 @@ async def _run(args: list[str], *, cwd: Path, env: dict[str, str], watch: Path |
 
 
 async def git_fetch(url: str, dest: Path, *, ref: str | None = None, sha: str | None = None,
-                    allow_file: bool = False) -> str:
-    """把 ``url`` 的一个提交取到 ``dest``（必须不存在），返回提交号。检出之后删掉 ``.git``。"""
+                    allow_file: bool = False, public_only: bool = False) -> str:
+    """把 ``url`` 的一个提交取到 ``dest``（必须不存在），返回提交号。检出之后删掉 ``.git``。
+    ``public_only``：市场条目的地址，只许指向公网（见 ``public_pin``）。"""
     _check_url(url, allow_file=allow_file)
+    pin = public_pin(url) if public_only else []
     if ref is not None and (not _REF.fullmatch(ref) or ".." in ref):
         raise PluginError(f"ref {ref!r} 不合格")
     if sha is not None and not _SHA.fullmatch(sha):
@@ -176,7 +218,7 @@ async def git_fetch(url: str, dest: Path, *, ref: str | None = None, sha: str | 
     work = dest.parent / f".git-{secrets.token_hex(4)}"
     work.mkdir(parents=True, mode=0o700)
     env = _git_env(work)
-    cfg = _git_cfg(allow_file)
+    cfg = [*_git_cfg(allow_file), *pin]
     deadline = time.monotonic() + GIT_TIMEOUT
     try:
         dest.mkdir(mode=0o700)
@@ -405,7 +447,7 @@ async def fetch_entry(rec: dict[str, Any], data: dict[str, Any], entry: dict[str
     ref, sha = src.get("ref"), src.get("sha")
     if kind == "github":
         repo = str(src.get("repo") or "")
-        if not _REPO.fullmatch(repo):
+        if not _REPO.fullmatch(repo) or not repo.partition("/")[2].strip("."):
             raise PluginError(f"条目 {entry['name']} 的 repo {repo!r} 不合格")
         url = f"https://github.com/{repo}.git"
     elif kind in ("url", "git-subdir"):
@@ -414,7 +456,7 @@ async def fetch_entry(rec: dict[str, Any], data: dict[str, Any], entry: dict[str
     else:
         raise PluginError(f"不支持的插件来源 {kind!r}（支持相对路径、github、url、git-subdir）")
     dest = tmp / "repo"
-    await git_fetch(url, dest, ref=ref, sha=sha)
+    await git_fetch(url, dest, ref=ref, sha=sha, public_only=True)
     if kind == "git-subdir":
         sub = str(src.get("path") or "").strip("/")
         p = (dest / sub).resolve()

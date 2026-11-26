@@ -157,3 +157,32 @@ async def test_local_install_updates_from_its_directory(tmp_path):
     assert (await mk.update(pid))["status"] == "latest"
     (src / "skills" / "s" / "SKILL.md").write_text("---\nname: s\n---\n二\n", encoding="utf-8")
     assert (await mk.update(pid))["status"] == "replaced"     # 从没确认过：直接换掉，启用时照样要确认
+
+
+def test_reserved_name_cannot_be_claimed_through_path_tricks():
+    for url in ("https://github.com/anthropics/../evil/x.git", "https://github.com/anthropics/%2e%2e/evil/x.git",
+                "https://github.com/anthropics\\..\\evil/x.git", "https://github.com:8443/anthropics/x.git",
+                "https://github.com/anthropics/x.git?u=evil", "https://github.com/anthropics/../../evil"):
+        with pytest.raises(PluginError):
+            mk.check_alias("claude-official", {"type": "git", "url": url})
+    mk.check_alias("claude-official", {"type": "git", "url": "https://github.com/anthropics/claude-plugins.git"})
+    with pytest.raises(PluginError):
+        mk.parse_source("https://github.com/anthropics/../evil/x.git")
+    with pytest.raises(PluginError, match="保留名"):
+        mk.check_alias("official", {"type": "git", "repo": "anthropics/.."})
+
+
+@pytest.mark.parametrize("url", ["https://127.0.0.1/x.git", "https://localhost/x.git", "https://10.1.2.3/x.git",
+                                 "https://169.254.169.254/latest", "https://[::1]/x.git"])
+async def test_entry_urls_must_resolve_to_public_addresses(tmp_path, url):
+    repo = market_repo(tmp_path, plugins=[{"name": "tool", "source": {"source": "url", "url": url}}])
+    await mk.add(str(repo))
+    with pytest.raises(PluginError, match="内网或保留地址"):
+        await mk.install("team", "tool")
+
+
+def test_public_pin_formats_curl_resolve(monkeypatch):
+    monkeypatch.setattr(mk.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, "", ("140.82.112.3", 443))])
+    assert mk.public_pin("https://github.com/a/b.git") == ["-c", "http.curloptResolve=github.com:443:140.82.112.3"]
+    monkeypatch.setattr(mk.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, "", ("2606:50c0:8000::153", 443, 0, 0))])
+    assert mk.public_pin("https://x.example/a.git")[1].endswith(":443:[2606:50c0:8000::153]")
