@@ -146,6 +146,10 @@ class AgentLoop:
             if rc.skill_invocation:   # 用户 /名字 调用：技能正文紧跟在 prompt 后面（见 skills/tool.py 的 expand）
                 yield self._append(user_message(rc.skill_invocation, kind=MsgKind.SKILL, skill=rc.skill_name,
                                                 rules=[str(r) for r in rc.skill_rules]))
+                if rc.skill_rules:   # 与模型加载时一样告诉人：这次运行里哪些调用不再逐次审批
+                    yield self._ev(E.NOTICE, level="info", code="skill_rules",
+                                   text=f"技能 {rc.skill_name} 装上了规则（到下一条用户消息为止）："
+                                        f"{'、'.join(str(r) for r in rc.skill_rules)}")
             if rc.skills_update:   # 会话开始之后新增、修改的技能：同样追加进历史，不动前缀
                 yield self._append(user_message(rc.skills_update, kind=MsgKind.SKILLS_CONTEXT, digest=rc.skills_update_digest))
             if rc.memory_update:   # 会话开始之后别处新增、修改的记忆：追加进历史，不动前缀（见 memory/context.py）

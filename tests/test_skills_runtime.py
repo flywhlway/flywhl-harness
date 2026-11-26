@@ -253,6 +253,20 @@ async def test_preauth_allows_prefix_and_nothing_else(ws):
     assert any(e.type == E.NOTICE and e.data.get("code") == "skill_rules" for e in res.events)
 
 
+async def test_user_invocation_announces_preauth_and_applies_it(ws):
+    # /名字 调用的规则在运行开始时装上，同样要发通知：人得看见这次运行里哪些调用不再逐次审批
+    put(user_skills(), "mk", front="allowed-tools: Write(marks/*)\n")
+    h = make_harness(ws, [call("write", path="marks/a.txt", content="x"), "好"], on_ask="deny")
+    res = await h.run("/mk", skill={"name": "mk"})
+    notes = [e.data for e in res.events if e.type == E.NOTICE and e.data.get("code") == "skill_rules"]
+    assert len(notes) == 1 and "mk" in notes[0]["text"] and "allow:write(" in notes[0]["text"] and "/marks/*)" in notes[0]["text"]
+    assert not tool_ends(res.events)[0]["is_error"] and (ws / "marks" / "a.txt").exists()
+    # 不带 allowed-tools 的技能不发
+    put(user_skills(), "plain")
+    res2 = await make_harness(ws, ["好"]).run("/plain", skill={"name": "plain"})
+    assert not any(e.type == E.NOTICE and e.data.get("code") == "skill_rules" for e in res2.events)
+
+
 async def test_preauth_not_persisted_and_strict_on_inline(ws):
     put(user_skills(), "git", front="allowed-tools: Bash(git:*) Bash(python3:*) Bash(npm run:*) WebFetch Bash\n")
     script = [call("skill", name="git"), call("bash", command="git -c core.pager='touch pwned' log -1"), "好"]
