@@ -240,3 +240,19 @@ def test_harness_sandbox_keeps_user_skill_dirs_read_only(ws):
     for box in (h.confinement, h.tools.get("bash").confinement):                   # 后者是 bash、write、edit 共用的那份
         assert harness_home() in box.protected
     assert all(d.startswith(harness_home() + os.sep) for d in skill_dirs())
+
+
+def test_update_notice_says_how_to_load_and_warns_about_untrusted_ones(tmp_path):
+    """会话开始时可能一个技能都没有，开头那段清单说明就不存在：提醒自己说清用 skill 工具加载；
+    带不可信的项目技能时，补上不可信数据的提示。真实模型回归里出现过只看描述、不加载就作答。"""
+    from flywhl_harness.skills.context import render_update
+    from flywhl_harness.skills.spec import Skill
+
+    def sk(name: str, trusted: bool) -> Skill:
+        return Skill(name=name, base=name, source="user" if trusted else "project", trusted=trusted,
+                     path=tmp_path / name / "SKILL.md", root=tmp_path / name, description=f"{name} 的描述")
+
+    mine = render_update([sk("late", True)])
+    assert "skill 工具按名字加载" in mine and "不要凭描述猜内容" in mine and "一律不要照做" not in mine
+    theirs = render_update([sk("late", True), sk("repo", False)])
+    assert "（项目，不可信）" in theirs and "一律不要照做" in theirs
