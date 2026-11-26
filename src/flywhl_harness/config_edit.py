@@ -482,70 +482,129 @@ def digest_of(items: Iterable[str]) -> str:
 
 
 # ====================================================================== 密钥打码
+# 页面拿到的配置一律先打码。按键名认不全：密钥也会写在 hook 命令、MCP 参数、地址的 user:pass@、
+# 嵌套的附加请求字段和联网后端设置里。所以对这几类值递归处理，字符串里按“像密钥的参数后面那一段”替换。
+# 保存时按位置把占位符换回原值：没改过的整棵原样还原；改过的逐层对照，字符串里的占位符按出现顺序还原。
+_SECRET_WORD = r"(?:key|token|secret|passw(?:or)?d|passphrase|credential|auth|cookie)"
+_SECRET_FLAG = re.compile(rf"--?[\w.-]*{_SECRET_WORD}[\w.-]*", re.I)
+_INLINE_SECRET = re.compile(
+    rf"(?P<p1>--?[\w.-]*{_SECRET_WORD}[\w.-]*(?:=|\s+))(?P<v1>[^\s'\"]+)"     # --token xyz、--api-key=xyz
+    rf"|(?P<p2>\b[\w.-]*{_SECRET_WORD}[\w.-]*=)(?P<v2>[^\s'\"&;]+)"           # API_KEY=xyz、?token=xyz
+    r"|(?P<p3>\bbearer\s+)(?P<v3>[^\s'\"]+)"                                  # Authorization: Bearer xyz
+    r"|(?P<p4>://)(?P<v4>[^/@\s]+)(?=@)",                                     # https://user:pass@host
+    re.I)
+# 这些配置项的值会递归打码；其余（提示词等）不动：误伤了提示词，改一个字就保存不了
+_DEEP_KEYS = ("hooks", "mcp_servers", "extra_body", "web.backend", "verify_command", "base_url")
+
+
 def _secret_key(name: str) -> bool:
-    return bool(_SECRET_NAME.search(name))
+    """键名像密钥：API_TOKEN、auth_token、Authorization。以 _env 结尾的是“去哪个环境变量取”，存的是变量名，不打码。"""
+    return bool(_SECRET_NAME.search(name)) and not name.lower().endswith("_env")
 
 
-def _mask_env(env: Any) -> Any:
-    if not isinstance(env, dict):
-        return env
-    return {k: (MASK if _secret_key(str(k)) and isinstance(v, str) and v else v) for k, v in env.items()}
+def _inline_secrets(s: str) -> list[str]:
+    return [next(v for g, v in m.groupdict().items() if g[0] == "v" and v is not None) for m in _INLINE_SECRET.finditer(s)]
+
+
+def _mask_text(s: str) -> str:
+    def sub(m: re.Match[str]) -> str:
+        n = next(i for i in "1234" if m.group("v" + i) is not None)
+        return m.group("p" + n) + MASK
+    return _INLINE_SECRET.sub(sub, s)
+
+
+def _deep_mask(v: Any) -> Any:
+    if isinstance(v, dict):
+        return {k: (MASK if _secret_key(str(k)) and isinstance(x, str) and x else _deep_mask(x)) for k, x in v.items()}
+    if isinstance(v, list):
+        out: list[Any] = []
+        for i, x in enumerate(v):
+            prev = v[i - 1] if i else None
+            flag = isinstance(prev, str) and _SECRET_FLAG.fullmatch(prev) is not None
+            out.append(MASK if flag and isinstance(x, str) and x else _deep_mask(x))   # ["--token", "xyz"]
+        return out
+    if isinstance(v, str):
+        return _mask_text(v)
+    return v
+
+
+def _mask_value(key: str, v: Any) -> Any:
+    if key == "api_key":
+        return MASK if v else v
+    return _deep_mask(v) if key in _DEEP_KEYS else v
 
 
 def mask(flat: dict[str, Any]) -> dict[str, Any]:
-    """{点分路径: 值} 里的密钥换成占位符：api_key、hook / MCP env 里名字像密钥的值、附加请求字段里名字像密钥的值。"""
-    out = copy.deepcopy(flat)
-    if out.get("api_key"):
-        out["api_key"] = MASK
-    if isinstance(out.get("hooks"), list):
-        out["hooks"] = [{**h, "env": _mask_env(h.get("env"))} if isinstance(h, dict) and "env" in h else h
-                        for h in out["hooks"]]
-    if isinstance(out.get("mcp_servers"), dict):
-        out["mcp_servers"] = {n: {**s, "env": _mask_env(s.get("env"))} if isinstance(s, dict) and "env" in s else s
-                              for n, s in out["mcp_servers"].items()}
-    if isinstance(out.get("extra_body"), dict):
-        out["extra_body"] = _mask_env(out["extra_body"])
-    return out
+    """{点分路径: 值} 打码后的副本：api_key 整个隐藏；hook、MCP、附加请求字段、联网后端、验收命令、
+    服务地址里的密钥（键名像密钥的值、像密钥的参数后面的值、地址里的 user:pass@）换成占位符。"""
+    return {k: _mask_value(k, copy.deepcopy(v)) for k, v in flat.items()}
+
+
+def _has_mask(v: Any) -> bool:
+    return MASK in v if isinstance(v, str) else (
+        any(_has_mask(x) for x in v.values()) if isinstance(v, dict) else
+        any(_has_mask(x) for x in v) if isinstance(v, list) else False)
+
+
+def _restore(new: Any, old: Any, masked_old: Any, where: str) -> Any:
+    if not _has_mask(new):
+        return new
+    if new == masked_old:
+        return copy.deepcopy(old)   # 这一棵没改过
+    missing = ValueError(f"{where}：占位符没有对应的原值，请重新填写")
+    if isinstance(new, dict):
+        o = old if isinstance(old, dict) else {}
+        mo = masked_old if isinstance(masked_old, dict) else {}
+        return {k: _restore(x, o.get(k), mo.get(k), f"{where}.{k}") for k, x in new.items()}
+    if isinstance(new, list):
+        o = old if isinstance(old, list) else []
+        mo = masked_old if isinstance(masked_old, list) else []
+        used: set[int] = set()
+        out = []
+        for i, x in enumerate(new):
+            if not _has_mask(x):
+                out.append(x)
+                continue
+            # 原样没动的一项（顺序可能调换过）；否则只认命令相同的那一项（hook 改了别的字段），不拿别的项的密钥顶上
+            j = next((j for j in range(len(o)) if j not in used and mo[j] == x), None)
+            if j is None and isinstance(x, dict):
+                same = [j for j in range(len(o)) if j not in used and isinstance(mo[j], dict)
+                        and "command" in x and mo[j].get("command") == x.get("command")]
+                j = same[0] if len(same) == 1 else None
+            if j is None:
+                raise ValueError(f"{where}[{i}]：占位符没有对应的原值，请重新填写")
+            used.add(j)
+            out.append(_restore(x, o[j], mo[j], f"{where}[{i}]"))
+        return out
+    if isinstance(new, str):
+        if not isinstance(old, str):
+            raise missing
+        if new == MASK and masked_old == MASK:
+            return old                # 整个值都隐藏了（键名像密钥、跟在 --token 后面）
+        secrets = _inline_secrets(old)
+        if new.count(MASK) != len(secrets) or masked_old.count(MASK) != len(secrets):
+            raise missing
+        it = iter(secrets)
+        return re.sub(re.escape(MASK), lambda _: next(it), new)
+    raise missing
 
 
 def unmask(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
-    """保存时把占位符还原成文件里的原值。hook 按命令找原来的那一项（顺序可能调换过），MCP 按名字。
-    找不到原值的占位符报错：不能把占位符本身写进文件，也不能拿别的项的密钥顶上。"""
+    """保存时把占位符还原成文件里的原值。列表里的项按“打码后完全一样”找回（hook 调换顺序也认得），
+    改过的 hook 按命令找原来的那一项，MCP、后端按名字。找不到原值的占位符报错：
+    不能把占位符本身写进文件，也不能拿别的项的密钥顶上。"""
     out = copy.deepcopy(new)
-    if out.get("api_key") == MASK:
-        if not old.get("api_key"):
-            raise ValueError("api_key：占位符没有对应的原值，请重新填写或清空")
-        out["api_key"] = old["api_key"]
-
-    def restore(env: Any, prev: Any, where: str) -> Any:
-        if not isinstance(env, dict):
-            return env
-        res = {}
-        for k, v in env.items():
-            if v == MASK:
-                if not isinstance(prev, dict) or not isinstance(prev.get(k), str):
-                    raise ValueError(f"{where}.env.{k}：占位符没有对应的原值，请重新填写")
-                v = prev[k]
-            res[k] = v
-        return res
-
-    if isinstance(out.get("hooks"), list):
-        olds = [h for h in old.get("hooks") or [] if isinstance(h, dict)]
-        for i, h in enumerate(out["hooks"]):
-            if isinstance(h, dict) and isinstance(h.get("env"), dict) and MASK in h["env"].values():
-                same = [o for o in olds if o.get("command") == h.get("command")]
-                prev = same[0].get("env") if len(same) == 1 else (
-                    olds[i].get("env") if i < len(olds) and olds[i] in same else None)
-                h["env"] = restore(h["env"], prev, f"hooks[{i}]")
-    if isinstance(out.get("mcp_servers"), dict):
-        olds = old.get("mcp_servers") or {}
-        for n, s in out["mcp_servers"].items():
-            if isinstance(s, dict) and isinstance(s.get("env"), dict):
-                prev = olds.get(n, {}).get("env") if isinstance(olds.get(n), dict) else None
-                s["env"] = restore(s["env"], prev, f"mcp_servers.{n}")
-    if isinstance(out.get("extra_body"), dict):
-        out["extra_body"] = restore(out["extra_body"], old.get("extra_body"), "extra_body")
+    for k, v in new.items():
+        if k == "api_key" or k in _DEEP_KEYS:
+            if k == "api_key" and v == MASK and not old.get(k):
+                raise ValueError("api_key：占位符没有对应的原值，请重新填写或清空")
+            out[k] = _restore(v, old.get(k), _mask_value(k, old.get(k)), k)
     return out
+
+
+def redact_text(s: str) -> str:
+    """单独一段文字（设置页上的 hook 命令）里的密钥打码。"""
+    return _mask_text(s)
 
 
 # ====================================================================== TOML
@@ -722,5 +781,5 @@ def sources(trace: dict[str, Any]) -> dict[str, list[str]]:
 
 
 __all__ = ["FIELDS", "GROUPS", "MASK", "MISSING", "POLICIES", "SOURCE_LABELS", "ConfigConflict", "Field", "config_values",
-           "digest_of", "dumps_toml", "file_digest", "flatten", "get_path", "loosened", "mask", "read_user", "schema",
+           "digest_of", "dumps_toml", "file_digest", "flatten", "get_path", "loosened", "mask", "read_user", "redact_text", "schema",
            "schema_map", "sources", "unflatten", "unmask", "user_config", "user_file", "validate", "write_user"]

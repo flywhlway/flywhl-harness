@@ -49,6 +49,7 @@ from .._utils import estimate_tokens
 from ..agent.compaction import message_tokens
 from ..agent.context import ContextManager
 from ..config import WEB_LEVELS, flywhl_home
+from ..config_edit import redact_text
 from ..observe.export import session_markdown
 from ..observe.trace import export_trajectory
 from ..policy.bash_analyzer import analyze
@@ -347,14 +348,14 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
                             "auto_approve": list(pc.auto_approve)},
             "sandbox": h.confinement.status(),
             "access": {"token": bool(token), "hosts": sorted(hosts), "token_path": str(flywhl_home() / "server_token")},
-            "hooks": [{"event": hc.event, "matcher": hc.matcher, "command": hc.command, "timeout": hc.timeout,
+            "hooks": [{"event": hc.event, "matcher": hc.matcher, "command": redact_text(hc.command), "timeout": hc.timeout,
                        "fail_closed": hc.closed, "env": sorted({*hc.env, *hc.pass_env}),   # 只给变量名
                        "sandbox": h.confinement.scoped("hook", hc.event, {"sandbox": hc.sandbox, "sandbox_network": hc.sandbox_network,
                                                                          "network_allow": hc.network_allow}).status(),
                        "files": [str(f) for f in referenced_files(hc.command, h.workspace_root, hc.env)],
                        "unpinned": unpinned_packages(hc.command, h.workspace_root, hc.env)} for hc in c.hooks],
             "mcp": [mcp_entry(n, spec) for n, spec in c.mcp_servers.items()],
-            "budget": dict(c.budget.__dict__), "snapshots": c.snapshots, "verify_command": c.verify_command,
+            "budget": dict(c.budget.__dict__), "snapshots": c.snapshots, "verify_command": redact_text(c.verify_command or "") or None,
             "tools": len(names), **({"web": web} if (web := _web_settings(h)) is not None else {}),
         }
 
