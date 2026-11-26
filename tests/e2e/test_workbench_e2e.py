@@ -33,8 +33,23 @@ def test_open_edit_and_save(page, server):
     page.wait_for_selector(".wb-tab.dirty", state="detached")
 
 
+def wait_for_live_events(page, server) -> None:
+    """等文件推送真正生效再改磁盘。服务端在第一次订阅时才起监听，没有就绪信号：
+    页面刚加载完就写文件，改动可能落在监听生效之前而收不到。这里在根目录新建探针文件，等它出现在树里。
+    探针自己也可能被漏掉，没出现就换个名字再建：树只对新建、删除重新列目录，同一个文件再写一次只算修改"""
+    probes = page.locator(".wb-tree [role=treeitem]", has_text="probe-")
+    for i in range(20):
+        (server.ws / f"probe-{i}.txt").write_text("", encoding="utf-8")
+        for _ in range(10):   # 每个探针等 1 秒
+            if probes.count():
+                return
+            page.wait_for_timeout(100)
+    raise AssertionError("20 秒内文件推送都没有生效")
+
+
 def test_conflict_is_merged_in_the_merge_view(page, server):
     target = server.ws / "notes.txt"
+    wait_for_live_events(page, server)
     open_file(page, "notes.txt")
     page.keyboard.press("Control+Home")
     page.keyboard.type("X")   # 第一行有未保存的修改
