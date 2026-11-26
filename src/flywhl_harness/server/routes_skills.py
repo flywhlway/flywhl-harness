@@ -79,6 +79,12 @@ async def _thread(fn: Callable[..., Any], *args: Any, **kw: Any) -> Any:
     return await _run(asyncio.to_thread, fn, *args, **kw)
 
 
+async def _off_loop(coro_fn: Callable[..., Awaitable[Any]], *args: Any, **kw: Any) -> Any:
+    """市场的协程整个放进工作线程、用它自己的事件循环跑：里面有复制并哈希插件目录（最多几十 MB）、删目录、阻塞的
+    DNS 解析和每 0.5 秒一次的下载量统计，放在服务的事件循环里会卡住所有会话的事件流和审批。git 有超时兜底。"""
+    return await _thread(lambda: asyncio.run(coro_fn(*args, **kw)))
+
+
 def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full") -> APIRouter:
     if policy not in ce.POLICIES:
         raise ValueError(f"未知的配置编辑策略：{policy}")
@@ -222,7 +228,7 @@ def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full
         async with _OPS:
             if "@" in src and not os.path.isabs(src):
                 name, alias = src.split("@", 1)
-                return await _run(mk.install, alias, name)
+                return await _off_loop(mk.install, alias, name)
             if not os.path.isabs(src):
                 raise HTTPException(400, "本机目录要写绝对路径；从市场装写 名字@市场")
             return await _thread(pl.install, Path(src))
@@ -243,7 +249,7 @@ def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full
     async def update(plugin: str) -> dict[str, Any]:
         writable(loosen=True)
         async with _OPS:
-            return await _run(mk.update, plugin)
+            return await _off_loop(mk.update, plugin)
 
     @r.delete("/plugins/{plugin}")
     async def uninstall(plugin: str, keep_data: bool = False) -> dict[str, Any]:
@@ -266,13 +272,13 @@ def skills_router(dep: Callable[..., Awaitable[Harness]], *, policy: str = "full
     async def add_market(body: MarketBody) -> dict[str, Any]:
         writable(loosen=True)
         async with _OPS:
-            return await _run(mk.add, body.source.strip(), alias=(body.alias or "").strip() or None)
+            return await _off_loop(mk.add, body.source.strip(), alias=(body.alias or "").strip() or None)
 
     @r.post("/marketplaces/{alias}/refresh")
     async def refresh_market(alias: str) -> dict[str, Any]:
         writable(loosen=True)
         async with _OPS:
-            return await _run(mk.refresh, alias)
+            return await _off_loop(mk.refresh, alias)
 
     @r.delete("/marketplaces/{alias}")
     async def remove_market(alias: str) -> dict[str, Any]:

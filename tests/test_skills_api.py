@@ -174,6 +174,38 @@ async def test_marketplace_from_a_local_directory(tmp_path):
 
 
 # ---------------------------------------------------------------------- 策略与挂载
+async def test_market_operations_do_not_block_the_server_loop(tmp_path, monkeypatch):
+    """市场操作里有同步重活（复制并哈希插件目录、删目录、阻塞的 DNS）：放在工作线程的事件循环里跑，服务照常响应。"""
+    import asyncio
+    import time
+
+    from flywhl_harness.skills import market as mk
+
+    async def slow_refresh(alias):
+        time.sleep(0.4)
+        await asyncio.sleep(0)          # 协程照样能 await：在它自己的事件循环里
+        return {"alias": alias}
+
+    monkeypatch.setattr(mk, "refresh", slow_refresh)
+    _, app = _app(tmp_path)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    t = asyncio.create_task(tick())
+    try:
+        async with _client(app) as c:
+            resp = await c.post("/api/marketplaces/x/refresh")
+    finally:
+        t.cancel()
+    assert resp.status_code == 200 and resp.json() == {"alias": "x"}
+    assert ticks >= 10, ticks
+
+
 async def test_readonly_policy_can_look_but_not_write(tmp_path):
     _, app = _app(tmp_path, policy="readonly")
     async with _client(app) as c:
