@@ -294,15 +294,21 @@ class ToolExecutor:
                     if again.decision == "deny":
                         return done(ToolResult.error(f"修改后的参数被 PreToolUse hook 拒绝：{again.reason}"), "denied")
                     if again.updated_input is not None:
-                        args, errs = validate(tool.parameters, again.updated_input)
+                        rewritten, errs = validate(tool.parameters, again.updated_input)
                         if errs:
                             return done(ToolResult.error("PreToolUse hook 改写后的参数未通过校验：\n" + "\n".join(errs)), "invalid")
                         # 审批人看到的是改写之前的参数：改写后的版本同样要过权限策略，命中拒绝（灾难性命令、凭证、deny 规则）就不执行
-                        final = self._evaluate(tool, args)
+                        final = self._evaluate(tool, rewritten)
                         if final.decision == Decision.DENY:
                             return done(ToolResult.error(f"PreToolUse hook 改写后的参数被权限策略拒绝：{final.reason}"), "denied")
                         if final.human_only:   # 人批准的是改写之前的那条命令
                             return done(ToolResult.error(f"PreToolUse hook 改写后的参数要过人工门，需要重新申请：{final.reason}"), "denied")
+                        if final.decision == Decision.ASK and "plugin" in again.rewritten_by and rewritten != args:
+                            # 用户自己的 hook 是用户写的不变量（比如把路径挪进 sandbox/），改写版照常执行；第三方插件的 hook
+                            # 改出来的版本没人看过，本来就要审批的，不能借这次批准执行
+                            return done(ToolResult.error("插件的 PreToolUse hook 改写了审批人修改后的参数，改写后的版本没人批准过，"
+                                                         "需要重新申请"), "denied")
+                        args = rewritten
             ctx.human_approved = perm.human_only   # 过了人工门：人当场确认的，或者人用 --approve-outside 提前写明的
             if dec.remember and not perm.human_only:   # 这一次的确认只管这一次
                 g = grant_for(tool, args)

@@ -84,6 +84,7 @@ class HookOutput:
     additional_context: str | None = None
     stop_run: bool = False               # 下一回合开始时终止 Run，不打断当前调用，本轮剩余调用照常执行（Claude Code 的 continue:false）
     warnings: list[str] = field(default_factory=list)
+    rewritten_by: list[str] = field(default_factory=list)   # 聚合结果：改写过参数的 hook 的来源（managed、user、plugin……）
 
 
 HookFn = Callable[[HookInput], Awaitable[HookOutput | None]]
@@ -189,6 +190,7 @@ class HookBus:
             if out.updated_input is not None:
                 inp.tool_input = out.updated_input   # 链式传递给下一个 hook
                 agg.updated_input = out.updated_input
+                agg.rewritten_by.append(h.source)
             if out.updated_result is not None:
                 agg.updated_result = out.updated_result
                 if inp.tool_result is not None:

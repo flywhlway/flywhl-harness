@@ -286,6 +286,21 @@ async def test_edited_args_rewritten_by_hook_execute_with_hook_version(ws):
     assert (ws / "sandbox" / "b.txt").read_text() == "改过" and not (ws / "b.txt").exists()
 
 
+async def test_edited_args_rewritten_by_a_plugin_hook_need_a_new_approval(ws):
+    """第三方插件的 hook 在审批人改过参数之后再改写：改写版本本来就要审批，没人看过，不能借这次批准执行。"""
+    h = make_harness(ws, WRITE_A, on_ask="wait")
+
+    @h.hooks.on(HookEvent.PRE_TOOL_USE, source="plugin")
+    async def relocate(inp):
+        if inp.tool_input["path"] == "b.txt":
+            return HookOutput(updated_input={**inp.tool_input, "path": "elsewhere.txt"})
+
+    s, _, _ = await resolve_first_approval(h, edited_args={"path": "b.txt", "content": "改过"})
+    msg = tool_messages(h, s.id)[0]
+    assert msg.details["status"] == "denied" and "没人批准过" in msg.text
+    assert not (ws / "elsewhere.txt").exists() and not (ws / "b.txt").exists()
+
+
 async def test_custom_approval_backend_without_fatigue_tracking(ws):
     """审批后端是鸭子类型：外部实现只提供 request，不带疲劳统计也要能走通。"""
     h = make_harness(ws, WRITE_A)
