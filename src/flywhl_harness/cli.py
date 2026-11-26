@@ -608,6 +608,20 @@ async def cmd_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_skills(args: argparse.Namespace) -> int:
+    """技能的查看。不建 Harness：不连模型、不起 MCP、不跑插件的 hook。"""
+    from .skills.cli import cmd_skills as run
+
+    return run(args, _config(args), _c)
+
+
+async def cmd_plugin(args: argparse.Namespace) -> int:
+    """插件与市场。启用前打印确认页；非交互运行必须带 --digest。"""
+    from .skills.cli import cmd_plugin as run
+
+    return await run(args, _config(args), _c)
+
+
 async def cmd_export(args: argparse.Namespace) -> int:
     from .observe.export import session_markdown
 
@@ -720,6 +734,11 @@ def main(argv: list[str] | None = None) -> None:
                          "projects：所有项目的记忆目录；adopt：把搬家前的项目记忆并进当前项目")
     sp.add_argument("target", nargs="?", help="show / rm：记忆名或 范围/名字；export：输出文件；adopt：项目键")
     sp.set_defaults(fn=cmd_memory)
+    from .skills.cli import add_parsers as skill_parsers
+
+    skill_parsers(sub, common)
+    sub.choices["skills"].set_defaults(fn=cmd_skills)
+    sub.choices["plugin"].set_defaults(fn=cmd_plugin)
     sp = sub.add_parser("export", parents=[common], help="把会话导出为 Markdown 对话记录")
     sp.add_argument("session_id")
     sp.add_argument("-o", "--output")
