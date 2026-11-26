@@ -83,7 +83,7 @@ def roots_for(workspace: Path, *, trusted: bool, cfg: SkillsConfig, project_root
     out: list[Root] = []
 
     def personal(path: Path, source: str, kind: str, preauth: bool) -> None:
-        real = path.resolve() if path.exists() else path
+        real = path.resolve() if os.path.exists(path) else path
         if _inside(real, ws) or _inside(real, project_root):   # 用户目录在仓库里：内容是仓库能放进来的
             if cfg.project:
                 out.append(Root(path, "project", trusted, kind, False, "inside", project_root))
@@ -142,7 +142,7 @@ def _link_problem(path: Path, root: Root) -> str | None:
         cur = path
         stop = root.boundary or root.path
         while True:   # 插件目录里的每一级都不能是链接（安装时已经拒绝过，这里再核对一次）
-            if cur.is_symlink():
+            if os.path.islink(cur):
                 return f"{path} 经过链接 {cur}：插件里不允许链接"
             if cur == stop or cur.parent == cur:
                 break
@@ -157,7 +157,9 @@ def _link_problem(path: Path, root: Root) -> str | None:
 def _load(md: Path, root: Root, *, dir_name: str, skill_root: Path) -> Skill | None:
     """读一个技能文件。不存在返回 None；出错返回带 ``error`` 的 Skill（页面上要列出来）。"""
     namespace = root.plugin.name if root.plugin else None
-    if not md.exists() and not md.is_symlink():
+    # 都用 os.path 的版本：Python 3.12 以前，Path.exists() / is_dir() 遇到 EACCES 直接抛错（比如 SKILL.md 链到一个
+    # 进不去的目录），仓库里放一个就让技能发现整个失败。os.path 的这几个把 OSError 都当成“不是”
+    if not os.path.lexists(md):
         return None
     if (why := _link_problem(md, root)) is not None or (why := _link_problem(skill_root, root)) is not None:
         sk = Skill(name=dir_name.lower(), base=dir_name.lower(), source=root.source, trusted=root.trusted, path=md,
@@ -197,7 +199,7 @@ def _load(md: Path, root: Root, *, dir_name: str, skill_root: Path) -> Skill | N
 def scan(root: Root, problems: list[str]) -> list[Skill]:
     path = root.path
     if root.files is None:
-        if not path.is_dir():
+        if not os.path.isdir(path):
             return []
         if root.links != "follow" and (why := _link_problem(path, root)) is not None:
             problems.append(why)
@@ -207,7 +209,7 @@ def scan(root: Root, problems: list[str]) -> list[Skill]:
         if root.files is not None:
             entries = root.files
         elif root.kind == "skill":
-            entries = sorted(p for p in path.iterdir() if not p.name.startswith(".") and p.is_dir())
+            entries = sorted(p for p in path.iterdir() if not p.name.startswith(".") and os.path.isdir(p))
         else:
             entries = sorted(p for p in path.iterdir() if p.suffix == ".md" and not p.name.startswith("."))
     except OSError as e:
@@ -282,7 +284,7 @@ def discover(workspace: str | Path, *, trusted: bool, cfg: SkillsConfig | None =
     winners: dict[str, Skill] = {}
     for r in roots:
         for sk in scan(r, problems):
-            real = sk.path.resolve() if sk.path.exists() else sk.path
+            real = sk.path.resolve() if os.path.exists(sk.path) else sk.path
             if real in seen_files:   # 同一个文件经两条路径出现（.claude/skills 链接到 .flywhl/skills）：只算一次
                 continue
             seen_files.add(real)

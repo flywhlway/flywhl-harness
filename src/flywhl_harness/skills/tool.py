@@ -20,6 +20,7 @@ deny 规则、托管基线、plan 上限、灾难性命令、凭证位置、人�
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -162,12 +163,12 @@ def support_files(sk: Skill) -> list[str]:
         for p in entries:
             if p.name.startswith(".") or (d == root and p.name == "SKILL.md"):
                 continue
-            if p.is_symlink():
+            if os.path.islink(p):   # os.path 的版本：读不了的条目当成不是，Python 3.12 以前 Path 的会抛 EACCES
                 continue
-            if p.is_dir():
+            if os.path.isdir(p):
                 if depth < 3:
                     stack.append((p, depth + 1))
-            elif p.is_file():
+            elif os.path.isfile(p):
                 out.append(str(p.relative_to(root)))
                 if len(out) >= MAX_FILES_LISTED:
                     break
