@@ -483,9 +483,13 @@ async function renderHistory(p, V, app) {
   $("#branch-root", p).onclick = () => branch(null);
   $$("[data-branch]", p).forEach((b) => (b.onclick = () => branch(b.dataset.branch)));
   $$("[data-rollback]", p).forEach((b) => (b.onclick = async () => {
+    const sha = b.dataset.rollback;
+    b.disabled = true;
+    const plan = await api.get(`/api/sessions/${V.sid}/rollback-preview?sha=${encodeURIComponent(sha)}`).catch(() => null);
+    b.disabled = false;
     const ok = await confirmDialog({
-      title: "回滚工作区？", desc: `工作区文件将恢复到快照 ${b.dataset.rollback.slice(0, 8)} 时的状态，快照之后新增的文件会被删除。会话历史不受影响。`,
-      confirmText: "回滚", danger: true,
+      title: "回滚工作区？", desc: `工作区文件将恢复到快照 ${sha.slice(0, 8)} 时的状态，快照之后新增的文件会被删除。会话历史不受影响。`,
+      body: rollbackPlan(plan), confirmText: "回滚", danger: true, wide: !!plan?.enabled,
     });
     if (!ok) return;
     try {
@@ -494,6 +498,37 @@ async function renderHistory(p, V, app) {
       renderHistory(p, V, app);
     } catch (e) { toast(e.message, { tone: "danger", title: "回滚失败" }); }
   }));
+}
+
+/**
+ * 回滚确认框里的改动清单（rollback-preview 的结果）：会被覆盖、删除、恢复的文件各列一段，
+ * 快照之后人工改过的文件单独提醒：回滚会把这些手动修改一起抹掉。取不到预览时只留确认框的说明文字。
+ */
+function rollbackPlan(plan) {
+  if (!plan?.enabled) return null;
+  const box = h("div", { class: "rollback-plan" });
+  if (plan.human?.length) {
+    const c = h("div", { class: "callout warning" });
+    c.innerHTML = `<span class="ic">${icon("alert", "sm")}</span><div class="callout-text">快照之后你手动改过 ${plan.human.length} 个文件，回滚会把这些修改一起抹掉：
+      <span class="mono">${plan.human.slice(0, 5).map(esc).join("、")}${plan.human.length > 5 ? " 等" : ""}</span></div>`;
+    box.append(c);
+  }
+  const LIMIT = 50;
+  const groups = [["overwritten", "恢复成快照里的内容"], ["deleted", "快照之后新增，会被删除"], ["restored", "快照之后删掉的，会恢复"]];
+  let total = 0;
+  for (const [key, label] of groups) {
+    const list = plan[key] || [];
+    total += list.length;
+    if (!list.length) continue;
+    const sec = h("details", { class: "rollback-group" });
+    sec.open = list.length <= 12;
+    sec.innerHTML = `<summary>${esc(label)}<span class="badge outline">${list.length}</span></summary>
+      <ul class="mono">${list.slice(0, LIMIT).map((x) => `<li>${esc(x.path)}${x.human ? ` <span class="badge warning">手动改过</span>` : ""}</li>`).join("")}
+      ${list.length > LIMIT ? `<li class="muted">还有 ${list.length - LIMIT} 个没列出</li>` : ""}</ul>`;
+    box.append(sec);
+  }
+  if (!total) box.append(h("p", { class: "muted" }, "工作区和这个快照一致：回滚不会改动任何文件。"));
+  return box;
 }
 
 // ====================================================================== 小部件

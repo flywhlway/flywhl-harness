@@ -1149,6 +1149,9 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 
 /* 时间线卡片里跳到工作台的按钮 */
 .tool-ide-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.rollback-plan { display: grid; gap: 8px; max-height: 320px; overflow: auto; }
+.rollback-group summary { cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); color: var(--text-2); }
+.rollback-group ul { margin: 6px 0 0; padding-left: 18px; font-size: var(--fs-xs); display: grid; gap: 2px; }
 .paste-preview { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); unicode-bidi: isolate; }
 .paste-note { margin: 10px 0 6px; font-size: var(--fs-sm); color: var(--text-2); }
 .paste-reveal .cp { padding: 0 3px; margin: 0 1px; border-radius: 3px; background: var(--warning-soft); color: var(--warning); font-size: var(--fs-xs); }
