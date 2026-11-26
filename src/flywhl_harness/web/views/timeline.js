@@ -87,6 +87,7 @@ export function toolCard(call, result, ctx, { streaming = false } = {}) {
   // 优先用这次调用实际判定的副作用等级（bash 按命令判定），没有时才退回工具的静态等级
   const fx = result?.details?.effect || ctx.toolFx[call.name] || "read";
   const card = h("div", { class: "tool", id: "tc-" + call.id, "data-open": "false" });
+  card.call = { name: call.name, args: call.arguments || {} };   // 结果出来后按参数加按钮（bash 的“粘贴到终端”）
   const bodyId = "tb-" + call.id;
   const head = h("button", { class: "tool-head", type: "button", "aria-expanded": "false", "aria-controls": bodyId });
   head.innerHTML = `<span class="tool-ic">${icon(toolIcon(call.name))}</span><span class="name">${esc(call.name)}</span>
@@ -117,6 +118,7 @@ export function setToolState(card, html, cls = "") {
 
 export function markRunning(card, d) {
   card.classList.add("running");
+  if (d.args) card.call = { name: d.name || card.call?.name, args: d.args };   // 流式卡片建的时候参数还是空的
   const fx = card.querySelector(".badge.fx");
   if (fx && d.effect) fx.outerHTML = effectBadge(d.effect);
   if (d.summary) $(".sum", card).textContent = d.summary;
@@ -168,7 +170,28 @@ export function setToolResult(card, msg, ctx) {
     b.onclick = (e) => { e.stopPropagation(); ctx.openSession(d.child_session_id); };
     box.append(h("div", {}, b));
   }
+  const acts = ideActions(card, msg, d, ctx);
+  if (acts) box.append(acts);
   if (card.classList.contains("error") || st === "unknown") setOpen(card, true);
+}
+
+/** 和工作台联动的按钮：改了文件且有执行前快照的 →“在编辑器中对比”；bash →“粘贴到终端”（确认、单行检查都在 ctx 里做） */
+function ideActions(card, msg, d, ctx) {
+  const btns = [];
+  if (ctx.openDiff && d.diff && d.path && d.snapshot && !msg.is_error) {
+    const b = h("button", { class: "btn sm", type: "button", "data-act": "ide-diff", "data-tip": "在工作台里打开快照对比：左边是 agent 改之前，右边是现在的文件",
+      html: `${icon("history", "sm")}在编辑器中对比` });
+    b.onclick = (e) => { e.stopPropagation(); ctx.openDiff(d.path, { sha: d.snapshot, ts: msg.ts || Date.now() / 1000, message: "agent 修改前" }); };
+    btns.push(b);
+  }
+  const cmd = card.call?.name === "bash" ? card.call.args?.command : null;
+  if (ctx.pasteToTerminal && typeof cmd === "string" && cmd.trim()) {
+    const b = h("button", { class: "btn sm", type: "button", "data-act": "paste-term", "data-tip": "写进当前终端的输入行，不会自动执行",
+      html: `${icon("terminal", "sm")}粘贴到终端` });
+    b.onclick = (e) => { e.stopPropagation(); ctx.pasteToTerminal(cmd); };
+    btns.push(b);
+  }
+  return btns.length ? h("div", { class: "tool-ide-acts" }, ...btns) : null;
 }
 
 // 联网结果里的标题、摘要、网址全是外部数据：一律 esc()，链接只认 http(s)，新窗口打开且不带 Referer

@@ -441,7 +441,11 @@ export function createViewer(path, ctx) {
     const label = `快照 ${snapTime(snap.ts)}`;
     let a, b;
     try { a = await ctx.fs.read(path, { at: snap.sha }); }
-    catch (e) { setTools([]); notice({ iconName: "alert", title: "读不到快照里的版本", text: e.message }); return; }
+    catch (e) {
+      // 快照里没有这个文件：是快照之后才建的（agent 新建文件时的执行前快照就是这样），左边按空文件对比
+      if (e.status !== 404) { setTools([]); notice({ iconName: "alert", title: "读不到快照里的版本", text: e.message }); return; }
+      a = { text: "", missing: true };
+    }
     try { b = await ctx.fs.read(path); }
     catch (e) {
       if (e.status !== 404) { setTools([]); notice({ iconName: "alert", title: "读不到当前版本", text: e.message }); return; }
@@ -452,7 +456,8 @@ export function createViewer(path, ctx) {
       notice({ iconName: "file", title: "不能按文本对比", text: "快照里的版本或当前版本是二进制、超过 5MB，或者不是 UTF-8。" });
       return;
     }
-    showBanner(b.missing ? { tone: "warning", text: "当前文件已删除：右边是空的。" } : null);
+    showBanner(b.missing ? { tone: "warning", text: "当前文件已删除：右边是空的。" }
+      : a.missing ? { tone: "info", text: "快照时这个文件还不存在：左边是空的。" } : null);
     const top = v.inner?.mv?.b?.scrollDOM?.scrollTop || 0;
     const host = h("div", { class: "wb-code wb-merge" });
     mount({ el: host });

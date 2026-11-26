@@ -4,6 +4,7 @@
 //       ⌘⌫ / Delete 软删除（toast 撤销，焦点在树上时 ⌘Z 也能撤销），Shift+F10 / 菜单键打开右键菜单。
 // 鼠标：单击预览、双击固定，⌘ 点击多选、⇧ 点击选范围；拖拽移动（悬停目录 600ms 自动展开），从系统拖进来的文件走上传。
 // 变更事件：只重新列出受影响的、已经加载过的目录，选中、焦点和滚动位置都保留。
+import { agentBadge } from "./agentlink.js";
 import { copyText, h, isMac, modKey } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, openMenu, toast, confirmDialog } from "../lib/ui.js";
@@ -297,13 +298,14 @@ export class FileTree {
     const isDir = e.kind === "dir", open = isDir && this.expanded.has(e.path);
     const sel = this.selected.has(e.path), foc = this.focusPath === e.path;
     const renaming = this.edit?.mode === "rename" && this.edit.path === e.path;
-    const sig = [e.name, e.kind, e.ignored, e.sensitive, e.outside, open, sel, foc, renaming, r.depth, r.pos, r.size, this.dropTarget === e.path, this.wb.activePath?.() === e.path].join("|");
+    const agent = this.wb.agent?.markOf(e.path) || "";
+    const sig = [e.name, e.kind, e.ignored, e.sensitive, e.outside, open, sel, foc, renaming, r.depth, r.pos, r.size, this.dropTarget === e.path, this.wb.activePath?.() === e.path, agent].join("|");
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
     const keepInput = renaming && el.contains(this.edit.input);
     el.dataset.path = e.path;
     el.id = this.idOf(e.path);
-    el.className = `wb-row node${e.ignored ? " ignored" : ""}${sel ? " selected" : ""}${foc ? " focused" : ""}${this.dropTarget === e.path ? " drop" : ""}${this.wb.activePath?.() === e.path ? " active" : ""}`;
+    el.className = `wb-row node${e.ignored ? " ignored" : ""}${sel ? " selected" : ""}${foc ? " focused" : ""}${this.dropTarget === e.path ? " drop" : ""}${this.wb.activePath?.() === e.path ? " active" : ""}${agent ? ` agent-${agent}` : ""}`;
     el.setAttribute("aria-level", String(r.depth + 1));
     el.setAttribute("aria-setsize", String(r.size));
     el.setAttribute("aria-posinset", String(r.pos));
@@ -316,7 +318,7 @@ export class FileTree {
     const link = e.kind === "link" || e.outside ? `<span class="wb-badge" role="img" aria-label="${e.outside ? "指向项目之外的链接" : "断开的链接"}" data-tip="${e.outside ? "指向项目之外：能看到，打不开" : "断开的软链接"}">${icon("external", "sm")}</span>` : "";
     el.innerHTML = `<span class="wb-twisty">${isDir ? icon(open ? "chevronDown" : "chevronRight", "sm") : ""}</span>`
       + `<span class="wb-ic">${icon(isDir ? "folder" : "file", "sm")}</span>`
-      + (renaming ? "" : `<span class="wb-name"></span>`) + lock + link;
+      + (renaming ? "" : `<span class="wb-name"></span>`) + lock + link + agentBadge(agent);
     if (renaming) el.insertBefore(this.edit.input, el.children[2] || null);
     else el.querySelector(".wb-name").textContent = e.name;
     if (e.link_target) el.title = `→ ${e.link_target}`; else el.removeAttribute("title");

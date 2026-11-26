@@ -8,6 +8,7 @@
 import { esc, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, openMenu, toast, unsavedDialog } from "../lib/ui.js";
+import { agentBadge } from "./agentlink.js";
 import { hasDraft } from "./drafts.js";
 import { paths } from "./fsapi.js";
 import { createViewer, snapTime } from "./preview.js";
@@ -88,6 +89,11 @@ export class EditorArea {
   }
 
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+
+  /** agent 活动标记变了：重画这个文件的标签 */
+  agentMark(path) {
+    for (const g of this.groups) for (const t of g.tabs) if (t.path === path && !t.diff) g.renderTab(t);
+  }
   emit() {
     for (const fn of this.listeners) fn(this.activePath());
     this.persist();
@@ -335,13 +341,16 @@ class Group {
     const dirty = this.area.tabDirty(t);
     const dup = !t.diff && this.area.groups.some((g) => g.tabs.some((x) => x !== t && !x.diff && paths.name(x.path) === name));
     const label = t.diff ? `${name}（快照 ${snapTime(t.diff.ts)}）` : name;
-    t.tab.className = `wb-tab${t.preview ? " preview" : ""}${t.deleted ? " deleted" : ""}${dirty ? " dirty" : ""}${t.diff ? " diff" : ""}${this.current() === t ? " active" : ""}`;
-    t.tab.title = t.path + (t.diff ? ` · 快照 ${snapTime(t.diff.ts)} ↔ 当前` : "") + (t.deleted ? "（已删除）" : "") + (dirty ? "（未保存）" : "");
+    const agent = t.diff ? "" : this.area.wb.agent?.markOf(t.path) || "";
+    const agentText = { editing: "（agent 正在修改）", edited: "（agent 刚修改过）" }[agent] || "";
+    t.tab.className = `wb-tab${t.preview ? " preview" : ""}${t.deleted ? " deleted" : ""}${dirty ? " dirty" : ""}${t.diff ? " diff" : ""}${this.current() === t ? " active" : ""}${agent ? ` agent-${agent}` : ""}`;
+    t.tab.title = t.path + (t.diff ? ` · 快照 ${snapTime(t.diff.ts)} ↔ 当前` : "") + (t.deleted ? "（已删除）" : "") + (dirty ? "（未保存）" : "") + agentText;
     t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(t.diff ? `${name} ↔ 快照` : name)}</span>`
       + (dup ? `<span class="wb-tab-dir">${esc(paths.parent(t.path) || "./")}</span>` : "")
+      + agentBadge(agent)
       + `<button class="wb-tab-close" type="button" tabindex="-1" aria-label="关闭 ${esc(label)}"><span class="wb-tab-dot" aria-hidden="true"></span>${icon("x", "sm")}</button>`;
     t.tab.querySelector(".wb-tab-close").onclick = (e) => { e.stopPropagation(); this.close(t); };
-    t.tab.setAttribute("aria-label", `${label}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}`);
+    t.tab.setAttribute("aria-label", `${label}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}${agentText}`);
   }
 
   activate(t, { focus = false } = {}) {

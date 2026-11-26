@@ -146,8 +146,17 @@ class TermView {
     for (let i = 0; i < bytes.length; i += 32 * 1024) this.ws.send(bytes.subarray(i, i + 32 * 1024));
   }
 
-  /** 把一段文本当作键盘输入发给 shell（会话联动的“发送到终端”用；调用方负责确认） */
-  paste(text) { this.term?.paste(text); }
+  /**
+   * 把一段单行文本粘贴进 shell 的输入行（会话联动的“粘贴到终端”用；确认和单行检查由调用方做）。
+   * 走 xterm 的 paste：shell 开了括号粘贴模式时整段作为粘贴内容，不会被当成按键执行。连接还没好时先存着，hello 之后再粘。
+   * 进程已经结束时返回 false。
+   */
+  paste(text) {
+    if (this.exited || this.gone || !this.term) return false;
+    if (this.ws?.readyState === WebSocket.OPEN && this.offset != null) this.term.paste(text);
+    else this.pendingPaste = text;
+    return true;
+  }
 
   url() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -184,6 +193,7 @@ class TermView {
       this.offset = m.offset;
       this.title = m.title || this.title;
       if (m.alive && (m.cols !== this.term.cols || m.rows !== this.term.rows)) this.sendResize();
+      if (this.pendingPaste != null && m.alive) { const t = this.pendingPaste; this.pendingPaste = null; this.term.paste(t); }
       this.panel.renderTabs();
     } else if (m.type === "lagged") {
       this.offset = m.offset;
@@ -320,6 +330,14 @@ class TerminalPanel {
       openAt: (cwd) => this.ready.then(() => this.newTerminal(cwd)),
       newTerminal: () => this.ready.then(() => this.newTerminal()),
       active: () => this.activeView(),
+      /** 粘贴进当前终端的输入行（不回车）；没有终端时先建一个。返回是否粘上了 */
+      paste: (text) => this.ready.then(async () => {
+        if (!this.activeView()) await this.newTerminal();
+        const v = this.activeView();
+        const ok = !!v?.paste(text);
+        if (ok) v.focus();
+        return ok;
+      }),
     };
   }
 
