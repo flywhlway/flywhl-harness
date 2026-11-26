@@ -973,8 +973,9 @@ async def test_a_hook_cannot_swap_its_state_dir_for_a_link(ws, tmp_path, monkeyp
     monkeypatch.setenv("FLYWHL_HOME", str(home))
     hook = Confinement(LEVEL, "deny", protected=sandbox_protected(str(ws / ".flywhl"))).scoped("hook", "t")
     state = hook.state_dir
+    # Linux 上它是挂载点：改名、删除都是 EBUSY（mv 退回复制再删，工作区里会留一份副本，原处不动）
     _, out = await in_box(hook, ws, f"touch {state}/ok; rmdir {state}; mv {state} moved; rm -rf {state}; ln -s {target} {state}")
-    assert state.is_dir() and not state.is_symlink() and not (ws / "moved").exists(), out
+    assert state.is_dir() and not state.is_symlink() and list(target.iterdir()) == [], out
     shutil.rmtree(state)
     state.symlink_to(target)
     with pytest.raises(SandboxUnavailable, match="符号链接"):
