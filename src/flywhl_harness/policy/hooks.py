@@ -253,6 +253,10 @@ class CommandHook:
         passed = {k: os.environ[k] for k in self.pass_env if k in os.environ}
         return {**_clean_env(True), **passed, **self.env, "FLYWHL_HOOK_EVENT": event}
 
+    def payload(self, inp: HookInput) -> dict[str, Any]:
+        """写进 stdin 的 JSON。插件 hook（skills/plugins.py）覆盖它，改发 Claude Code 的方言。"""
+        return inp.to_json()
+
     async def __call__(self, inp: HookInput) -> HookOutput | None:
         base = self.cwd or inp.cwd or os.getcwd()
         changed = self.changed_files(base)
@@ -267,7 +271,7 @@ class CommandHook:
                 stderr=asyncio.subprocess.PIPE, cwd=base, env=run.env, start_new_session=True,
             )
             try:
-                out, err = await proc.communicate(json.dumps(inp.to_json(), ensure_ascii=False).encode("utf-8"))
+                out, err = await proc.communicate(json.dumps(self.payload(inp), ensure_ascii=False).encode("utf-8"))
             except BaseException:
                 # HookBus 的超时会取消这里：必须杀掉整个进程组，否则超时的 hook 脚本（及其子进程）会在后台继续运行
                 with contextlib.suppress(ProcessLookupError, PermissionError):

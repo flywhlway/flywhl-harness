@@ -104,14 +104,28 @@ def roots_for(workspace: Path, *, trusted: bool, cfg: SkillsConfig, project_root
             cur = cur.parent
         out.append(Root(ws / "skills", "project", trusted, "skill", False, "inside", project_root))
     for pv in plugins:
-        for d in pv.skill_dirs:
-            out.append(Root(d, "plugin", True, "skill", True, "none", pv.root, pv))
-        for c in pv.command_paths:
-            if c.suffix == ".md":
-                out.append(Root(c.parent, "plugin", True, "command", True, "none", pv.root, pv, files=[c]))
-            else:
-                out.append(Root(c, "plugin", True, "command", True, "none", pv.root, pv))
+        out += plugin_roots(pv)
     return out
+
+
+def plugin_roots(pv: PluginView) -> list[Root]:
+    """一个插件的技能、命令来源：版本目录里不跟随任何链接（安装时已拒绝链接，这里再查一遍）。"""
+    out = [Root(d, "plugin", True, "skill", True, "none", pv.root, pv) for d in pv.skill_dirs]
+    for c in pv.command_paths:
+        if c.suffix == ".md":
+            out.append(Root(c.parent, "plugin", True, "command", True, "none", pv.root, pv, files=[c]))
+        else:
+            out.append(Root(c, "plugin", True, "command", True, "none", pv.root, pv))
+    return out
+
+
+def plugin_skills(pv: PluginView) -> tuple[list[Skill], list[str]]:
+    """只扫一个插件（确认页用）：返回 (技能与命令, 问题)。"""
+    problems: list[str] = []
+    items: list[Skill] = []
+    for root in plugin_roots(pv):
+        items += scan(root, problems)
+    return items, problems
 
 
 # ---------------------------------------------------------------------- 扫描

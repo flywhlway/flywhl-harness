@@ -208,8 +208,7 @@ class Harness:
             from ..skills.tool import SkillTool
 
             self.tools.register(SkillTool())
-        self.plugins: Any = None   # 插件运行时（skills/plugins.py），start() 之前由 _open_plugins 建好
-        self._open_plugins()
+        self.plugins: Any = None   # 插件运行时（skills/plugins.py）：等 hook 总线和沙箱建好之后再建，见下面的 _open_plugins
         # 联网服务：注册了联网工具就用工具身上那一份（熔断、缓存只能有一份）；启用了但没有可用后端时也建一份，
         # 只用来说明“为什么不可用”
         self.web = next((t.service for t in self.tools if t.egress and getattr(t, "service", None) is not None), None)
@@ -234,6 +233,8 @@ class Harness:
             cmd = CommandHook(hc.command, str(self.workspace_root), env=hc.env, pass_env=hc.pass_env, confinement=box)
             self.hooks.add(Hook(hc.event, cmd, name=f"cmd:{hc.command[:30]}",
                                 matcher=hc.matcher, timeout=hc.timeout, fail_closed=hc.closed, source="project"))
+        # 插件：核对已启用插件的摘要，注册它们的 hook（priority 50，排在用户 hook 之前）。MCP 在 start() 里起
+        self._open_plugins()
         self.approvals = ApprovalBroker(self.store, on_ask=self.config.permissions.on_ask,
                                         timeout=self.config.permissions.approval_timeout, resolver=approval_resolver)
         self.state = RunStateMachine(self.store)
@@ -495,6 +496,12 @@ class Harness:
             self._mcp.extend(clients)
             for t in mcp_tools:
                 self.tools.register(t, replace=True)
+        if self.plugins is not None:   # 插件的 MCP 服务器逐个起，起不来的只记问题；和用户的服务器重名的跳过
+            for t in await self.plugins.start_mcp(set(self.config.mcp_servers)):
+                if t.name in self.tools:
+                    self.plugins.problems.append(f"插件工具 {t.name} 和已有工具重名，跳过")
+                    continue
+                self.tools.register(t)
         return self
 
     async def aclose(self, grace: float = 10.0) -> None:
@@ -514,6 +521,9 @@ class Harness:
         for c in self._mcp:
             with contextlib.suppress(Exception):
                 await c.close()
+        if self.plugins is not None:
+            with contextlib.suppress(Exception):
+                await self.plugins.aclose()
         if self.web is not None:
             with contextlib.suppress(Exception):
                 await self.web.aclose()
