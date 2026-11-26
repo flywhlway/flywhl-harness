@@ -59,6 +59,12 @@ def test_parse_source_and_reserved_aliases(tmp_path):
         with pytest.raises(PluginError, match="保留名"):
             mk.check_alias(alias, gh)
     mk.check_alias("claude-plugins", {"repo": "anthropics/claude-plugins"})
+    # 按提交号取：GitHub 经上游仓库也能取到 fork 里的提交，保留名只认分支、标签
+    for ref in ("a" * 40, "deadbee", "0123456789ABCDEF"):
+        with pytest.raises(PluginError, match="不能按提交号"):
+            mk.check_alias("claude-plugins", mk.parse_source(f"anthropics/claude-plugins#{ref}"))
+    mk.check_alias("claude-plugins", mk.parse_source("anthropics/claude-plugins#v1.2"))
+    mk.check_alias("team", mk.parse_source("acme/tools#" + "a" * 40))
     with pytest.raises(PluginError, match="不合格"):
         mk.check_alias("Team_A", gh)
 

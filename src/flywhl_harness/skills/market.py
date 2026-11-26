@@ -46,6 +46,7 @@ _REPO = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _RESERVED = re.compile(r"local|official|anthropic.*|claude-.*")
+_COMMITISH = re.compile(r"[0-9a-fA-F]{7,40}")    # 像提交号的 ref（缩写或完整）
 
 
 def _now() -> str:
@@ -152,6 +153,10 @@ def check_alias(alias: str, source: dict[str, Any]) -> None:
         raise PluginError(f"市场别名 {alias!r} 不合格：只能用小写字母、数字和短横线")
     if _RESERVED.fullmatch(alias) and _github_owner(source) != "anthropics":
         raise PluginError(f"{alias} 是保留名，只有 GitHub 上 anthropics/* 的市场能用：换个别名（--name）")
+    if _RESERVED.fullmatch(alias) and _COMMITISH.fullmatch(str(source.get("ref") or "")):
+        # GitHub 允许经上游仓库按提交号取到 fork 网络里的提交：anthropics/x#<fork 里的提交> 取到的未必是 anthropics 的内容。
+        # 分支、标签按上游自己的 refs 解析，fork 冒充不了
+        raise PluginError(f"{alias} 是保留名：保留名的市场只能按分支或标签取，不能按提交号锁定（换个别名就可以按提交号取）")
 
 
 # ====================================================================== git（加固）
