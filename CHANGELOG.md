@@ -37,6 +37,18 @@ Stop hook 和验收命令只看追问之后的回复。每个 Run 最多追问�
 **`scripts/e2e_docker.sh`：工作台的浏览器端到端测试。** 在一次性的 Playwright 容器里跑编辑保存、冲突合并、删除撤销、终端哨兵四条路径，
 不挂载宿主目录，根分区可用空间不到 20GB 时直接退出。默认的 `pytest` 用 `-m 'not live and not e2e'` 排除它们。
 
+### 安全
+
+- **随仓库提交的 `.flywhl/shadow.git` 不再沿用。** 仓库可以带一个配置了 clean 过滤器的影子仓库，harness 打快照时的 `git add -A`
+  就会在沙箱外执行它写的命令。现在每次调用 git 之前核对：config 只许有 `git init` 写的键，不许有 `commondir`、`config.worktree`、
+  `info/attributes`、`objects/info/alternates`，目录和 config 不能是软链接。不符合就原样挪到 `shadow.git.untrusted-<时间>`，
+  再新建一个；挪开的那份里的快照不能再回滚，确认没用后可以自己删掉。
+- **原子写的临时文件不再是固定名字。** 以前是 `.<文件名>.flywhl-tmp`，预先放一个同名软链接，write、edit 工具或控制台保存就会写到
+  链接指向的位置。现在名字带随机段，用 `O_EXCL | O_NOFOLLOW` 新建。
+- **凭证档和 `.git`、`.flywhl` 保护区按 Unicode 大小写折叠判定。** macOS 的文件系统把 `ſ` 当 `s`、`ß` 当 `ss`，
+  `id_rſa`、`.awſ/credentials` 打开的就是凭证文件，以前只做 `.lower()` 拦不住。
+- 会话库在工作区里时，控制台的快照列表、回滚预览和回滚只认工作区在本项目里的会话。
+
 ## [0.3.0] - 2026-11-19
 
 次版本，主线是让不可信仓库跑得更放心：工作区默认不信任，沙箱的只读保护和出站判定补上了缺口，`flywhl serve` 收紧了网络暴露，会话库默认按断电耐久落盘。另外新增默认关闭的联网工具，以及无人值守时放行写明命令的 `--approve-outside`。
