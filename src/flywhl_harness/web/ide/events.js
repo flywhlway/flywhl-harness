@@ -6,6 +6,7 @@
 // - 降级：浏览器不支持 Web Locks 或 BroadcastChannel（例如经 --expose 用 http 访问，非安全上下文）时，每个标签页各连各的。
 //
 // 消息类型：fs（变更）、project（项目打开 / 关闭 / 信任变化）、lagged（服务端队列溢出：该全量刷新了）、hello（连上）。
+// 连接状态：hello 只在连上时来一次，后打开的标签页错过了它；主在收到需求（打开时和每 30 秒的心跳）时回报一次状态，断线时也广播。
 const CHANNEL = "flywhl-fs-events";
 const LOCK = "flywhl-fs-events-leader";
 const MAX_DIRS = 2000, MAX_FILES = 500;   // 与服务端上限一致
@@ -19,8 +20,16 @@ let bc = null, leader = false, es = null, client = null, mode = null;
 let started = false, subTimer = 0, wantTimer = 0, connected = false;
 const statusFns = new Set();
 
+function setStatus(c, m) {
+  connected = c;
+  if (m) mode = m;
+  for (const fn of statusFns) fn({ connected, mode });
+}
+/** 主：把连接状态告诉其他标签页（还没连上过时不报，免得把“连接中”说成“已断开”） */
+function postStatus() { if (leader && mode) bc?.postMessage({ t: "status", connected, mode }); }
+
 function deliver(msg) {
-  if (msg.type === "hello") { mode = msg.mode; connected = true; for (const fn of statusFns) fn({ connected, mode }); }
+  if (msg.type === "hello") setStatus(true, msg.mode);
   const fns = [...(listeners.get(msg.pid) || []), ...(listeners.get("*") || [])];
   for (const fn of fns) { try { fn(msg); } catch (e) { console.error(e); } }
 }
@@ -75,7 +84,7 @@ function connect() {
     bc?.postMessage({ t: "ev", msg });
     deliver(msg);
   };
-  es.onerror = () => { connected = false; for (const fn of statusFns) fn({ connected, mode }); };
+  es.onerror = () => { setStatus(false); postStatus(); };
 }
 
 function becomeLeader() {
@@ -99,7 +108,8 @@ function start() {
     const m = e.data || {};
     if (m.t === "ev") deliver(m.msg);
     else if (m.t === "leader" && !leader) announce();
-    else if (m.t === "want" && leader) { others.set(m.tab, { seen: Date.now(), wants: m.wants }); scheduleSubscribe(); }
+    else if (m.t === "want" && leader) { others.set(m.tab, { seen: Date.now(), wants: m.wants }); scheduleSubscribe(); postStatus(); }
+    else if (m.t === "status" && !leader) setStatus(m.connected, m.mode);
     else if (m.t === "bye" && leader) { others.delete(m.tab); scheduleSubscribe(); }
   };
   // 一直持有锁直到页面关闭：返回一个永不结束的 Promise

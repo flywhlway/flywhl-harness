@@ -4,7 +4,7 @@
 import { api, apiUrl } from "../lib/api.js";
 import { $, $$, copyText, esc, fmt, h, isTyping, modKey, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { ACTIVE, DEMO_TEMPLATES, EVENT_TYPES, MODES, REAL_TEMPLATES, RUN_STATUS, TERMINAL, WEB_LEVELS, modeOf, statusBadge, webLevel, webRank } from "../lib/meta.js";
+import { ACTIVE, DEMO_TEMPLATES, EVENT_TYPES, MODES, REAL_TEMPLATES, RUN_STATUS, TERMINAL, WEB_LEVELS, errorText, modeOf, statusBadge, webLevel, webRank } from "../lib/meta.js";
 import { announce, confirmDialog, openMenu, setTitle, toast } from "../lib/ui.js";
 import { createInspector } from "./inspector.js";
 import { md } from "../md.js";
@@ -231,7 +231,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
     let html = "";
     if (st === "waiting_human") html = `<span class="badge warning">${icon("shieldAlert")}等待审批</span><span>请在上方确认或拒绝待执行的操作</span>`;
     else if (st === "cancelling") html = `<span class="spinner" style="width:12px;height:12px;border-width:1.5px"></span><span>正在停止：进行中的不可中断操作会先完成</span>`;
-    else if (V.running) html = `<span class="spinner" style="width:12px;height:12px;border-width:1.5px;color:var(--brand)"></span><span>运行中${u.turns ? ` · 第 ${u.turns} 轮` : ""}${u.usage ? ` · ${fmt.k(fmt.tokTotal(u.usage))} tokens` : ""}</span>`;
+    else if (V.running) html = `<span class="spinner" style="width:12px;height:12px;border-width:1.5px;color:var(--brand)"></span><span>运行中${u.turns ? ` · 第 ${u.turns} 轮` : ""}${fmt.tokTotal(u.usage) ? ` · ${fmt.k(fmt.tokTotal(u.usage))} tokens` : ""}</span>`;
     else if (st === "paused") html = `<span class="badge">${icon("pauseCircle")}已暂停</span><span>可以继续运行，期间工作区的变化会告知模型</span>`;
     else if (st === "interrupted") html = `<span class="badge warning">${icon("alert")}已中断</span><span>进程曾意外退出，可以从中断处继续</span>`;
     else if (st === "failed") html = `<span class="badge danger">${icon("xCircle")}运行失败</span><span>可以重试：从已保存的历史继续，不会重复已成功的步骤</span>`;
@@ -471,7 +471,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
     },
     notice(d) { add(T.noticeItem(d)); },
     usage(d, ev) { V.usage = d; V.usageFor = ev?.run_id || V.run?.id; renderComposerStatus(); },
-    error(d) { add(T.noticeItem({ level: "error", text: "运行时错误：" + d.error })); },
+    error(d) { add(T.noticeItem({ level: "error", text: "运行时错误：" + errorText(d.error) })); },
     async run_end(d) {
       agentEvent(pid, V.sid, "run_end");
       setRunning(false);
@@ -558,14 +558,18 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
     for (const it of d.timeline) if (it.kind === "message" && it.message.role === "tool") results[it.message.tool_call_id] = it.message;
     const runs = Object.fromEntries(d.runs.map((r) => [r.id, r]));
     let prev = null;
+    let queue = [];   // 当前运行还没放下的提示：按事件时间插在它之后的第一条消息前面，和实时显示的位置一致
     const frag = document.createDocumentFragment();
-    const closeRun = (id) => {   // 一次运行的条目结束：补上它留下的提示，结束了的再加小结
-      for (const n of d.notices?.[id] || []) frag.append(T.noticeItem(n));
+    const flush = (ts) => { while (queue.length && (ts == null || (queue[0].ts ?? Infinity) <= ts)) frag.append(T.noticeItem(queue.shift())); };
+    const closeRun = (id) => {   // 一次运行的条目结束：放下剩余的提示，结束了的再加小结
+      flush(null);
       if (runs[id] && TERMINAL.has(runs[id].status)) frag.append(T.runSummary(runs[id]));
     };
     for (const it of d.timeline) {
       if (prev && it.run_id && it.run_id !== prev) closeRun(prev);
+      if (it.run_id && it.run_id !== prev) queue = [...(d.notices?.[it.run_id] || [])];
       prev = it.run_id || prev;
+      if (it.message?.ts) flush(it.message.ts);
       if (it.kind === "compaction") { frag.append(T.compactionDivider(it.payload)); continue; }
       const m = it.message;
       if (m.role === "user") { if (m.meta?.kind === "prompt") T.resetCites(ctx); frag.append(T.userItem(m)); }

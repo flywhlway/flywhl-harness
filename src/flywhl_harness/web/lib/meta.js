@@ -1,6 +1,6 @@
 // 领域元数据：状态、副作用、权限模式的展示文案与语义色调。所有视图共用这一处定义，
 // 颜色只是辅助——每个状态都同时有文字与图标，不单靠颜色传达含义。
-import { esc } from "./dom.js";
+import { esc, fmt } from "./dom.js";
 import { icon } from "./icons.js";
 
 export const TERMINAL = new Set(["completed", "failed", "cancelled", "timed_out", "budget_exhausted", "loop_detected", "incomplete"]);
@@ -28,6 +28,47 @@ export function statusBadge(status, { square = false, still = false } = {}) {
   // 只有“此刻正在运行”才用转动的图标；历史记录里的 running 用静态图标，避免误以为仍在执行
   const ic = status === "running" && !still ? '<span class="spinner" style="width:10px;height:10px;border-width:1.5px" aria-hidden="true"></span>' : icon(m.icon);
   return `<span class="badge ${m.tone}${square ? " square" : ""}">${ic}${esc(m.label)}</span>`;
+}
+
+/**
+ * 模型 / 运行错误的展示文本。服务端把 HTTP 响应体原样接在后面（如 `[rate_limit HTTP 429] {"error":{"message":…}}`），
+ * 能从 JSON 里取出 message（和不重复的 code）就只显示它们；取不出（截断、不是 JSON）时原样返回。原文仍在事件和轨迹里。
+ */
+export function errorText(s) {
+  const t = String(s ?? "");
+  const i = t.indexOf("{");
+  if (i < 0) return t;
+  let o;
+  try { o = JSON.parse(t.slice(i)); } catch { return t; }
+  if (!o || typeof o !== "object") return t;
+  const e = o.error && typeof o.error === "object" ? o.error : o;
+  const msg = [e.message, typeof o.error === "string" ? o.error : null, e.detail].find((x) => typeof x === "string" && x.trim());
+  if (!msg) return t;
+  const code = typeof e.code === "string" && e.code && !msg.includes(e.code) ? `（${e.code}）` : "";
+  return `${t.slice(0, i).trim()} ${msg.trim()}${code}`.trim();
+}
+
+/**
+ * 工作区快照的显示名。提交信息是给影子仓库看的（`before edit <调用 ID>`、`before human edit`、回滚后的 `restore <sha>`），
+ * 界面上换成“edit 之前”“手动修改之前”“回滚到 1a2b3c4d”，调用 ID 只留在悬停提示里。认不出的格式原样返回。
+ */
+export function snapLabel(message) {
+  const t = String(message ?? "").trim();
+  if (t === "before human edit") return "手动修改之前";
+  const r = /^restore ([0-9a-f]{7,40})$/.exec(t);
+  if (r) return `回滚到 ${r[1].slice(0, 8)}`;
+  const m = /^before (\S+) \S+$/.exec(t);
+  return m ? `${m[1]} 之前` : t;
+}
+
+/**
+ * 费用文案。算出来是 0 多半不是真的免费：模型没配单价，或者模型服务没回传 token 用量（有的网关只在部分轮次回传）。
+ * 这时显示“—”，悬停说明原因，免得“$0”被当成真实花费。
+ */
+export function costLabel(usd) {
+  const n = Number(usd) || 0;
+  return n > 0 ? { text: fmt.money(n), title: "费用" }
+    : { text: "—", title: "没有算出费用：模型没有配置单价，或者模型服务没有回传 token 用量" };
 }
 
 export function statusTone(status) { return (RUN_STATUS[status] || {}).tone || ""; }
@@ -136,6 +177,21 @@ export const SYS_KINDS = {
   compaction: { label: "压缩摘要", icon: "database" },
 };
 export const USER_KINDS = { steer: { label: "插话", icon: "steer" }, follow_up: { label: "排队", icon: "queue" } };
+
+/**
+ * 会话分支树的条目名。服务端给的是 `role: 文本`（`user: …`、`assistant: [ls]`），
+ * harness 注入的消息（恢复说明、系统提醒）换成种类名，不露出 `<system-reminder>` 标签；角色换成中文。
+ */
+const ROLE_NAMES = { user: "你", assistant: "模型", tool: "工具" };
+export function branchLabel(n) {
+  const sys = SYS_KINDS[n?.kind_meta];
+  if (sys) return sys.label;
+  const t = String(n?.label || n?.kind || "").replace(/<\/?system-reminder>\s*/g, "");
+  const m = /^(user|assistant|tool): ?/.exec(t);
+  if (!m) return t.trim();
+  const who = (m[1] === "user" && USER_KINDS[n.kind_meta]?.label) || ROLE_NAMES[m[1]];
+  return `${who}：${t.slice(m[0].length).trim()}`;
+}
 
 export const EVENT_GROUPS = {
   run: ["run_start", "run_end", "status", "turn_start", "turn_end", "usage"],

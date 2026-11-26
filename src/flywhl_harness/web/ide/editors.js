@@ -39,6 +39,9 @@ export class EditorArea {
     return d ? d.dirty : hasDraft(this.wb.pid, t.path);
   }
 
+  /** 同名文件的目录提示要看所有栏的标签：开、关标签后整体重绘一遍（标签不多） */
+  renderTabs() { for (const g of this.groups) for (const t of g.tabs) g.renderTab(t); }
+
   /** 另一个（非对比）标签也开着同一个文件 */
   otherTab(t) { return this.groups.some((g) => g.tabs.some((x) => x !== t && !x.diff && x.path === t.path)); }
 
@@ -307,7 +310,7 @@ class Group {
     this.tabs.push(t);
     this.strip.append(t.tab);
     this.body.append(t.panel);
-    this.renderTab(t);
+    this.area.renderTabs();
     this.renderEmpty();
     if (!lazy) this.activate(t);
     return t;
@@ -417,6 +420,7 @@ class Group {
     this.mru = this.mru.filter((x) => x !== t);
     if (!t.preview) this.area.closed.push({ path: t.path, group: this.index, diff: t.diff });
     if (this.area.closed.length > 20) this.area.closed.shift();
+    this.area.renderTabs();
     this.renderEmpty();
     if (!this.tabs.length && this.index > 0) { this.area.removeGroup(this); return true; }
     if (wasCurrent && this.current()) this.activate(this.current(), { focus: !quiet && this.el.contains(document.activeElement) });

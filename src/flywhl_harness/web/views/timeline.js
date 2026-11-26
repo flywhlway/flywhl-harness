@@ -3,7 +3,7 @@
 import { api } from "../lib/api.js";
 import { $, copyText, esc, fmt, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { RISK, SYS_KINDS, TOOL_STATUS, USER_KINDS, callSummary, effectBadge, shortUrl, statusBadge, toolIcon } from "../lib/meta.js";
+import { RISK, SYS_KINDS, TOOL_STATUS, USER_KINDS, callSummary, costLabel, effectBadge, errorText, shortUrl, statusBadge, toolIcon } from "../lib/meta.js";
 import { flashCopied, promptDialog, toast } from "../lib/ui.js";
 import { md } from "../md.js";
 
@@ -55,7 +55,7 @@ export function assistantItem(m, results, ctx) {
     w.append(body);
   }
   if (m.meta?.native_web) w.append(h("div", { class: "native-web", html: nativeSources(m.meta.native_web) }));
-  if (m.stop_reason === "error") w.append(callout("danger", "模型调用失败：" + (m.error || "未知错误")));
+  if (m.stop_reason === "error") w.append(callout("danger", "模型调用失败：" + (errorText(m.error) || "未知错误")));
   if (m.stop_reason === "refusal") w.append(callout("warning", "模型基于安全策略拒绝了这个请求"));
   if (m.stop_reason === "aborted") w.append(callout("info", "输出在生成过程中被取消，以上是已生成的部分"));
   const calls = blocks(m, "tool_call");
@@ -67,7 +67,8 @@ export function assistantItem(m, results, ctx) {
   const u = m.usage;
   const bits = [];
   if (m.model) bits.push(`<span>${icon("cpu", "sm")}${esc(m.model)}</span>`);
-  if (u) bits.push(`<span class="tnum" title="输入（含缓存命中）/ 输出 token">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>`);
+  // 有的服务（流式的工具调用轮）不回报用量：全是 0 时不显示，免得读成“这一轮没花 token”
+  if (u && (fmt.tokIn(u) || u.output_tokens)) bits.push(`<span class="tnum" title="输入（含缓存命中）/ 输出 token">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>`);
   if (u?.cache_read_tokens) bits.push(`<span class="tnum">缓存命中 ${fmt.k(u.cache_read_tokens)}</span>`);
   if (m.stop_reason === "max_tokens") bits.push(`<span>${icon("alert", "sm")}达到输出长度上限</span>`);
   if (bits.length || text) {
@@ -448,14 +449,18 @@ export function pendingCompaction(d) {
 export function runSummary(r) {
   const u = r.usage || {};
   const secs = Math.max(0, (r.updated_at || 0) - (r.created_at || 0));
-  const reason = r.result?.reason || r.status_reason || "";
+  const reason = errorText(r.result?.reason || r.status_reason || "");
   // 联网工具按次计费，计入费用上限但不在模型 usage 里：有这笔钱时和检查器一样单列
   const webCost = Number(r.result?.tool_cost_usd || 0);
-  const cost = webCost ? `<span title="模型费用 + 联网工具按次计费">${icon("coins", "sm")}${fmt.money(u.cost_usd)} + 联网 ${fmt.money(webCost)}</span>`
-    : `<span title="费用">${icon("coins", "sm")}${fmt.money(u.cost_usd)}</span>`;
+  const mc = costLabel(u.cost_usd);
+  const cost = webCost ? `<span title="模型费用 + 联网工具按次计费">${icon("coins", "sm")}${mc.text} + 联网 ${fmt.money(webCost)}</span>`
+    : `<span title="${esc(mc.title)}">${icon("coins", "sm")}${mc.text}</span>`;
+  // 一个 token 都没回传时（运行刚开始就停了，或者网关只在部分轮次回传），“↑0 ↓0”像是真的没花，显示“—”
+  const tok = fmt.tokTotal(u) ? `<span title="输入（含缓存命中）/ 输出 token，各轮累计">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>`
+    : `<span title="模型服务没有回传 token 用量">${icon("arrowUp", "sm")}— ${icon("arrowDown", "sm")}—</span>`;
   return h("div", { class: "run-summary", html: `${statusBadge(r.status)}<span class="reason">${esc(reason)}</span>
     <span class="stats tnum"><span title="轮次">${icon("repeat", "sm")}${esc(r.result?.turns ?? "—")} 轮</span>
-    <span title="输入（含缓存命中）/ 输出 token，各轮累计">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>
+    ${tok}
     ${u.cache_read_tokens ? `<span title="缓存命中的输入 token（按缓存价计费）">缓存命中 ${fmt.k(u.cache_read_tokens)}</span>` : ""}
     ${cost}<span title="耗时">${icon("clock", "sm")}${fmt.dur(secs)}</span></span>` });
 }

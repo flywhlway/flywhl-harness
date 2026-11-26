@@ -12,6 +12,7 @@
 // 查看器接口：{ el, kind, ready, reload(), gotoLine?(line, col, len), focus(), dispose(), setDeleted(bool), save(), openHistory() }
 import { esc, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
+import { snapLabel } from "../lib/meta.js";
 import { announce, confirmDialog, openMenu, toast } from "../lib/ui.js";
 import { md } from "../md.js";
 import { paths } from "./fsapi.js";
@@ -88,7 +89,8 @@ export function createViewer(path, ctx) {
       v.deleted = on;
       el.classList.toggle("deleted", on);
       v.doc?.markDeleted(on);
-      showBanner(on ? { tone: "warning", text: v.doc ? "这个文件已在磁盘上删除。这里还是删除前的内容，保存会重新创建它。" : "这个文件已在磁盘上删除，这里显示的是删除前的内容。" } : null);
+      showBanner(on ? { tone: "warning", text: v.doc ? "这个文件已在磁盘上删除。这里还是删除前的内容，保存会重新创建它。"
+        : v.read ? "这个文件已在磁盘上删除，这里显示的是删除前的内容。" : "这个文件已在磁盘上删除。" } : null);
     },
     save: (opts) => save(opts),
     openHistory: (anchor) => openHistory(anchor),
@@ -314,7 +316,7 @@ export function createViewer(path, ctx) {
     catch (e) { toast(e.code === "no_snapshots" ? "这个项目没有启用快照。" : e.message, { tone: "warning" }); return; }
     if (!list.length) { toast("还没有快照记录过这个文件的改动。"); return; }
     openMenu(anchor, [{ head: "与快照对比（快照里的版本 ↔ 当前）" },
-      ...list.map((s) => ({ label: snapTime(s.ts), desc: s.message || s.sha.slice(0, 10), icon: "history", onSelect: () => ctx.openDiff?.(path, s) }))],
+      ...list.map((s) => ({ label: snapTime(s.ts), desc: snapLabel(s.message) || s.sha.slice(0, 10), icon: "history", onSelect: () => ctx.openDiff?.(path, s) }))],
     { label: `${name} 的快照` });
   }
 
@@ -374,13 +376,15 @@ export function createViewer(path, ctx) {
     if (r.truncated) return mountChunks(r);
     if (r.encoding !== "utf-8") showBanner({ tone: "warning", text: "这个文件不是 UTF-8 编码，按替换字符显示，只读。" });
     else if (!v.deleted) showBanner(null);
-    if (k === "markdown") return mountToggle(r, "rendered", { rendered: { label: "预览", icon: "eye", make: () => markdownView(textOf(r)) } });
+    // 空文件直接进源码：新建的 .md / .csv / .json 打开就能写，不用先对着一片空白的预览找编辑入口
+    const first = (mode) => (r.size ? mode : "source");
+    if (k === "markdown") return mountToggle(r, first("rendered"), { rendered: { label: "预览", icon: "eye", make: () => markdownView(textOf(r)) } });
     if (k === "html") return mountToggle(r, "source", { rendered: { label: "沙箱渲染", icon: "globe", make: () => htmlFrame(v.stat) } });
-    if (k === "table" && r.size <= STRUCT_MAX) return mountToggle(r, "rendered", { rendered: { label: "表格", icon: "layers", make: () => tableView(textOf(r), DELIM[paths.ext(path)]) } });
+    if (k === "table" && r.size <= STRUCT_MAX) return mountToggle(r, first("rendered"), { rendered: { label: "表格", icon: "layers", make: () => tableView(textOf(r), DELIM[paths.ext(path)]) } });
     if (k === "json" && r.size <= STRUCT_MAX) {
       const p = parseJson(textOf(r));
-      if (!p.ok && !(isReload && v.mode)) { showBanner({ tone: "warning", text: `JSON 解析失败（${p.error}），按文本显示。` }); return mountCode(r); }
-      return mountToggle(r, isReload && v.mode ? v.mode : "rendered", { rendered: { label: "树", icon: "layers", make: () => {
+      if (!p.ok && r.size && !(isReload && v.mode)) { showBanner({ tone: "warning", text: `JSON 解析失败（${p.error}），按文本显示。` }); return mountCode(r); }
+      return mountToggle(r, isReload && v.mode ? v.mode : first("rendered"), { rendered: { label: "树", icon: "layers", make: () => {
         const q = parseJson(textOf(r));
         return q.ok ? jsonView(q.value) : { el: h("div", { class: "empty-state wb-notice" }, `当前内容不是合法的 JSON（${q.error}），切到源码查看。`) };
       } } });

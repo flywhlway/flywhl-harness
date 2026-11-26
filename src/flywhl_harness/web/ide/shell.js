@@ -435,6 +435,7 @@ export class Workbench {
       { group: g, label: "新建文件…", icon: "filePlus", keywords: "new file create", run: () => { this.showView("explorer", { focus: false }); this.tree.startNew(this.tree.targetDir(), "file"); } },
       { group: g, label: "新建文件夹…", icon: "folder", keywords: "new folder mkdir", run: () => { this.showView("explorer", { focus: false }); this.tree.startNew(this.tree.targetDir(), "dir"); } },
       { group: g, label: "全部折叠", icon: "layers", keywords: "collapse", run: () => this.tree.collapseAll() },
+      { group: g, label: "打开回收站…", icon: "archive", keywords: "trash restore recycle 恢复 删除", run: () => this.tree.openTrash() },
       { group: g, label: "把选区发送到会话", icon: "chat", hint: `${modKey} L`, keywords: "send selection chat agent", run: () => this.sendSelection() },
       { group: g, label: this.state.get("layout").navHidden ? "显示主导航" : "隐藏主导航", icon: "menu", keywords: "nav sidebar", run: () => this.toggleNav() },
     ];

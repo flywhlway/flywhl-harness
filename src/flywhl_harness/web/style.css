@@ -392,6 +392,7 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
 .menu-item .lbl { font-size: var(--fs-sm); font-weight: 500; }
 .menu-item .desc { grid-column: 2 / 4; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.45; }
 .menu-item .check-mark { color: var(--brand); }
+.menu-item .menu-kbd { font-size: var(--fs-xs); color: var(--text-3); white-space: nowrap; }   /* 快捷键和名字同一行、靠右，不占说明文字那一行 */
 .menu-item.danger .lbl { color: var(--danger); }
 .menu-sep { height: 1px; background: var(--border); margin: 4px 6px; }
 .menu-head { padding: 6px 10px 4px; font-size: 11px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: .05em; }
@@ -586,11 +587,12 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
   font: var(--fs-xs)/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; color: var(--text);
 }
 .code-block.live { max-height: 220px; }
-.diff { padding: 6px 0; white-space: pre; overflow-x: auto; }
-.diff span { display: block; padding: 0 12px; }
-.diff .add { background: var(--diff-add); color: var(--success); }
-.diff .del { background: var(--diff-del); color: var(--danger); }
-.diff .hunk { color: var(--info); background: var(--info-soft); }
+/* 统一差异块（工具卡片、审批预览）。限定在 pre 上：工作台的差异标签也带 .diff 类，不能把它的 span 撑成块 */
+pre.diff { padding: 6px 0; white-space: pre; overflow-x: auto; }
+pre.diff span { display: block; padding: 0 12px; }
+pre.diff .add { background: var(--diff-add); color: var(--success); }
+pre.diff .del { background: var(--diff-del); color: var(--danger); }
+pre.diff .hunk { color: var(--info); background: var(--info-soft); }
 .todo-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: var(--fs-sm); }
 .todo-list li { display: flex; gap: 8px; align-items: flex-start; }
 .todo-list li.completed { color: var(--text-3); text-decoration: line-through; }
@@ -656,8 +658,8 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
   border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: var(--fs-xs); color: var(--text-2);
 }
 .run-summary .reason { flex: 1; min-width: 160px; color: var(--text-2); overflow-wrap: anywhere; }
-.run-summary .stats { display: flex; gap: 14px; color: var(--text-3); }
-.run-summary .stats span { display: inline-flex; gap: 4px; align-items: center; }
+.run-summary .stats { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-3); }
+.run-summary .stats span { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
 
 /* 空状态 / 开始页 */
 .start { max-width: 760px; margin: 0 auto; padding: 8vh var(--sp-2) var(--sp-8); }
@@ -680,7 +682,7 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
 .empty-state { display: grid; place-items: center; text-align: center; gap: 10px; padding: var(--sp-10) var(--sp-6); color: var(--text-3); }
 .empty-state .ic { width: 48px; height: 48px; border-radius: 12px; display: grid; place-items: center; background: var(--surface-3); color: var(--text-2); }
 .empty-state h3 { color: var(--text); font-size: var(--fs-md); }
-.empty-state p { font-size: var(--fs-sm); max-width: 360px; line-height: 1.6; }
+.empty-state p { font-size: var(--fs-sm); max-width: 360px; line-height: 1.6; text-wrap: balance; }
 
 /* 输入区 */
 .composer-wrap { flex: none; padding: 0 var(--sp-6) var(--sp-5); }
@@ -790,6 +792,7 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
 .tree li.on { color: var(--text-2); }
 .tree li.head { color: var(--brand-text); font-weight: 600; }
 .tree li .lb { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree li.empty { display: block; font-size: var(--fs-sm); }   /* 空列表那一行没有图标和按钮，不走三列网格，否则文字被挤进 14px 的图标列 */
 .tree li .btn { opacity: 0; }
 .tree li:hover, .tree li:focus-within { background: var(--surface-2); }
 .tree li:hover .btn, .tree li:focus-within .btn { opacity: 1; }
@@ -1027,6 +1030,11 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-md { overflow: auto; padding: var(--sp-6) var(--sp-8); }
 .wb-md > * { max-width: var(--content-w); }
 .wb-md img { max-width: 100%; }
+/* 聊天消息里标题压平到 1.05em；工作台预览是在读文档，标题要分得出层级 */
+.wb-md h1 { font-size: 1.6em; line-height: 1.3; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
+.wb-md h2 { font-size: 1.3em; line-height: 1.35; padding-bottom: .25em; border-bottom: 1px solid var(--border); }
+.wb-md h3 { font-size: 1.12em; }
+.wb-md > :first-child { margin-top: 0; }
 .md-img-alt { color: var(--text-3); font-style: italic; }
 .wb-hex { margin: 0; overflow: auto; padding: var(--sp-3) var(--sp-4); font: var(--fs-sm)/1.6 var(--font-mono); color: var(--text-2); white-space: pre; }
 .wb-notice { margin: auto; }
@@ -1119,6 +1127,7 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 /* 右栏会话：紧凑模式复用会话视图 */
 .wb-session-host, .wb-session-root { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .session-compact .page-header { height: auto; min-height: 40px; flex-wrap: wrap; row-gap: 2px; padding: 4px 6px 4px 12px; gap: var(--sp-2); }
+.session-compact .page-header .title { flex: 1 1 14em; }   /* 标题至少留 14em，放不下时按钮换到第二行 */
 .session-compact .page-header h1 { font-size: var(--fs-md); }
 .session-compact .page-header .meta, .session-compact .live-ind, .session-compact .divider-v, .session-compact .lbl-sm-hide { display: none; }
 .session-compact .page-header .actions { gap: 2px; }
@@ -1170,6 +1179,9 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
   .wb-side { position: absolute; z-index: var(--z-overlay); top: 0; bottom: 24px; left: 44px; width: min(var(--wb-side), 80vw); box-shadow: var(--shadow-lg); }
   .wb-main { position: relative; }
   .wb-sep.side { display: none; }
+  /* 右侧面板（会话）也改成覆盖层：按桌面保存的宽度并排放，手机上编辑区和终端只剩一条缝 */
+  .wb-right { position: absolute; z-index: var(--z-overlay); top: 0; bottom: 0; right: 0; width: min(var(--wb-right), calc(100vw - 44px)); box-shadow: var(--shadow-lg); }
+  .wb-sep.right { display: none; }
   .wb-statusbar .r .mono { display: none; }
 }
 
@@ -1206,6 +1218,8 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
   .composer-wrap { padding: 0 var(--sp-3) var(--sp-3); }
   .composer textarea, .input, .textarea, .select { font-size: 16px; }   /* 避免 iOS 聚焦时自动放大 */
   .page-header .meta, .hide-sm { display: none !important; }
+  /* 页头的状态徽标只留图标（文字字号为 0，读屏仍能读到）：手机上标题本来就只剩一两个字的宽度 */
+  .page-header #s-status .badge { font-size: 0; gap: 0; padding: 0 5px; }
   .btn .lbl-sm-hide { display: none; }
   .page-inner { padding: var(--sp-4) var(--sp-3); }
   .search-input .input { width: 100%; }
@@ -1218,6 +1232,10 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
   .table.responsive td { border: 0; padding: 0; }
   .table.responsive td.num { text-align: left; }
   .table.responsive td[data-hide-sm] { display: none; }
+  /* 运行记录：任务独占第一行，状态、token、时间排在第二行；任务列不再按内容撑宽、冲出屏幕 */
+  .table.responsive.runs tr { grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; }
+  .table.responsive.runs td:nth-child(2) { grid-column: 1 / -1; order: -1; min-width: 0; }
+  .table.responsive .cell-main, .table.responsive .cell-sub { max-width: 100%; }
   .jump-latest { bottom: 140px; }
 }
 

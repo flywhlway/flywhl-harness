@@ -2,7 +2,7 @@
 import { api, apiUrl } from "../lib/api.js";
 import { $, $$, copyText, debounce, esc, fmt, h, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { RUN_STATUS, TERMINAL, eventGroup, statusBadge } from "../lib/meta.js";
+import { RUN_STATUS, TERMINAL, branchLabel, costLabel, eventGroup, snapLabel, statusBadge } from "../lib/meta.js";
 import { confirmDialog, dialog, toast } from "../lib/ui.js";
 
 const TABS = [
@@ -170,7 +170,7 @@ function renderOverview(p, V, app) {
       ${meter("联网搜索", c.searches, u.max_web_searches ?? rw.max_searches_per_run ?? lim.searches)}
       ${webCap === "fetch" || c.fetches ? meter("网页读取", c.fetches, u.max_web_fetches ?? rw.max_fetches_per_run ?? lim.fetches) : ""}` : "";
   const costText = c.toolCost ? `模型 ${fmt.money(modelCost)} + 联网 ${fmt.money(c.toolCost)}${maxCost ? " / " + fmt.money(maxCost) : ""}`
-    : `${fmt.money(usage.cost_usd)}${maxCost ? " / " + fmt.money(maxCost) : ""}`;
+    : maxCost ? `${fmt.money(usage.cost_usd)} / ${fmt.money(maxCost)}` : costLabel(usage.cost_usd).text;
   // 本会话累计：同一个任务常常跨几次运行（失败后发“继续”、追加要求），每次运行的预算从零算起。
   // 只看最新一次运行，前面花掉的轮次、token、读取次数在概览里就消失了，和时间线对不上
   const live = V.usageFor && V.usage ? { [V.usageFor]: V.usage } : {};
@@ -182,7 +182,7 @@ function renderOverview(p, V, app) {
         <dt>轮次</dt><dd>${fmt.int(total.turns)}</dd>
         <dt>工具调用</dt><dd>${fmt.int(total.tools)}</dd>
         <dt>Token</dt><dd>${tokText(total.usage)}</dd>
-        <dt>费用</dt><dd>${total.toolCost ? `模型 ${fmt.money(total.usage.cost_usd)} + 联网 ${fmt.money(total.toolCost)}` : fmt.money(total.usage.cost_usd)}</dd>
+        <dt>费用</dt><dd title="${esc(costLabel(total.usage.cost_usd).title)}">${total.toolCost ? `模型 ${costLabel(total.usage.cost_usd).text} + 联网 ${fmt.money(total.toolCost)}` : costLabel(total.usage.cost_usd).text}</dd>
         ${total.web || webOn ? `<dt>联网搜索</dt><dd>${fmt.int(total.searches)} 次</dd><dt>网页读取</dt><dd>${fmt.int(total.fetches)} 次</dd>` : ""}
       </dl>
       <p class="muted" style="font-size:var(--fs-xs);margin:8px 0 0">预算上限按每次运行计算：新任务（包括失败后发送的“继续”）重新计数，“重试”接着原来的计数。</p>
@@ -464,12 +464,12 @@ async function renderHistory(p, V, app) {
       <div class="toolbar"><button class="btn sm" type="button" id="branch-root">${icon("branch", "sm")}从开头新建分支</button></div>
       <ul class="tree">${tree.map((n) => `<li class="${n.on_path ? "on" : ""} ${n.head ? "head" : ""}" style="padding-left:${Math.min(depth(n), 8) * 4 + 6}px">
         <span aria-hidden="true">${n.head ? icon("commit", "sm") : forks.has(n.parent_id) ? icon("branch", "sm") : ""}</span>
-        <span class="lb" title="${esc(n.label)}">${n.head ? '<span class="sr-only">当前位置：</span>' : ""}${esc(n.label || n.kind)}</span>
-        <button class="btn ghost sm" type="button" data-branch="${esc(n.id)}" aria-label="从这里创建分支">从此分支</button></li>`).join("") || `<li>暂无条目</li>`}</ul>
+        <span class="lb" title="${esc(n.label)}">${n.head ? '<span class="sr-only">当前位置：</span>' : ""}${esc(branchLabel(n))}</span>
+        <button class="btn ghost sm" type="button" data-branch="${esc(n.id)}" aria-label="从这里创建分支">从此分支</button></li>`).join("") || `<li class="empty">暂无条目</li>`}</ul>
     </div>
     <div class="panel-section">
       <div class="panel-title">工作区快照<span class="aside">写操作前自动创建</span></div>
-      <ul class="list">${snaps.map((s) => `<li class="list-row"><span class="badge mono square">${esc(s.sha.slice(0, 8))}</span><span class="p" title="${esc(s.message)}">${esc(s.message)}</span><span class="muted" style="font-size:11px">${esc(fmt.ago(s.ts))}</span>
+      <ul class="list">${snaps.map((s) => `<li class="list-row"><span class="badge mono square">${esc(s.sha.slice(0, 8))}</span><span class="p" title="${esc(s.message)}">${esc(snapLabel(s.message))}</span><span class="muted" style="font-size:11px">${esc(fmt.ago(s.ts))}</span>
         <span class="row-actions"><button class="btn sm" type="button" data-rollback="${esc(s.sha)}">${icon("undo", "sm")}回滚到此</button></span></li>`).join("") || `<li class="muted" style="font-size:var(--fs-sm);padding:8px 10px">暂无快照（只有写操作才会创建）</li>`}</ul>
     </div>`;
   const branch = async (entryId) => {

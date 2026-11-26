@@ -216,7 +216,7 @@ export async function manageProjects(app) {
           desc: "只从项目清单里拿掉，不删除任何文件。" });
         if (ok) {
           await api.del(path);
-          toast(p.root, { title: "已从清单移除", tone: "success" });
+          toast(p.root, { title: `已从清单移除：${p.name}`, tone: "success" });
           if (p.id === app.pid) { app.openProject(null); return; }
         }
       }

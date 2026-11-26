@@ -105,6 +105,9 @@ const kv = (rows) => `<dl class="kv wide">${rows.map(([k, v]) => `<dt>${esc(k)}<
 const card = (iconName, title, body, aside = "") => `<section class="card"><div class="card-head">${icon(iconName)}<h2>${esc(title)}</h2>${aside ? `<span class="aside">${aside}</span>` : ""}</div><div class="card-body">${body}</div></section>`;
 const none = (text) => `<span class="muted">${esc(text)}</span>`;
 const code = (text) => `<code class="mono">${esc(text)}</code>`;
+// 每百万 token 的单价；没配（都是 0）时费用一律按 0 计，费用上限也约束不到它
+const priceText = (p) => (!p || (!p.input && !p.output) ? none("未配置：费用按 0 计，费用上限不起作用")
+  : `<span class="tnum">输入 ${esc(p.input)} · 输出 ${esc(p.output)}</span> ${esc(p.currency || "USD")} / 百万 token`);
 /** hook / MCP 实际的沙箱状态：单条可以和全局不同 */
 const entryBox = ({ sandbox: b }) => !b ? ""
   : b.problem ? `<div class="warn-line">${icon("alert", "sm")}系统沙箱不可用，不会运行</div>`
@@ -129,7 +132,8 @@ function render(inner, s, app) {
     <div class="settings-grid">
       ${card("cpu", "模型", kv([["供应商", esc(s.model.provider)], ["模型", code(s.model.model)],
         ["降级链", s.model.fallback.length ? s.model.fallback.map(code).join(" → ") : none("未配置")],
-        ["上下文窗口", `<span class="tnum">${fmt.int(s.model.context_window)}</span> tokens`], ["单次输出上限", `<span class="tnum">${fmt.int(s.model.max_output)}</span> tokens`]]))}
+        ["上下文窗口", `<span class="tnum">${fmt.int(s.model.context_window)}</span> tokens`], ["单次输出上限", `<span class="tnum">${fmt.int(s.model.max_output)}</span> tokens`],
+        ["单价", priceText(s.model.price)]]))}
       ${card("shield", "权限与审批", kv([["默认模式", esc(modeOf(P.mode).label)],
         ["无人值守时", esc(P.on_ask === "deny" && P.auto_approve.length ? "按规则自动批准，其余拒绝" : ON_ASK[P.on_ask] || P.on_ask)],
         ["审批超时", esc(fmt.dur(P.approval_timeout))], ["托管基线", `${esc(P.baseline)} 条（不可关闭）`],

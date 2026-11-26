@@ -5,9 +5,9 @@
 // 鼠标：单击预览、双击固定，⌘ 点击多选、⇧ 点击选范围；拖拽移动（悬停目录 600ms 自动展开），从系统拖进来的文件走上传。
 // 变更事件：只重新列出受影响的、已经加载过的目录，选中、焦点和滚动位置都保留。
 import { agentBadge } from "./agentlink.js";
-import { copyText, h, isMac, modKey } from "../lib/dom.js";
+import { copyText, fmt, h, isMac, modKey } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { announce, openMenu, toast, confirmDialog } from "../lib/ui.js";
+import { announce, openMenu, toast, confirmDialog, dialog } from "../lib/ui.js";
 import { paths } from "./fsapi.js";
 import { watch } from "./events.js";
 
@@ -88,7 +88,8 @@ export class FileTree {
       if (d.items.length !== res.total) d.items.length = res.total;
       res.entries.forEach((e, i) => { d.items[page * PAGE + i] = e; this.nodes.set(e.path, e); });
       d.pages.add(page);
-      if (dir === "" && page === 0) this.git = res.git;
+      // 状态栏的 git 标记跟着根目录的结果重绘：推送状态可能先到，那次重绘时还不知道是不是 git 仓库
+      if (dir === "" && page === 0 && this.git !== res.git) { this.git = res.git; this.wb.renderStatus?.(); }
     } catch (e) {
       if (page === 0) d.error = e.status === 404 ? "目录不存在" : e.message;
       if (page === 0 && e.status === 404 && dir) { this.expanded.delete(dir); this.wb.state.touch("expanded"); }
@@ -385,9 +386,12 @@ export class FileTree {
     return s.filter((p, i) => !s.slice(0, i).some((q) => p.startsWith(q + "/")));
   }
 
-  /** 新建的目标目录：焦点在目录上就是它，在文件上就是文件所在目录 */
+  /**
+   * 新建的目标目录：选中的焦点在目录上就是它，在文件上就是文件所在目录。
+   * 树获得焦点时会把键盘焦点放到第一行但不选中（比如在内联输入框里按 Esc 之后），那不算用户选的位置，回到根目录。
+   */
   targetDir() {
-    const n = this.nodes.get(this.focusPath);
+    const n = this.selected.has(this.focusPath) ? this.nodes.get(this.focusPath) : null;
     if (!n) return "";
     return n.kind === "dir" ? n.path : paths.parent(n.path);
   }
@@ -512,9 +516,9 @@ export class FileTree {
     ];
     if (ts.length) {
       items.push("sep");
-      if (one) items.push({ label: "重命名…", icon: "pencil", desc: "F2", onSelect: () => this.startRename(one.path) });
+      if (one) items.push({ label: "重命名…", icon: "pencil", kbd: "F2", onSelect: () => this.startRename(one.path) });
       items.push({ label: ts.length > 1 ? `创建 ${ts.length} 个副本` : "创建副本", icon: "copy", onSelect: () => this.duplicate(ts) });
-      items.push({ label: ts.length > 1 ? `删除 ${ts.length} 项` : "删除", icon: "x", danger: true, desc: `${modKey}⌫`, onSelect: () => this.remove() });
+      items.push({ label: ts.length > 1 ? `删除 ${ts.length} 项` : "删除", icon: "x", danger: true, kbd: `${modKey}⌫`, onSelect: () => this.remove() });
       items.push("sep");
       items.push({ label: "复制路径", icon: "copy", onSelect: () => this.copyPaths(ts, true) });
       items.push({ label: "复制相对路径", icon: "copy", onSelect: () => this.copyPaths(ts, false) });
@@ -522,7 +526,7 @@ export class FileTree {
     // 终端没开时也能点：弹出服务端给的原因（怎么打开）
     items.push({ label: "在终端中打开", icon: "terminal", desc: term ? "" : "未启用", onSelect: () => this.wb.openTerminal(dir) });
     if (one) items.push({ label: one.kind === "dir" ? "下载为 zip" : "下载", icon: "download", disabled: one.sensitive === "deny" || one.outside, onSelect: () => this.download(one) });
-    items.push("sep", { label: "全部折叠", icon: "layers", onSelect: () => this.collapseAll() });
+    items.push("sep", { label: "回收站…", icon: "archive", onSelect: () => this.openTrash() }, { label: "全部折叠", icon: "layers", onSelect: () => this.collapseAll() });
     openMenu(anchor, items, { align: "start", label: "文件操作" });
   }
 
@@ -622,7 +626,7 @@ export class FileTree {
     if (ok.length) {
       this.lastTrash = res.trash_id;
       this.wb.removed?.(ok.map((i) => i.path));
-      const what = ok.length === 1 ? paths.name(ok[0].path) : `${ok.length} 项`;
+      const what = ok.length === 1 ? `「${paths.name(ok[0].path)}」` : `${ok.length} 项`;
       toast(`${what}已移到回收站，7 天内可以恢复。`, { title: "已删除", tone: "success", timeout: 8000, action: { label: "撤销", run: () => this.undo(res.trash_id) } });
       announce(`已删除 ${what}，按 ${modKey} Z 撤销`);
       const rows = this.rows;
@@ -633,7 +637,7 @@ export class FileTree {
     if (bad.length) toast(bad.map((i) => `${i.path}：${i.detail}`).join("\n"), { tone: "danger", title: `${bad.length} 项没有删除` });
   }
 
-  async undo(trashId = this.lastTrash) {
+  async undo(trashId = this.lastTrash, { title = "已撤销删除" } = {}) {
     if (!trashId) { toast("没有可以撤销的删除。"); return; }
     try {
       const res = await this.fs.restore(trashId, "rename");
@@ -643,10 +647,45 @@ export class FileTree {
       this.wb.restored?.(ok.map((r) => r.to));
       if (ok[0]) this.reveal(ok[0].to, { focus: document.activeElement === this.el });
       const renamed = ok.filter((r) => r.to !== r.path);
-      toast(renamed.length ? `原位置已有同名文件，恢复成了 ${renamed.map((r) => paths.name(r.to)).join("、")}` : `已恢复 ${ok.length} 项`, { tone: "success", title: "已撤销删除" });
+      toast(renamed.length ? `原位置已有同名文件，恢复成了 ${renamed.map((r) => paths.name(r.to)).join("、")}` : `已恢复 ${ok.length} 项`, { tone: "success", title });
       const bad = res.results.filter((r) => !r.ok);
       if (bad.length) toast(bad.map((r) => `${r.path}：${r.detail}`).join("\n"), { tone: "danger", title: `${bad.length} 项没有恢复` });
     } catch (e) { toast(e.message, { tone: "danger", title: "撤销失败" }); }
+  }
+
+  /**
+   * 回收站：删除提示说“7 天内可以恢复”，撤销按钮和 ⌘Z 只管最近一次（刷新就没了），这里列出全部条目。
+   * 恢复与撤销同一套（同名冲突时换名）；永久删除再确认一次。
+   */
+  async openTrash() {
+    const box = h("ul", { class: "list wb-trash", "aria-label": "回收站条目" });
+    const render = async () => {
+      let entries;
+      try { entries = (await this.fs.trash()).entries || []; }
+      catch (e) { box.replaceChildren(h("li", { class: "muted" }, e.message)); return; }
+      if (!entries.length) { box.replaceChildren(h("li", { class: "muted wb-trash-empty" }, "回收站是空的。")); return; }
+      box.replaceChildren(...entries.map((t) => {
+        const names = t.items.map((i) => i.orig);
+        const label = names.length > 3 ? `${names.slice(0, 3).join("、")} 等 ${names.length} 项` : names.join("、");
+        const restore = h("button", { class: "btn sm", type: "button" }, h("span", { html: icon("undo", "sm") }), "恢复");
+        const purge = h("button", { class: "btn sm danger-outline", type: "button" }, "永久删除");
+        restore.onclick = async () => { restore.disabled = purge.disabled = true; await this.undo(t.id, { title: "已从回收站恢复" }); render(); };
+        purge.onclick = async () => {
+          const ok = await confirmDialog({ title: "永久删除？", desc: `${label} 会从磁盘上删掉，不能再恢复。`, confirmText: "永久删除", danger: true });
+          if (!ok) return;
+          try { await this.fs.purge(t.id); } catch (e) { toast(e.message, { tone: "danger", title: "永久删除失败" }); }
+          render();
+        };
+        return h("li", { class: "list-row" },
+          h("span", { html: icon(t.items.some((i) => i.kind === "dir") ? "folder" : "file", "sm") }),
+          h("span", { class: "p mono", title: names.join("\n") }, label),
+          h("span", { class: "muted", title: fmt.time(t.deleted_at) }, fmt.ago(t.deleted_at)),
+          h("span", { class: "row-actions" }, restore, purge));
+      }));
+    };
+    await render();
+    await dialog({ title: "回收站", desc: "删除的文件在这里保留 7 天（总量超过 2GB 时从最早的开始清理）。", iconName: "archive",
+      body: box, confirmText: "关闭", hideCancel: true, wide: true });
   }
 
   async duplicate(ts) {
