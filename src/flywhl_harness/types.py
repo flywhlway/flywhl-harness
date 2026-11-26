@@ -121,6 +121,7 @@ class MsgKind:
     STOP_FEEDBACK = "stop_feedback"  # Stop 钩子阻止停止时给出的缺口
     WRAP_UP = "wrap_up"          # 预算耗尽前的收尾指令
     PROJECT_CONTEXT = "project_context"  # 项目指令通道：组装请求时排在最前面，不进历史
+    MEMORY_CONTEXT = "memory_context"    # 长期记忆快照：排在项目指令之后，同样不进历史
 
 
 Role = Literal["user", "assistant", "tool"]

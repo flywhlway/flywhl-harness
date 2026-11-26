@@ -277,6 +277,15 @@ async def _replay_in(
             cfg.verify_todos = False
     base = base_tools if base_tools is not None else default_tools(cfg, Path(cfg.data_dir))
     specs = {t.name: t for t in base}
+    # 回放不碰用户真实的长期记忆：用回放工作区里的一个空目录（分叉之后模型写的记忆落在这里，随工作区一起丢掉），
+    # 快照用轨迹里录下的那份
+    from ..memory.store import MemoryStore
+
+    replay_memory = MemoryStore(Path(ws) / ".flywhl" / "replay-memory", ws)
+    if "memory" in (traj["session"]["tools"] or []) and "memory" not in specs:
+        from ..memory.tool import MemoryTool
+
+        specs["memory"] = MemoryTool(cfg, replay_memory)
     static = web_specs()   # 联网没启用时也能按录制时的规格重建，指纹不因此分叉
     calls = {c.id: c for m in assistant for c in m.tool_calls}
     kept = recorded_tools if fork_at is None else \
@@ -299,7 +308,8 @@ async def _replay_in(
     rp = ReplayProvider(assistant, fps, summaries=[c["summary"] for c in traj.get("compactions") or []])
     provider = HybridProvider(rp, live, fork_at)
     model = live_model or traj["session"]["model"] or "replay"
-    h = Harness(cfg, provider=provider, model=model, tools=registry, store=Store(":memory:", durability=cfg.durability))
+    h = Harness(cfg, provider=provider, model=model, tools=registry, store=Store(":memory:", durability=cfg.durability),
+                memory_store=replay_memory)
     seeded = sum(1 for e in traj.get("history") or [] if e["kind"] == "message")
     try:
         s = h.create_session("回放", workspace=ws, system_prompt=traj["session"]["system_prompt"], mode="bypass",
@@ -314,7 +324,7 @@ async def _replay_in(
             h.store.append_entry(s.id, e["kind"], e["payload"], entry_id=e["id"])
         if settings.get("clear_watermark"):
             h.store.update_session(s.id, meta={**h.store.get_session(s.id).meta, "clear_watermark": settings["clear_watermark"]})
-        run = await h.start_run(s.id, prompt)
+        run = await h.start_run(s.id, prompt, memory=_recorded_memory(recorded))
 
         def feed(turn: int) -> None:
             if fork_at is None or turn < fork_at:
@@ -338,6 +348,22 @@ async def _replay_in(
     return ReplayReport(run_id, rec.id, "deterministic" if fork_at is None else f"fork@{fork_at}", rec.status,
                         orig_seq, new_seq, orig_seq == new_seq, final == (orig_final or ""),
                         rp.divergence, final, ws, notes, traj["run"].get("status", ""))
+
+
+def _recorded_memory(recorded: dict[str, Any]) -> dict[str, Any]:
+    """录制时的记忆快照与变化提醒。导出时省略了正文的，用占位文本顶上，摘要照旧：指纹按摘要比对。
+    录制时没有的返回空表（不是 None）：回放不能现拍一份。"""
+    from ..memory.context import OMITTED
+
+    mem = recorded.get("memory")
+    if not isinstance(mem, dict) or not (mem.get("digest") or mem.get("update")):
+        return {}
+    out = dict(mem)
+    if out.get("digest") and not out.get("text"):
+        out["text"] = OMITTED
+    if out.get("update") and not out.get("update_text"):
+        out["update_text"] = OMITTED
+    return out
 
 
 def _call_index(assistant: list[Message], call_id: str) -> int:

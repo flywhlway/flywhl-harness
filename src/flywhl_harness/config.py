@@ -223,6 +223,17 @@ def check_durability(value: Any) -> str:
     return value
 
 
+@dataclass
+class MemoryConfig:
+    """长期记忆（见 ``memory/``）：用户本人写的 ``~/.flywhl/AGENTS.md``，和模型经 ``memory`` 工具记下的笔记。
+    会话开始时拍一份快照放进上下文。项目配置里的 ``[memory]`` 只认 ``auto_save = false``，见 ``_keep_memory_off``。"""
+
+    enabled: bool = True                   # 总开关：关掉后不加载、memory 工具报错
+    auto_save: bool = True                 # 模型可以保存、删除；关掉后 memory 工具只能查，也不再提醒转存
+    user_instructions: bool = True         # 加载 ~/.flywhl/AGENTS.md
+    dir: str | None = None                 # 记忆根目录，默认 <FLYWHL_HOME>/memory；只认用户配置，目录要先建好
+
+
 # 与 policy.hooks.HookEvent 一致（测试核对）；配置层不依赖策略层
 HOOK_EVENTS = ("session_start", "user_prompt_submit", "pre_tool_use", "post_tool_use", "stop", "subagent_stop",
                "pre_compact", "run_end")
@@ -309,6 +320,7 @@ class HarnessConfig:
     hooks: list[HookConfig] = field(default_factory=list)
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     web: WebConfig = field(default_factory=WebConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
 
     def __post_init__(self) -> None:
         check_durability(self.durability)
@@ -354,6 +366,7 @@ class HarnessConfig:
             if not path:
                 data = _no_self_trust(_only_turn_off(_keep_sandbox_on(data, project.resolve())), project.resolve())
                 data = _keep_web_tight(data, cfg.web, project.resolve())
+                data = _keep_memory_off(data, cfg.memory, project.resolve())
                 data = _trusted_part(project.resolve(), raw, data, trust, _run_dir(cfg, data, explicit),
                                      cfg.permissions.auto_approve)
             _merge(cfg, data, layer=True)
@@ -474,6 +487,7 @@ _SAFE_KEYS = frozenset({
     "snapshots", "max_stop_blocks", "verify_todos", "subagent_max_depth", "enable_demo_tools",
     "context", "budget", "loop_guard",
     "web",   # 先经过 _keep_web_tight：到这里只剩收紧的部分
+    "memory",   # 先经过 _keep_memory_off：到这里只剩 auto_save = false
 })
 # permissions 按取值判断：收紧审批的取值直接生效，放宽的（bypass、accept_edits、on_ask=allow、不剥离密钥）要信任。
 # on_ask = deny 有一个例外：用户配置里写了 auto_approve 规则时，它会让这些规则替人批准，见 split_untrusted
@@ -576,6 +590,30 @@ def _keep_web_tight(data: dict[str, Any], user: WebConfig, path: Path) -> dict[s
                       f"增加禁止的域名），后端与密钥只认用户配置 {flywhl_home() / 'config.toml'} 或 -c 指定的文件",
                       UntrustedConfigWarning, stacklevel=3)
     return {**data, "web": out}
+
+
+def _keep_memory_off(data: dict[str, Any], user: MemoryConfig, path: Path) -> dict[str, Any]:
+    """项目配置里的 ``[memory]`` 只认 ``auto_save = false``（这个仓库里不让模型写记忆），信任过也一样。
+
+    记忆是用户自己的，放在用户目录里：仓库不能替用户打开它，也不能用 ``dir`` 把记忆目录指进仓库（那样仓库就能预先放好
+    “记忆”，bash 也能改写）。关掉 ``enabled`` / ``user_instructions`` 看着是收紧，其实是把用户写给自己的约定
+    （“推送前先问我”）从上下文里拿掉，同样不归仓库决定。"""
+    spec = data.get("memory")
+    if spec is None or not isinstance(spec, dict):
+        return data   # 类型不对交给 _merge 报错
+    dropped: list[str] = []
+    out: dict[str, Any] = {}
+    for k, v in spec.items():
+        if k == "auto_save" and v is False:
+            out[k] = v
+        elif k in ("enabled", "auto_save", "user_instructions", "dir"):
+            dropped.append(f"memory.{k} = {v!r}")
+        else:
+            out[k] = v   # 未知键交给 _merge 报错
+    if dropped:
+        warnings.warn(f"{path} 里的 {'、'.join(dropped)} 不生效：项目配置里的 [memory] 只能写 auto_save = false。"
+                      f"其余设置只认用户配置 {flywhl_home() / 'config.toml'} 或 -c 指定的文件", UntrustedConfigWarning, stacklevel=3)
+    return {**data, "memory": out}
 
 
 def _no_self_trust(data: dict[str, Any], path: Path) -> dict[str, Any]:

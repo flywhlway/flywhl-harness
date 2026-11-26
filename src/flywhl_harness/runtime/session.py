@@ -33,10 +33,14 @@ def render_summary(payload: dict[str, Any]) -> str:
         marks = {"pending": "☐", "in_progress": "◐", "completed": "☑", "cancelled": "☒"}
         parts.append("## 当前计划\n" + "\n".join(f"{marks.get(t.get('status'), '☐')} {t.get('content', '')}"
                                                  for t in payload["todos"]))
-    if payload.get("read_files"):
-        parts.append("<read-files>\n" + "\n".join(payload["read_files"]) + "\n</read-files>")
-    if payload.get("modified_files"):
-        parts.append("<modified-files>\n" + "\n".join(payload["modified_files"]) + "\n</modified-files>")
+    if payload.get("memory_ops"):
+        parts.append("## 本会话写入的长期记忆\n" + "\n".join(f"- {x}" for x in payload["memory_ops"])
+                     + "\n（已经存过的不要重复存；要看内容用 memory 的 view）")
+    for key, tag, what in (("read_files", "read-files", "读过"), ("modified_files", "modified-files", "改过")):
+        if payload.get(key):
+            more = payload.get(f"{key}_omitted")
+            note = f"\n（另有 {more} 个更早{what}的文件没有列出）" if more else ""
+            parts.append(f"<{tag}>\n" + "\n".join(payload[key]) + f"{note}\n</{tag}>")
     return "\n\n".join(p for p in parts if p)
 
 

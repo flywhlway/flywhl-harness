@@ -9,12 +9,19 @@
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable
 
 from .._utils import short_hash
 from ..cancel import CancelToken
-from ..types import Message
+from ..types import Message, MsgKind
 from .base import ModelRequest, Provider, StreamEvent
+
+
+def _fp_message(m: Any) -> list[Any]:
+    # 长期记忆快照按哈希参与比对：导出轨迹时默认不带记忆正文，回放用占位文本，指纹仍然对得上
+    if m.kind == MsgKind.MEMORY_CONTEXT and m.meta.get("digest"):
+        return [m.role, "memory:" + m.meta["digest"], [], None]
+    return [m.role, m.text, [c.name for c in m.tool_calls], m.tool_call_id]
 
 
 def context_fingerprint(req: ModelRequest) -> str:
@@ -25,7 +32,7 @@ def context_fingerprint(req: ModelRequest) -> str:
     fp: dict = {
         "system": req.system,
         "tools": [[t["name"], short_hash(t.get("description", "")), short_hash(t.get("parameters", {}))] for t in req.tools],
-        "messages": [[m.role, m.text, [c.name for c in m.tool_calls], m.tool_call_id] for m in req.messages],
+        "messages": [_fp_message(m) for m in req.messages],
     }
     if req.native_search:   # 只在开了模型侧联网时出现：没开的请求指纹与以前相同
         fp["native_search"] = req.native_search

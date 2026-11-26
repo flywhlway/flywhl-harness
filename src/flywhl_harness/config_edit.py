@@ -40,7 +40,7 @@ class ConfigConflict(Exception):
 
 # ====================================================================== 字段表
 GROUPS = (
-    ("model", "模型与供应商"), ("prompt", "提示词与项目指令"), ("runtime", "运行时"), ("context", "上下文管理"),
+    ("model", "模型与供应商"), ("prompt", "提示词与项目指令"), ("memory", "长期记忆"), ("runtime", "运行时"), ("context", "上下文管理"),
     ("budget", "预算与限额"), ("loop_guard", "循环检测"), ("permissions", "权限与审批"), ("sandbox", "沙箱与网络"),
     ("web", "联网"), ("extensions", "hook 与 MCP"),
 )
@@ -108,6 +108,14 @@ FIELDS: tuple[dict[str, Any], ...] = (
     _f("load_skills", "prompt", "加载技能清单", "只把技能清单放进提示词，用到时再读全文"),
     _f("trust_workspace", "prompt", "信任所有工作区",
        "读到的项目文件不再算不可信内容。只在用户配置里有效；更稳妥的做法是在项目列表里逐个信任"),
+    # ---- 长期记忆 ----
+    _f("memory.enabled", "memory", "启用长期记忆",
+       "会话开始时把用户指令和记下的记忆放进上下文，并提供 memory 工具。关掉后已有的记忆文件原样保留"),
+    _f("memory.auto_save", "memory", "允许模型保存记忆",
+       "关掉后 memory 工具只能查看。存进用户范围（所有项目共用）、删除、覆盖别的会话写的记忆都要你当场确认"),
+    _f("memory.user_instructions", "memory", "加载用户指令", "~/.flywhl/AGENTS.md：你自己写的全局约定，所有项目都带上。在「记忆」页编辑"),
+    _f("memory.dir", "memory", "记忆目录",
+       "不填用 ~/.flywhl/memory。必须是已经建好的目录、绝对路径，不能在项目目录或临时目录里；改了之后旧目录里的记忆不会自动搬过去"),
     # ---- 运行时 ----
     _f("workspace", "runtime", "工作区", readonly=_RO_PATH),
     _f("data_dir", "runtime", "数据目录", readonly=_RO_PATH),
@@ -324,6 +332,13 @@ def user_config(nested: dict[str, Any]) -> HarnessConfig:
     return cfg
 
 
+def _memory_dir(value: str) -> None:
+    from .memory.store import check_root
+
+    if value:
+        check_root(value)
+
+
 def validate(flat: dict[str, Any]) -> dict[str, str]:
     """{点分路径: 错误}。先按字段表查类型，再用加载时同一套校验函数查结构化的项与互相矛盾的设置。"""
     from .policy.permissions import Rule, auto_approve_rule
@@ -359,6 +374,7 @@ def validate(flat: dict[str, Any]) -> dict[str, str]:
     check("hooks", lambda hs: [HookConfig(**h) for h in hs])
     check("mcp_servers", lambda ms: [check_mcp_server(n, s) for n, s in ms.items()])
     check("extra_body", lambda b: json.dumps(b))
+    check("memory.dir", _memory_dir)
     if errors:
         return errors
     try:
