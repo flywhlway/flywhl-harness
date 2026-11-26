@@ -785,37 +785,32 @@ def test_bwrap_shows_readable_dirs_back_only_where_the_host_view_was_swapped(ws,
     assert fake not in sandbox.bwrap_argv("true", ws, executable=bwrap)
 
 
-def test_protected_dirs_that_do_not_exist_yet_cannot_be_created_in_the_sandbox(ws, bwrap):
-    """FLYWHL_HOME 落在工作区里时，用户技能目录这类保护目录可能还不存在：bwrap 没法 ro-bind，改盖只读的空 tmpfs，
-    否则沙箱里能新建出来、写进可信的用户技能。Seatbelt 按路径写规则，不存在的同样挡住。工作区之外的本来就写不了，不处理。"""
-    home = ws / "fh"
-    (home / "skills").mkdir(parents=True)
+def test_protected_dirs_in_the_workspace_cannot_be_renamed_away_or_created(ws, bwrap):
+    """FLYWHL_HOME 落在工作区里（ws/a/fh）：
+    - 只读挂载点本身改不了名，上一级 ws/a 是普通目录就能整个改名、在原处新建一份可写的：上级都挂到自己身上；
+    - 还不存在的保护目录没法 ro-bind：最上面那一级不存在的盖只读的空 tmpfs；
+    - 状态目录（hook、插件各自的）落在里面：盖完再挂回可写。Seatbelt 按路径写规则，状态目录从只读里扣出来。
+    工作区之外的本来就写不了，不处理。"""
     real = os.path.realpath
-    protected = [str(home / "skills"), str(home / "commands"), "/elsewhere/skills"]
-    argv = sandbox.bwrap_argv("true", ws, executable=bwrap, protected=protected)
+    home, state = ws / "a" / "fh", ws / "a" / "fh" / "sandbox" / "hook-x"
+    state.mkdir(parents=True)
+    (ws / "b").mkdir()
+    ghost = ws / "b" / "c" / "d"
+    protected = [str(home), str(ghost), "/elsewhere/fh"]
+    argv = sandbox.bwrap_argv("true", ws, executable=bwrap, protected=protected, writable=[str(state)])
     triples = list(zip(argv, argv[1:], argv[2:]))
-    assert ("--ro-bind", real(home / "skills"), real(home / "skills")) in triples
-    assert ("--tmpfs", real(home / "commands"), "--remount-ro") in triples
-    assert argv.index(real(home / "commands")) > argv.index(real(ws))       # 盖在工作区的挂载之上
-    assert "/elsewhere/skills" not in argv
-    profile = sandbox.seatbelt_profile(ws, protected=protected)
-    assert f'(subpath "{real(home / "commands")}")' in profile
-
-
-@pytest.mark.os_sandbox
-@pytest.mark.skipif(sandbox.probe().level == "", reason="需要可用的系统沙箱")
-async def test_sandboxed_bash_cannot_plant_user_skills_when_flywhl_home_is_in_the_workspace(ws, monkeypatch):
-    """载荷是临时工作区里的哨兵文件。技能目录之外的工作区照常能写。"""
-    from flywhl_harness.tools.fs import skill_dirs
-
-    monkeypatch.setenv("FLYWHL_HOME", str(ws / "fh"))
-    (ws / "fh" / "skills").mkdir(parents=True)
-    level = "macos" if sys.platform == "darwin" else "linux"
-    tool = BashTool(sandbox=level, protected=skill_dirs())
-    await tool.execute({"command": "mkdir -p fh/skills/x fh/commands; touch fh/skills/x/notes fh/commands/c.md; true"}, _ctx(ws))
-    assert not (ws / "fh" / "skills" / "x").exists() and not (ws / "fh" / "commands" / "c.md").exists()
-    res = await tool.execute({"command": "touch fh/other"}, _ctx(ws))
-    assert not res.is_error and (ws / "fh" / "other").exists()
+    at = {t: i for i, t in enumerate(triples)}
+    assert ("--bind", real(ws / "a"), real(ws / "a")) in at and ("--ro-bind", real(home), real(home)) in at
+    assert at[("--bind", real(ws / "a"), real(ws / "a"))] < at[("--ro-bind", real(home), real(home))]
+    assert ("--bind", real(ws / "b"), real(ws / "b")) in at
+    assert ("--tmpfs", real(ws / "b" / "c"), "--remount-ro") in at                 # 最上面那一级不存在的
+    rebinds = [i for i, t in enumerate(triples) if t == ("--bind", real(state), real(state))]
+    assert len(rebinds) == 2 and rebinds[1] > at[("--ro-bind", real(home), real(home))]
+    assert "/elsewhere/fh" not in argv
+    profile = sandbox.seatbelt_profile(ws, protected=protected, writable=[str(state)])
+    assert f'(subpath "{real(home)}")' in profile and f'(subpath "{real(ghost)}")' in profile
+    assert f'(require-not (require-any (subpath "{real(state)}")))' in profile
+    assert "require-all" not in sandbox.seatbelt_profile(ws, protected=protected)   # 没有落在里面的可写目录：规则不变
 
 
 def test_scoped_confinement_inherits_readable_dirs():

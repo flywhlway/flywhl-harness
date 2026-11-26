@@ -891,9 +891,9 @@ def test_workspace_inside_the_data_dir_stays_writable(ws):
 
 def test_harness_protects_its_own_data_dir(ws):
     h = make_harness(ws, ["好"], permissions__sandbox="off", data_dir=str(ws.parent / "state"))
-    from flywhl_harness.tools.fs import skill_dirs
+    from flywhl_harness.tools.fs import harness_home
 
-    assert h.confinement.protected == [str(h.data_dir), *skill_dirs()] == h.tools.get("bash").confinement.protected
+    assert h.confinement.protected == [str(h.data_dir), harness_home()] == h.tools.get("bash").confinement.protected
     assert h.confinement.scoped("hook", "x").protected == h.confinement.protected
 
 
@@ -919,6 +919,30 @@ async def test_git_works_but_what_later_runs_on_the_host_stays_read_only(ws):
     assert (await in_box(box, ws, "printf '[core]\\n\\tfsmonitor = x\\n' >> .git/config"))[0] != 0
     assert (await in_box(box, ws, "mv .git renamed"))[0] != 0     # 整个换掉 .git 就绕过了上面两条
     assert not (ws / ".git" / "hooks" / "pre-commit").exists() and (ws / ".git" / "config").read_bytes() == config
+
+
+@real_sandbox
+async def test_flywhl_home_in_the_workspace_stays_read_only_except_state_dirs(ws, monkeypatch):
+    """FLYWHL_HOME 落在工作区里（ws/a/fh）：用户配置（里面的 hook 在沙箱外执行）、技能目录写不进去，还没建的也建不出来；
+    上级目录改名再新建一份同样不行。hook、插件各自的状态目录照常可写。载荷都是临时工作区里的哨兵文件。"""
+    from flywhl_harness.tools.fs import sandbox_protected
+
+    home = ws / "a" / "fh"
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text("原样\n", encoding="utf-8")
+    monkeypatch.setenv("FLYWHL_HOME", str(home))
+    box = Confinement(LEVEL, "deny", protected=sandbox_protected(str(ws / ".flywhl")))
+    assert (await in_box(box, ws, "echo 'x' >> a/fh/config.toml"))[0] != 0
+    await in_box(box, ws, "mkdir -p a/fh/skills/x; touch a/fh/skills/x/notes")
+    assert not (home / "skills" / "x").exists()
+    assert (await in_box(box, ws, "mv a a2"))[0] != 0 and (await in_box(box, ws, "mv a/fh a/fh2"))[0] != 0
+    await in_box(box, ws, "mv a a2; mkdir -p a/fh/skills/x; touch a/fh/skills/x/notes")
+    assert (home / "config.toml").read_text(encoding="utf-8") == "原样\n" and not (ws / "a2").exists()
+    assert not (home / "skills" / "x" / "notes").exists()
+    hook = box.scoped("hook", "t")
+    code, out = await in_box(hook, ws, f"touch {hook.state_dir}/ok && echo ok")
+    assert code == 0 and (hook.state_dir / "ok").exists(), out
+    assert (await in_box(box, ws, "touch elsewhere.txt"))[0] == 0                # 工作区别处照常能写
 
 
 @real_sandbox

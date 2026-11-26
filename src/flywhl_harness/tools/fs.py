@@ -172,11 +172,22 @@ class ReadTool(Tool):
         )
 
 
+def harness_home() -> str:
+    """``FLYWHL_HOME``（解析后）。不导入 config：和 ``sensitive.flywhl_credentials`` 用同一个算法。"""
+    return os.path.realpath(os.path.expanduser(os.environ.get("FLYWHL_HOME") or "~/.flywhl"))
+
+
 def skill_dirs() -> list[str]:
-    """用户技能、用户命令、插件、技能状态目录：写进去的内容会作为可信技能进入以后所有项目的会话，预授权也生效。
-    不导入 config：和 ``sensitive.flywhl_credentials`` 用同一个算法取 ``FLYWHL_HOME``。"""
-    home = os.path.realpath(os.path.expanduser(os.environ.get("FLYWHL_HOME") or "~/.flywhl"))
+    """用户技能、用户命令、插件、技能状态目录：写进去的内容会作为可信技能进入以后所有项目的会话，预授权也生效。"""
+    home = harness_home()
     return [os.path.join(home, d) for d in ("skills", "commands", "plugins", os.path.join("state", "skills"))]
+
+
+def sandbox_protected(data_dir: str) -> list[str]:
+    """沙箱里只读的 harness 位置：数据目录（影子仓库、会话库），以及整个 ``FLYWHL_HOME``——用户配置（里面的 hook 在沙箱外
+    执行）、信任记录、用户指令、技能与插件，写进去都会在沙箱外起作用。``FLYWHL_HOME`` 一般在工作区之外、本来就写不了，
+    落在工作区或临时目录里时（自定义位置、容器、测试）要靠这里。各沙箱自己的状态目录（``FLYWHL_HOME/sandbox/…``）照常可写。"""
+    return [data_dir, harness_home()]
 
 
 _ALLOWED_LINE = re.compile(r"^\s*allowed-tools\s*:.*$", re.M | re.I)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -232,9 +233,10 @@ def test_writing_into_the_user_skill_dir_needs_a_human_and_names_new_preauth(tmp
 
 
 def test_harness_sandbox_keeps_user_skill_dirs_read_only(ws):
-    """用户技能、命令、插件目录登记为沙箱里的只读位置：FLYWHL_HOME 落在工作区里时，沙箱里的 bash 同样写不进去。"""
-    from flywhl_harness.tools.fs import skill_dirs
+    """整个 FLYWHL_HOME（含用户技能、命令、插件目录）登记为沙箱里的只读位置：落在工作区里时，沙箱里的 bash 同样写不进去。"""
+    from flywhl_harness.tools.fs import harness_home, skill_dirs
 
     h = make_harness(ws, [])
-    assert set(skill_dirs()) <= set(h.confinement.protected)
-    assert set(skill_dirs()) <= set(h.tools.get("bash").confinement.protected)     # bash、write、edit 共用的那份
+    for box in (h.confinement, h.tools.get("bash").confinement):                   # 后者是 bash、write、edit 共用的那份
+        assert harness_home() in box.protected
+    assert all(d.startswith(harness_home() + os.sep) for d in skill_dirs())
