@@ -329,3 +329,19 @@ def test_cli_default_loader_matches_the_startup_load(tmp_path, monkeypatch):
     assert {"provider", "permissions.mode", "workspace"} <= trace["cli"]
     cfg2, _ = default_loader(args)(user_data={"budget": {"max_turns": 4}})
     assert cfg2.budget.max_turns == 4 and json.dumps(ce.read_user()[0]) == "{}"   # 试加载不写文件
+
+
+async def test_preview_text_never_carries_a_secret_back(tmp_path):
+    """放宽项会引用 hook 命令和 MCP 启动参数，校验错误会带上写错的那一项：返回之前都要把密钥换掉。"""
+    ce.write_user({"hooks": [{"event": "stop", "command": "python3 a.py --token tok-old-sentinel"}]}, ce.MISSING)
+    _, _, app = _setup(tmp_path)
+    async with _client(app) as c:
+        user = (await c.get("/api/config")).json()["user"]
+        values = {**user, "hooks": [*user["hooks"], {"event": "stop", "command": "python3 b.py --token tok-new-sentinel"}],
+                  "mcp_servers": {"m": {"command": "srv-sentinel", "args": ["--api-key", "k-mcp-sentinel"]}}}
+        r = (await c.post("/api/config/preview", json={"values": values})).json()
+        assert r["risky"] and "tok-new-sentinel" not in json.dumps(r) and "k-mcp-sentinel" not in json.dumps(r), r
+        bad = {**user, "mcp_servers": {"m": {"command": "srv", "nope": 1, "env": {"SVC_TOKEN": "env-sentinel"}}}}
+        r = (await c.post("/api/config/preview", json={"values": bad})).json()
+        assert r["errors"] and "env-sentinel" not in json.dumps(r), r
+        assert "tok-old-sentinel" not in (await c.get("/api/config")).text

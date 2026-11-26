@@ -80,10 +80,12 @@ def config_router(pool: HarnessPool, *, policy: str = "full") -> APIRouter:
     def evaluate(values: dict[str, Any]) -> dict[str, Any]:
         """校验 + 在每个已打开的项目上试加载 + 放宽判定。不写文件。"""
         old, base, err = current_user()
+        hidden = ce.secret_values(old) | ce.secret_values(values)
         try:
             new = ce.unmask(values, old)
         except ValueError as e:
-            return {"errors": {"_": str(e)}, "values": None, "base": base}
+            return {"errors": {"_": ce.scrub(str(e), hidden)}, "values": None, "base": base}
+        hidden |= ce.secret_values(new)
         errors = ce.validate(new)
         if not errors:
             nested = ce.unflatten(new)
@@ -96,6 +98,9 @@ def config_router(pool: HarnessPool, *, policy: str = "full") -> APIRouter:
                     name = (pool.project(pid).name if pool.project(pid) else pid)
                     errors[f"@{pid}"] = f"项目 {name} 按新配置加载失败：{e}"
         risky = ce.loosened(old_config(old), ce.user_config(ce.unflatten(new))) if not errors else []
+        # 放宽项会引用 hook 命令、MCP 启动参数，错误信息会带上写错的值：返回之前把密钥换掉（摘要按换过的算）
+        risky = [ce.scrub(line, hidden) for line in risky]
+        errors = {k: ce.scrub(v, hidden) for k, v in errors.items()}
         changed = sorted(k for k in {*old, *new} if old.get(k) != new.get(k))
         return {"errors": errors, "values": new, "base": base, "file_error": err, "risky": risky,
                 "digest": ce.digest_of(risky), "changed": changed, "warnings": warnings(new, changed)}
@@ -128,7 +133,7 @@ def config_router(pool: HarnessPool, *, policy: str = "full") -> APIRouter:
         try:
             cfg, pending = pool.load_for(pid, trace=trace)
         except Exception as e:   # noqa: BLE001 —— 页面照样能打开，把错误显示出来
-            cfg, pending, load_error = (h.config if h is not None else None), None, str(e)
+            cfg, pending, load_error = (h.config if h is not None else None), None, ce.scrub(str(e), ce.secret_values(user))
         effective = ce.config_values(cfg) if cfg is not None else {}
         running = ce.config_values(h.config) if h is not None else effective
         return {
@@ -207,7 +212,7 @@ def config_router(pool: HarnessPool, *, policy: str = "full") -> APIRouter:
         except ce.ConfigConflict as e:
             raise HTTPException(409, {"code": "conflict", "message": str(e)}) from None
         except ValueError as e:   # 序列化不了（null 值等）
-            raise HTTPException(422, {"code": "invalid", "errors": {"_": str(e)}}) from None
+            raise HTTPException(422, {"code": "invalid", "errors": {"_": ce.scrub(str(e), ce.secret_values(out["values"]))}}) from None
         pool.note_saved()
         status = await pool.apply_all()
         return {"ok": True, "base": base, "changed": out["changed"], "status": status}
@@ -258,7 +263,8 @@ def config_router(pool: HarnessPool, *, policy: str = "full") -> APIRouter:
         try:
             cfg, _ = pool.load_for(pid, user_data=user_data)
         except Exception as e:   # noqa: BLE001
-            raise HTTPException(409, f"配置加载失败：{e}") from None
+            hidden = ce.secret_values(ce.flatten(user_data)) if user_data else ce.secret_values(current_user()[0])
+            raise HTTPException(409, f"配置加载失败：{ce.scrub(str(e), hidden)}") from None
         if testing.locked():
             raise HTTPException(429, "上一次测试还没结束")
         async with testing:

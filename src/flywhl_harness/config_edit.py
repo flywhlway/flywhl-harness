@@ -497,9 +497,15 @@ _INLINE_SECRET = re.compile(
 _DEEP_KEYS = ("hooks", "mcp_servers", "extra_body", "web.backend", "verify_command", "base_url")
 
 
-def _secret_key(name: str) -> bool:
-    """键名像密钥：API_TOKEN、auth_token、Authorization。以 _env 结尾的是“去哪个环境变量取”，存的是变量名，不打码。"""
-    return bool(_SECRET_NAME.search(name)) and not name.lower().endswith("_env")
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+
+def _secret_key(name: str, value: Any) -> bool:
+    """键名像密钥（API_TOKEN、auth_token、Authorization）且值是非空字符串。
+    例外只有一种：键名以 _env 结尾、值本身就是个环境变量名（api_key_env = "BOCHA_API_KEY"），存的是“去哪取”。"""
+    if not (isinstance(value, str) and value and _SECRET_NAME.search(name)):
+        return False
+    return not (name.lower().endswith("_env") and _ENV_NAME.fullmatch(value))
 
 
 def _inline_secrets(s: str) -> list[str]:
@@ -515,7 +521,7 @@ def _mask_text(s: str) -> str:
 
 def _deep_mask(v: Any) -> Any:
     if isinstance(v, dict):
-        return {k: (MASK if _secret_key(str(k)) and isinstance(x, str) and x else _deep_mask(x)) for k, x in v.items()}
+        return {k: (MASK if _secret_key(str(k), x) else _deep_mask(x)) for k, x in v.items()}
     if isinstance(v, list):
         out: list[Any] = []
         for i, x in enumerate(v):
@@ -605,6 +611,33 @@ def unmask(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
 def redact_text(s: str) -> str:
     """单独一段文字（设置页上的 hook 命令）里的密钥打码。"""
     return _mask_text(s)
+
+
+def secret_values(flat: dict[str, Any]) -> set[str]:
+    """打码会隐藏掉的原值。接口返回的说明文字（放宽项、校验错误）里出现它们也要换掉：
+    放宽项会引用 hook 命令、MCP 的启动参数，校验错误会带上写错的那一项。"""
+    out: set[str] = set()
+
+    def walk(v: Any, m: Any) -> None:
+        if isinstance(v, dict) and isinstance(m, dict):
+            for k, x in v.items():
+                walk(x, m.get(k))
+        elif isinstance(v, list) and isinstance(m, list):
+            for x, y in zip(v, m, strict=False):
+                walk(x, y)
+        elif isinstance(v, str) and isinstance(m, str) and v != m:
+            out.update([v] if m == MASK else _inline_secrets(v))
+
+    for k, v in flat.items():
+        walk(v, _mask_value(k, v))
+    return out
+
+
+def scrub(text: str, secrets: Iterable[str]) -> str:
+    """说明文字里的密钥换成占位符：已知的原值（含 repr 转义后的写法），再按“像密钥的参数后面那一段”兜底。"""
+    for v in sorted({x for x in secrets if len(x) >= 3}, key=len, reverse=True):
+        text = text.replace(v, MASK).replace(repr(v)[1:-1], MASK)
+    return _mask_text(text)
 
 
 # ====================================================================== TOML
@@ -781,5 +814,6 @@ def sources(trace: dict[str, Any]) -> dict[str, list[str]]:
 
 
 __all__ = ["FIELDS", "GROUPS", "MASK", "MISSING", "POLICIES", "SOURCE_LABELS", "ConfigConflict", "Field", "config_values",
-           "digest_of", "dumps_toml", "file_digest", "flatten", "get_path", "loosened", "mask", "read_user", "redact_text", "schema",
-           "schema_map", "sources", "unflatten", "unmask", "user_config", "user_file", "validate", "write_user"]
+           "digest_of", "dumps_toml", "file_digest", "flatten", "get_path", "loosened", "mask", "read_user", "redact_text",
+           "schema", "schema_map", "scrub", "secret_values", "sources", "unflatten", "unmask", "user_config", "user_file",
+           "validate", "write_user"]
