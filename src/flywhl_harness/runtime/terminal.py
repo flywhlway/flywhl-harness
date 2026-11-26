@@ -400,6 +400,10 @@ class TerminalManager:
             raise TerminalError(404, "终端不存在或已经回收")
         return t
 
+    def count(self, project: str) -> int:
+        """这个项目里还活着的终端数（项目列表显示，移除项目前检查）"""
+        return sum(1 for t in self.terms.values() if t.project == project and t.alive)
+
     def list(self, project: str) -> list[dict[str, Any]]:
         self._prune()
         return [t.info() for t in sorted(self.terms.values(), key=lambda x: x.created) if t.project == project]

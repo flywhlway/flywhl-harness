@@ -164,8 +164,9 @@ function projectCard(p, app, home) {
     p.trusted ? `<span class="badge success">${icon("shieldCheck")}已信任</span>` : `<span class="badge warning">${icon("shieldAlert")}未信任</span>`,
     p.active_runs ? `<span class="badge brand">${p.active_runs} 个运行中</span>` : "",
     p.pending_approvals ? `<span class="badge warning">${p.pending_approvals} 个待审批</span>` : "",
+    p.terminals ? `<span class="badge outline">${icon("terminal")}${p.terminals} 个终端</span>` : "",
   ].join("");
-  const busy = p.active_runs > 0;
+  const busy = p.active_runs > 0 ? "有运行中的任务，结束后再移除" : p.terminals > 0 ? "还有打开的终端，关掉后再移除" : "";
   return `<li class="project-card" data-pid="${esc(p.id)}">
     <div class="pc-head"><span class="pc-name">${esc(p.name)}</span>${badges}</div>
     <div class="pc-root mono" title="${esc(p.root)}">${esc(shortPath(p.root, home))}</div>
@@ -176,7 +177,7 @@ function projectCard(p, app, home) {
       <button class="btn sm ghost" type="button" data-pa="pin" aria-pressed="${p.pinned}">${icon("lock", "sm")}${p.pinned ? "取消置顶" : "置顶"}</button>`}
       ${p.trusted ? "" : `<button class="btn sm ghost" type="button" data-pa="trust">${icon("shieldCheck", "sm")}信任…</button>`}
       ${p.warnings?.length ? `<button class="btn sm ghost" type="button" data-pa="trust-config">${icon("shieldAlert", "sm")}查看配置…</button>` : ""}
-      ${p.default ? "" : `<button class="btn sm danger-outline" type="button" data-pa="remove"${busy ? ' disabled data-tip="有运行中的任务，结束后再移除"' : ""}>${icon("x", "sm")}移除</button>`}
+      ${p.default ? "" : `<button class="btn sm danger-outline" type="button" data-pa="remove"${busy ? ` disabled data-tip="${busy}"` : ""}>${icon("x", "sm")}移除</button>`}
     </div></li>`;
 }
 

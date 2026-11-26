@@ -425,3 +425,22 @@ async def test_shutdown_with_the_console_open_still_hangs_up_terminals(server):
             await ws.close()
     assert t.closed and not t.alive and group_gone(t.proc.pid)
     assert server.mgr.terms == {}
+
+
+async def test_project_list_counts_terminals_and_removal_waits_for_them(server, iso):
+    """项目列表显示每个项目还活着的终端数；项目里还有终端时不能移除，关掉以后才行。"""
+    other = iso.root.parent / "other"
+    other.mkdir()
+    pid = (await server.c.post("/api/projects", json={"path": str(other)})).json()["id"]
+
+    def count(projects, p):
+        return next(x["terminals"] for x in projects if x["id"] == p)
+
+    tid = (await server.c.post(f"/api/p/{pid}/terms", json={})).json()["tid"]
+    projects = (await server.c.get("/api/projects")).json()
+    assert count(projects, pid) == 1 and count(projects, server.pid) == 0
+    r = await server.c.delete(f"/api/projects/{pid}")
+    assert r.status_code == 409 and "终端" in r.json()["detail"]
+    assert (await server.c.delete(f"/api/p/{pid}/terms/{tid}")).json() == {"ok": True}
+    assert count((await server.c.get("/api/projects")).json(), pid) == 0
+    assert (await server.c.delete(f"/api/projects/{pid}")).status_code == 200

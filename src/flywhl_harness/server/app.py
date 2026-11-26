@@ -704,6 +704,8 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
 
     app = FastAPI(title="flywhl-harness", version=__version__, lifespan=lifespan)
     app.state.projects, app.state.file_events, app.state.terminals = projects, file_events, terminals
+    if terminals is not None:
+        projects.terminal_count = terminals.count
     closing = asyncio.Event()
 
     def begin_shutdown() -> None:

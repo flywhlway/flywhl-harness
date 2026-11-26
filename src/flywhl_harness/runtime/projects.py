@@ -383,6 +383,9 @@ class HarnessPool:
         self._locks: dict[str, asyncio.Lock] = {}
         # 项目事件（open / close / trust / trust-config）的订阅者：控制台的变更推送把它们转给页面
         self.listeners: list[Callable[[str, str], None]] = []
+        # 项目里还活着的终端数：开了集成终端时由 create_app 换成 TerminalManager.count。
+        # 终端不依赖 Harness，所以按 LRU 关掉项目不受影响；只有移除项目时要先关终端
+        self.terminal_count: Callable[[str], int] = lambda pid: 0
         now = time.time()
         root = default.workspace_root
         self._default_record = Project(self.default_id, root.name or str(root), str(root), now, now)
@@ -430,7 +433,7 @@ class HarnessPool:
 
     @staticmethod
     def busy(h: Harness) -> bool:
-        """有活动 Run（包括 run_end hook 还在收尾的）。终端接入后也算在这里。"""
+        """有活动 Run（包括 run_end hook 还在收尾的）。终端不算：它不依赖 Harness，见 ``terminal_count``。"""
         return bool(h._active) or bool(h._winding_down)
 
     @staticmethod
@@ -446,7 +449,7 @@ class HarnessPool:
         return {**project.to_dict(), "default": project.id == self.default_id, "registered": registered, "open": h is not None,
                 "trusted": trusted, "active_runs": self.active_runs(h) if h is not None else 0,
                 "pending_approvals": len(h.store.list_approvals("pending")) if h is not None else 0,
-                "terminals": 0, "warnings": list(pending.risky) if pending else [],
+                "terminals": self.terminal_count(project.id), "warnings": list(pending.risky) if pending else [],
                 "config_trust": {"path": str(pending.path), "digest": pending.digest} if pending else None}
 
     # ---------------------------------------------------------------- 打开与关闭
@@ -578,6 +581,8 @@ class HarnessPool:
         entry = self._open.get(pid)
         if entry is not None and self.busy(entry.harness):
             raise ProjectBusy("项目里有正在运行的任务，结束后再移除")
+        if n := self.terminal_count(pid):
+            raise ProjectBusy(f"项目里还有 {n} 个打开的终端，关掉后再移除")
         await self.close(pid)
         return self.registry.remove(pid)
 
