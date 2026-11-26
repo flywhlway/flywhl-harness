@@ -531,8 +531,9 @@ class Skill:
 
 
 def read_regular(p: Path, limit: int = MAX_SKILL_BYTES) -> bytes:
-    """只读普通文件、不跟随软链接、有大小上限。"""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    """只读普通文件、不跟随软链接、有大小上限。O_NONBLOCK：FIFO 不等写入端、立刻打开，再按不是普通文件拒绝——
+    阻塞打开的话，不可信仓库里放一个名叫 SKILL.md 的 FIFO 就能把技能发现连同会话一起卡住。普通文件不受它影响。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(p, flags)
     except OSError as e:

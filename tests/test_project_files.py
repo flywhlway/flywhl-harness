@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from flywhl_harness.config import HarnessConfig, UntrustedConfigWarning
-from flywhl_harness.prompts import find_project_context, find_skills
+from flywhl_harness.prompts import find_project_context
+from flywhl_harness.skills.catalog import discover
 
 from .conftest import make_harness
 
@@ -23,6 +24,11 @@ def git_init(path: Path) -> None:
 
 def texts(workspace: Path) -> list[str]:
     return [text for _, text in find_project_context(workspace)]
+
+
+def skill_descriptions(workspace: Path) -> list[str]:
+    """项目技能里能用的那些。读不了的列在目录里、带上原因，不影响别的技能和会话。"""
+    return [s.description for s in discover(workspace, trusted=True).usable() if s.source == "project"]
 
 
 @pytest.fixture
@@ -124,14 +130,15 @@ def test_skill_cannot_link_out_of_the_project(repo, tmp_path):
     outside.write_text(f"---\ndescription: {SECRET}\n---\n", encoding="utf-8")
     (repo / "skills" / "x").mkdir(parents=True)
     (repo / "skills" / "x" / "SKILL.md").symlink_to(outside)
-    with pytest.warns(UserWarning, match="SKILL.md"):
-        assert find_skills(repo) == []
+    cat = discover(repo, trusted=True)
+    assert cat.get("x") is None and "项目之外" in cat.lookup("x").error
+    assert SECRET not in str(cat.summary())
 
 
 def test_skill_inside_the_project_still_loads(repo):
     (repo / "skills" / "x").mkdir(parents=True)
     (repo / "skills" / "x" / "SKILL.md").write_text("---\ndescription: 发布流程\n---\n", encoding="utf-8")
-    assert [s["description"] for s in find_skills(repo)] == ["发布流程"]
+    assert skill_descriptions(repo) == ["发布流程"]
 
 
 def broken_directory(path: Path) -> None:
@@ -176,7 +183,7 @@ def test_broken_skill_does_not_stop_the_session(repo, make):
     (repo / "skills" / "good").mkdir()
     (repo / "skills" / "good" / "SKILL.md").write_text("---\ndescription: 发布流程\n---\n", encoding="utf-8")
     make(repo / "skills" / "bad" / "SKILL.md")
-    assert [s["description"] for s in find_skills(repo)] == ["发布流程"]
+    assert skill_descriptions(repo) == ["发布流程"]
 
 
 @pytest.mark.parametrize("make", BROKEN)

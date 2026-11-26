@@ -141,9 +141,13 @@ class FileEntry:
     sha: str = ""
 
 
+# scan_tree 已按 lstat 拒绝了链接和特殊文件；O_NONBLOCK 管的是查完之后被换成 FIFO 的空档：不等写入端，读到的是空
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
 def _sha_file(p: Path) -> str:
     h = hashlib.sha256()
-    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(p, _READ_FLAGS)
     with os.fdopen(fd, "rb") as f:
         while chunk := f.read(1 << 20):
             h.update(chunk)
@@ -485,7 +489,7 @@ def _copy_tree(src: Path, dst: Path, entries: list[FileEntry]) -> None:
     for e in entries:
         target = dst / e.rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(src / e.rel, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(src / e.rel, _READ_FLAGS)
         with os.fdopen(fd, "rb") as fi, open(target, "xb") as fo:
             shutil.copyfileobj(fi, fo)
         os.chmod(target, 0o555 if e.exec else 0o444)   # 版本目录不改：文件只读（目录保持可写，清理时删得掉）
