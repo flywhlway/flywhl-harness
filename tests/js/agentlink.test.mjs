@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  AgentActivity, EDITED_FOR, EDITING_MAX, agentBadge, agentEvent, formatMention, mentionAt, pasteRefusal, relPath, selectionBlock,
+  AgentActivity, EDITED_FOR, EDITING_MAX, agentBadge, agentEvent, codePoint, formatMention, mentionAt, pasteRefusal, relPath, revealNonAscii,
+  selectionBlock,
 } from "../../src/flywhl_harness/web/ide/agentlink.js";
 
 /** 假计时器：advance(ms) 依次触发到期的回调 */
@@ -127,12 +128,30 @@ test("选区代码块：语言、行号范围；正文里有 ``` 时围栏加长
   assert.ok(md.startsWith("````markdown r.md:L1-L3\n") && md.endsWith("\n````\n"));
 });
 
-test("粘贴到终端：多行、控制字符、不可见格式字符都拒绝，Tab 可以", () => {
+test("粘贴到终端：多行、控制字符（含 Tab）、怪空白、看不见的字符都拒绝", () => {
   assert.equal(pasteRefusal("ls -la"), "");
-  assert.equal(pasteRefusal("printf 'a\\tb'\tx"), "");
+  assert.equal(pasteRefusal("printf 'a\\tb'"), "", "转义写法的 \\t 是普通字符");
   assert.equal(pasteRefusal('touch "$TMPDIR/s"'), "");
-  for (const bad of ["echo a\necho b", "echo a\r", "echo \u001b[31m", "a\u0007", "a\u007f", "a\u0085b", "ls ‮ txt", "a​b", "﻿ls", "", "   ", null]) {
-    assert.notEqual(pasteRefusal(bad), "", JSON.stringify(bad));
+  assert.equal(pasteRefusal('git commit -m "中文说明"'), "", "普通的非 ASCII 字符可以");
+  const bad = {
+    多行: ["echo a\necho b", "echo a\r"],
+    控制: ["echo \u001b[31m", "a\u0007", "a\u007f", "a\u0085b", "a\tb"],
+    空白: ["rm\u00a0a", "ls\u3000-la", "a\u2009b"],
+    看不见: ["ls \u202e txt", "a\u200bb", "\ufeffls", "a\u00adb", "a\u061cb", "a\u2066b\u2069", "a\u{E0041}b",
+      "a\ufe0fb", "a\u3164b", "a\u2028b", "a\u2029b", "a\ue000b", "a\ud800b", "a\u0378b"],
+    空: ["", "   ", null],
+  };
+  for (const [kind, list] of Object.entries(bad)) {
+    for (const s of list) assert.notEqual(pasteRefusal(s), "", `${kind}：${JSON.stringify(s)}`);
   }
   assert.match(pasteRefusal("a".repeat(4001)), /太长/);
+});
+
+test("确认框的码位核对：全 ASCII 不显示；非 ASCII 字符拆成码位，和命令里写着的 \\u{...} 分得开", () => {
+  assert.equal(revealNonAscii("ls -la"), null);
+  assert.deepEqual(revealNonAscii("curl exаmple.com"), ["curl ex", 0x430, "mple.com"]);
+  assert.deepEqual(revealNonAscii("echo \\u{4F60} 你"), ["echo \\u{4F60} ", 0x4f60]);
+  assert.deepEqual(revealNonAscii("echo 😀"), ["echo ", 0x1f600], "按码位，不按 UTF-16 单元");
+  assert.equal(codePoint(0x430), "U+0430");
+  assert.equal(codePoint(0x1f600), "U+1F600");
 });

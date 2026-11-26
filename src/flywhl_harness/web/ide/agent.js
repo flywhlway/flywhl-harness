@@ -7,7 +7,7 @@ import { icon } from "../lib/icons.js";
 import { RUN_STATUS } from "../lib/meta.js";
 import { announce, dialog, openMenu, toast } from "../lib/ui.js";
 import { mountSession } from "../views/session.js";
-import { pasteRefusal } from "./agentlink.js";
+import { codePoint, pasteRefusal, revealNonAscii } from "./agentlink.js";
 import { registerPanel, withWorkbench } from "./shell.js";
 
 export function registerSessionPanel() {
@@ -101,8 +101,17 @@ export async function pasteToTerminal(app, cmd) {
   if (why) { toast(why, { title: "没有粘贴到终端", tone: "warning", timeout: 8000 }); return false; }
   const term = app.info.capabilities?.terminal;
   if (!term?.enabled) { toast(term?.reason || "这个服务没有启用集成终端", { title: "终端不可用", tone: "warning" }); return false; }
-  const body = h("pre", { class: "code-block paste-preview" });
-  body.textContent = cmd;
+  const body = h("div", {});
+  const pre = h("pre", { class: "code-block paste-preview", dir: "ltr" });
+  pre.textContent = cmd;
+  body.append(pre);
+  const parts = revealNonAscii(cmd);
+  if (parts) {
+    // 非 ASCII 字符逐个标出码位：形近字（西里尔字母 а 和拉丁字母 a）、从右到左的文字在上面看不出来
+    const cps = h("pre", { class: "code-block paste-preview paste-reveal", dir: "ltr", "aria-label": "非 ASCII 字符按码位列出" });
+    for (const x of parts) cps.append(typeof x === "string" ? document.createTextNode(x) : h("span", { class: "cp" }, codePoint(x)));
+    body.append(h("p", { class: "paste-note" }, "命令里有非 ASCII 字符，下面按码位逐个标出，核对一下和你想要的一致："), cps);
+  }
   const ok = await dialog({ title: "粘贴到终端？", iconName: "terminal",
     desc: "命令会写进当前终端的输入行，不会自动执行。看清楚再自己按 Enter。", body, confirmText: "粘贴" });
   if (!ok) return false;

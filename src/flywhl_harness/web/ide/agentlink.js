@@ -173,17 +173,44 @@ export function selectionBlock({ path, lang = "", text, from, to }) {
 }
 
 // ====================================================================== 粘贴到终端
-// C0 控制字符（Tab 除外）、DEL、C1 控制字符；以及能让确认框里显示的和真正粘贴的看起来不一样的格式字符
-// （零宽字符、双向文本控制符、BOM）
-const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/;
-const INVISIBLE = /[​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
+// 目标：确认框里看到的就是真正粘贴进去的。所以按 Unicode 类别拒绝，而不是列举几个“危险字符”：
+// - 控制字符：C0（含 Tab：没开括号粘贴的 shell 会把它当补全键）、DEL、C1；
+// - 普通空格以外的空白（不换行空格、全角空格……）：看起来是空格，shell 却当成文字的一部分；
+// - 看不见或会改变显示的字符：格式字符 Cf（零宽、双向文本控制、BOM、软连字符、标签字符）、
+//   默认可忽略的字符（变体选择符、谚文填充符）、行 / 段分隔符、私用区、未分配码位、孤立代理项。
+// 剩下的非 ASCII 字符（中文、希伯来文等）允许，但确认框会按码位逐个列出（revealNonAscii），
+// 防止形近字和从右到左的文字让显示顺序和实际顺序不一致。
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const ODD_SPACE = /(?! )\p{Zs}/u;
+const INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}\p{Bidi_Control}]/u;
 
 /** 返回拒绝的原因；可以粘贴时返回空串 */
 export function pasteRefusal(cmd) {
   if (typeof cmd !== "string" || !cmd.trim()) return "命令是空的";
   if (/[\r\n]/.test(cmd)) return "命令有多行：粘贴进终端时换行会让它直接执行，只能粘贴单行命令";
-  if (CONTROL.test(cmd)) return "命令里有控制字符（比如 ESC），可能改变终端的行为，不能粘贴";
-  if (INVISIBLE.test(cmd)) return "命令里有看不见的格式字符（零宽字符或双向文本控制符），确认框里看到的可能和真正粘贴的不一样";
+  if (CONTROL.test(cmd)) return "命令里有控制字符（比如 ESC、Tab），可能改变终端的行为，不能粘贴";
+  if (ODD_SPACE.test(cmd)) return "命令里有不是普通空格的空白（比如不换行空格、全角空格）：看起来是空格，shell 却当成文字";
+  if (INVISIBLE.test(cmd)) return "命令里有看不见的字符（零宽字符、双向文本控制符、变体选择符等），确认框里看到的可能和真正粘贴的不一样";
   if (cmd.length > 4000) return "命令太长（超过 4000 个字符），请复制后自己粘贴";
   return "";
 }
+
+/**
+ * 命令里有非 ASCII 字符时，拆成片段给确认框逐个标出码位：ASCII 连续段是字符串，非 ASCII 字符是码位数字。
+ * 全是 ASCII 时返回 null。用片段而不是拼成 "\u{...}" 文本，免得和命令里本来就写着的 \u{...} 混淆。
+ */
+export function revealNonAscii(cmd) {
+  if (!/[^\x20-\x7e]/.test(cmd)) return null;
+  const parts = [];
+  for (const ch of cmd) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x20 && cp <= 0x7e) {
+      if (typeof parts.at(-1) === "string") parts[parts.length - 1] += ch;
+      else parts.push(ch);
+    } else parts.push(cp);
+  }
+  return parts;
+}
+
+/** 码位的写法：U+4F60 */
+export const codePoint = (cp) => "U+" + cp.toString(16).toUpperCase().padStart(4, "0");

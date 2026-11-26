@@ -1149,7 +1149,9 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 
 /* 时间线卡片里跳到工作台的按钮 */
 .tool-ide-acts { display: flex; flex-wrap: wrap; gap: 6px; }
-.paste-preview { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.paste-preview { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); unicode-bidi: isolate; }
+.paste-note { margin: 10px 0 6px; font-size: var(--fs-sm); color: var(--text-2); }
+.paste-reveal .cp { padding: 0 3px; margin: 0 1px; border-radius: 3px; background: var(--warning-soft); color: var(--warning); font-size: var(--fs-xs); }
 
 /* 状态栏 */
 .wb-statusbar { height: 24px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 10px; border-top: 1px solid var(--border); background: var(--surface); font-size: var(--fs-xs); color: var(--text-3); }
