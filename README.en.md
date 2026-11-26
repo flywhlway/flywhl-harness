@@ -61,6 +61,8 @@ flywhl chat --model kimi:kimi-k2.6   # also dashscope:qwen3.8-flash, minimax:Min
 For Anthropic's official SDK, install the extra with `pipx install 'flywhl-harness[anthropic]'`, then use
 `--model anthropic:claude-opus-5-5`.
 
+The console also has a workbench: project switcher, file tree, editor and integrated terminal next to the session panel. The terminal and recursive file watching need `pipx install 'flywhl-harness[ide]'`. The terminal is your own shell, outside the sandbox; it is on by default only on loopback, and `--expose` needs an explicit `--terminal`. See the [quickstart](docs/en/guide/quickstart.md).
+
 The access token is on by default, even on loopback. It is stored in `~/.flywhl/server_token` and survives restarts.
 The first run in a directory asks once whether you trust the workspace. Saying no still works; writes and external actions after the
 agent has read files then need a person. `--trust` skips the question.
