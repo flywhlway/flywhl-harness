@@ -16,6 +16,13 @@ Stop hook 和验收命令只看追问之后的回复。每个 Run 最多追问�
 
 **hook 的事件名拼错、命令为空时，加载配置直接报错。** 以前 `event = "pre_tool_us"` 照常加载，hook 永远不触发：守卫型 hook 等于没装。事件名只认 `session_start`、`user_prompt_submit`、`pre_tool_use`、`post_tool_use`、`stop`、`subagent_stop`、`pre_compact`、`run_end`。
 
+**技能清单移出项目指令，变成独立的前缀消息。** 新会话里，技能清单排在项目指令之后、记忆快照之前，按会话冻结；
+会话中途新增、修改的技能以一条变化提醒送达。技能与记忆的变化提醒都排在这次输入的前面，人的输入仍是模型最后看到的一条；
+输入被 UserPromptSubmit hook 拦下时提醒照样写进历史，以后不会漏掉。
+
+**写 `~/.flywhl/skills`、`commands`、`plugins` 要人当场确认，bash 写项目的 `.claude/` 或 `SKILL.md` 要确认。**
+写进去的内容以后每个会话都会读到，用户技能还能预授权。bypass 模式也一样；`auto_approve` 规则和 `--approve-outside` 不放行。
+
 ### 新增
 
 **长期记忆。** 跨会话记住用户的偏好与纠正（所有项目共用）和项目里不显而易见的事实（按项目），设计见文档“31 长期记忆与短期记忆”。
@@ -31,6 +38,16 @@ Stop hook 和验收命令只看追问之后的回复。每个 Run 最多追问�
 - CLI：`flywhl memory list | show | path | rm | export | projects | adopt`。
 - 导出轨迹默认不带记忆正文，`flywhl trace --include-memory` 才带；回放不读写真实的记忆目录。
 - 配置 `[memory]`：`enabled`、`auto_save`、`user_instructions`、`dir`。项目的 `flywhl.toml` 只能写 `auto_save = false`。
+
+**技能与插件。** 格式与 Claude Code 的技能（Agent Skills）、插件、插件市场兼容，设计见文档“32 技能与插件”。
+
+- 技能来源：用户（`~/.flywhl/skills`、`~/.flywhl/commands`）、额外目录（`skills.extra_dirs`）、项目（`.claude/skills`、`.claude/commands` 等）、插件（`插件:名字`）。同名时用户优先；仓库里的技能跟随工作区信任。
+- 模型用 `skill` 工具按需加载正文与支持文件；用户在控制台或 CLI 输入 `/名字 参数` 直接调用。加载过的技能不被上下文清理清掉，压缩后保留原文节选。
+- `allowed-tools` 只收 `Bash(具体命令)` 与工作区内的 `Write` / `Edit`，到下一条人的输入为止；仓库里的技能和额外目录里的永远不预授权。`disallowed-tools` 任何来源都生效。
+- 插件：装上不启用，启用就是看过确认页并回传它的摘要；更新后摘要变了进入待确认；停用立即生效。支持技能、命令、Claude Code 写法的 command 型 hook、stdio 的 MCP 服务器，hook 与 MCP 在系统沙箱里运行、默认禁网（`skills.plugin_network` 点名放行）。
+- 市场：本地目录、GitHub、https git；`local`、`official`、`anthropic*`、`claude-*` 只留给 GitHub 上 `anthropics/*` 的市场。
+- 控制台「技能」页（技能、插件、市场三个标签）；CLI `flywhl skills list | show | path`、`flywhl plugin …`、`flywhl plugin marketplace …`。
+- 配置 `[skills]`：`project`、`extra_dirs`、`disabled`、`ignore_hooks`、`plugins`、`plugin_network`。项目的 `flywhl.toml` 只能写 `project = false`。
 
 **压缩前转存提醒。** 水位到压缩阈值的 85% 时提醒一次：先把用户说过的长期偏好、项目事实存进长期记忆。存不了时不提醒，包括子代理、plan 模式、关了自动保存、带污点又无人值守。提醒和压缩撞在同一轮时，压缩推迟一轮。
 压缩摘要里列出本段写入过的记忆；读过、改过的文件清单分别只保留最近 50、200 个。
@@ -81,6 +98,17 @@ Stop hook 和验收命令只看追问之后的回复。每个 Run 最多追问�
   有问题时，控制台的项目卡片和切换器标出来，`flywhl serve`、`run`、`chat` 启动时在终端提示，两处都给出隔离办法（停服务、
   把会话库改名挪开、`git rm --cached` 取消跟踪、重启新建）；中断的运行不自动继续。只提示，不删除、不移动任何文件。
   升级前就有、没被跟踪的会话库，第一次检查时按本机建的处理。
+- **整个 `FLYWHL_HOME` 在命令沙箱里只读。** 它一般在工作区之外；落在工作区或临时目录里时（自定义位置、容器），沙箱里的 bash
+  以前能改用户配置（里面的 hook 在沙箱外执行）、信任记录，或者留下可信、能预授权的用户技能。现在整个目录只读；
+  Linux 上从工作区到它的每一级目录都挂到自己身上，改名再新建一份也不行，还不存在的盖一层只读的空 tmpfs。
+  hook、插件各自的状态目录照常可写。
+- **hook 与 MCP 服务器的沙箱状态目录换不成符号链接。** 以前在 macOS 上，它们能在沙箱里删掉自己的状态目录
+  （`~/.flywhl/sandbox/…`）、换成指向家目录的符号链接，下一次启动时沙箱放行的就是家目录。现在目录本身删不掉、
+  换不了；启动前查到它（或上一级）是符号链接时拒绝执行，提示删掉链接。
+- **插件的 hook 只能收紧。** PreToolUse 的插件 hook 出错按拒绝处理，`allow` 当作不干预；审批人改过参数后，插件 hook 再改写要重新申请。
+  控制台 safe 策略下，停用、卸载带 hook 的插件算放宽。插件停用后，它的技能装上的放行立即失效。
+- **市场条目只能指向公网。** 解析到回环、私网、保留地址的拒绝，并钉住解析结果防 DNS 重绑定（需要 git ≥ 2.37）；git 拉取不读全局配置、
+  不跑 hook、不检出链接，链接与子模块拒绝。保留名的市场只能按分支、标签取，不能按提交号或 `pull/…`。
 - 控制台保存的密钥文件 `secrets.toml` 和它的临时文件列入凭据清单，`FLYWHL_HOME` 指到别处时同样生效：文件工具读写一律拒绝，开着命令沙箱时 bash 也读不到。配置接口返回前打码，除了键名像密钥的值，`--token` 一类参数后面的值、地址里的 `user:pass@`、放宽项和校验错误里出现的原值也换成占位符。设置页上的 hook 命令和验收命令同样打码。
 
 ## [0.3.0] - 2026-11-19
