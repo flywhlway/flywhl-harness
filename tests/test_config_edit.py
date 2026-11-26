@@ -328,3 +328,13 @@ def test_scrub_replaces_known_values_even_inside_a_repr():
     hidden = ce.secret_values({"mcp_servers": {"m": {"command": "srv", "args": ["--api-key", "k-sentinel"]}}})
     assert hidden == {"k-sentinel"}
     assert "k-sentinel" not in ce.scrub(str(["srv", "--api-key", "k-sentinel"]), hidden)
+
+
+def test_a_misspelt_hook_event_is_an_error_not_a_silent_no_op():
+    from flywhl_harness.config import HOOK_EVENTS
+    from flywhl_harness.policy.hooks import HookEvent
+
+    assert set(HOOK_EVENTS) == {v for k, v in vars(HookEvent).items() if k.isupper()}
+    errors = ce.validate({"hooks": [{"event": "pre_tool_us", "command": "true"}]})
+    assert "pre_tool_use" in errors["hooks"]
+    assert "command" in ce.validate({"hooks": [{"event": "stop", "command": " "}]})["hooks"]

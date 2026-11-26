@@ -223,6 +223,11 @@ def check_durability(value: Any) -> str:
     return value
 
 
+# 与 policy.hooks.HookEvent 一致（测试核对）；配置层不依赖策略层
+HOOK_EVENTS = ("session_start", "user_prompt_submit", "pre_tool_use", "post_tool_use", "stop", "subagent_stop",
+               "pre_compact", "run_end")
+
+
 @dataclass
 class HookConfig:
     """进程外命令 hook（协议与 Claude Code 兼容：stdin JSON，exit 2 阻断）。"""
@@ -243,6 +248,11 @@ class HookConfig:
     network_allow: list[str] | None = None
 
     def __post_init__(self) -> None:
+        # 事件名拼错的 hook 永远不会触发：守卫型 hook 等于没装，用户却以为装了。所以拼错直接报错
+        if self.event not in HOOK_EVENTS:
+            raise ValueError(f"hooks.event 只能是 {'、'.join(HOOK_EVENTS)}，实际是 {self.event!r}")
+        if not isinstance(self.command, str) or not self.command.strip():
+            raise ValueError("hooks.command 必须是非空字符串")
         _check_env("hooks.env", self.env)
         _check_str_list("hooks.pass_env", self.pass_env)
         _check_entry_sandbox("hooks", self.__dict__)
