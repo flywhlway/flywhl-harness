@@ -9,7 +9,7 @@ from ..config import HarnessConfig
 from .base import Effect, FunctionTool, Tool, ToolContext, ToolResult, TransientToolError, tool
 from .demo import FakeNotifyService, SendNotificationTool, SleepTool
 from .extra import ReadRefTool, SearchRefTool, TodoWriteTool
-from .fs import EditTool, GrepTool, LsTool, ReadTool, WriteTool
+from .fs import EditTool, GrepTool, LsTool, ReadTool, WriteTool, skill_dirs
 from .registry import ToolRegistry
 from .shell import BashTool
 
@@ -22,9 +22,10 @@ def default_tools(cfg: HarnessConfig, data_dir: Path | None = None, *, web: "Web
     联网工具排在 task 之后：没开联网的会话钉住的工具名单与不启用联网时逐项相同。"""
     from ..agent.subagent import TaskTool
 
+    # 沙箱里只读：数据目录与用户技能、命令、插件目录（与 Harness.confinement 一致，见 fs.skill_dirs）
     bash = BashTool(cfg.permissions.strip_secret_env, cfg.tool_timeout, cfg.permissions.sandbox,
                     cfg.permissions.sandbox_network, cfg.permissions.network_allow,
-                    cfg.permissions.unix_sockets, [str(data_dir or cfg.data_path())])
+                    cfg.permissions.unix_sockets, [str(data_dir or cfg.data_path()), *skill_dirs()])
     reg = ToolRegistry([
         ReadTool(), WriteTool(bash.confinement), EditTool(bash.confinement), bash,
         LsTool(), GrepTool(), TodoWriteTool(), ReadRefTool(), SearchRefTool(), TaskTool(),

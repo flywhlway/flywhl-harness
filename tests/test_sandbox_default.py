@@ -891,7 +891,9 @@ def test_workspace_inside_the_data_dir_stays_writable(ws):
 
 def test_harness_protects_its_own_data_dir(ws):
     h = make_harness(ws, ["好"], permissions__sandbox="off", data_dir=str(ws.parent / "state"))
-    assert h.confinement.protected == [str(h.data_dir)] == h.tools.get("bash").confinement.protected
+    from flywhl_harness.tools.fs import skill_dirs
+
+    assert h.confinement.protected == [str(h.data_dir), *skill_dirs()] == h.tools.get("bash").confinement.protected
     assert h.confinement.scoped("hook", "x").protected == h.confinement.protected
 
 

@@ -500,6 +500,11 @@ def bwrap_argv(command: str | list[str], workspace: str | Path, *, writable: Ite
     for p in (os.path.join(ws, ".flywhl"), os.path.join(ws, "flywhl.toml"), *_read_only(ws, protected)):
         if os.path.exists(p) and _under(p, ws):   # 工作区之外的本来就写不了，/tmp 下的这样一挂反而露出来了
             argv += ["--ro-bind", p, p]
+    # 还不存在的保护目录（FLYWHL_HOME 落在工作区里时的用户技能目录这类）没法 ro-bind，不处理就能在沙箱里新建出来：
+    # 盖一层只读的空 tmpfs。bwrap 会在宿主上留下空目录做挂载点。protected 里都是目录
+    for p in sorted({os.path.realpath(q) for q in protected}):
+        if not os.path.lexists(p) and _under(p, ws) and not _under(ws, p):
+            argv += ["--tmpfs", p, "--remount-ro", p]
     # 其余位置靠开头的 --ro-bind / / 就看得见；/tmp、/run 已整体换掉，FLYWHL_HOME 在那下面时（容器、CI）插件读不到自己的脚本。
     # 放在凭证遮盖之前：挂回来的目录里要是有凭证位置，照样盖住
     hidden = [h for h in ("/run", "/var/run", "/tmp", "/var/tmp") if not os.path.islink(h)]

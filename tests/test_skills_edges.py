@@ -229,3 +229,12 @@ def test_writing_into_the_user_skill_dir_needs_a_human_and_names_new_preauth(tmp
     assert perm.human_only and "技能 / 插件目录" in perm.reason and "Bash(touch:*)" in perm.reason
     plain = PermissionPolicy("bypass", workspace=ws).evaluate(write, {"path": str(target), "content": "正文"})
     assert plain.human_only and "预授权" not in plain.reason
+
+
+def test_harness_sandbox_keeps_user_skill_dirs_read_only(ws):
+    """用户技能、命令、插件目录登记为沙箱里的只读位置：FLYWHL_HOME 落在工作区里时，沙箱里的 bash 同样写不进去。"""
+    from flywhl_harness.tools.fs import skill_dirs
+
+    h = make_harness(ws, [])
+    assert set(skill_dirs()) <= set(h.confinement.protected)
+    assert set(skill_dirs()) <= set(h.tools.get("bash").confinement.protected)     # bash、write、edit 共用的那份

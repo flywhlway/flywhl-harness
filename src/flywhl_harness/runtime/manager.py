@@ -49,6 +49,7 @@ from ..policy.supply_chain import unpinned_in
 from ..prompts import SUBAGENT_PROMPT, build_project_context, build_system_prompt
 from ..tools import default_tools
 from ..tools.confine import Confinement
+from ..tools.fs import skill_dirs
 from ..tools.registry import ToolRegistry
 from ..types import unpaired_tool_calls
 from .capabilities import clamp, current_web, session_native, session_web
@@ -225,7 +226,9 @@ class Harness:
         if loose and self.config.permissions.require_pinned:
             raise ValueError("permissions.require_pinned 已开启，以下 hook / MCP 服务器临时拉取的包没有锁定确切版本"
                              f"（npm 包写成 名字@1.2.3，Python 包写成 名字==1.2.3，镜像带 @sha256: 摘要），拒绝启动：{'；'.join(loose)}")
-        self.confinement = Confinement.from_config(self.config.permissions, [str(self.data_dir)])
+        # 沙箱里只读：数据目录，以及用户技能、命令、插件目录（写进去的会作为可信技能进入以后所有项目的会话）。
+        # 后者一般在工作区之外、本来就写不了；FLYWHL_HOME 落在工作区里时要靠这里
+        self.confinement = Confinement.from_config(self.config.permissions, [str(self.data_dir), *skill_dirs()])
         self.hooks = hooks or HookBus()
         for i, hc in enumerate(self.config.hooks):
             box = self.confinement.scoped("hook", f"{i}-{hc.event}", {"sandbox": hc.sandbox, "sandbox_network": hc.sandbox_network,
