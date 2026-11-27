@@ -530,7 +530,7 @@ v1 方案写完后，以攻击者和维护者两个视角做了两轮评审：�
 
 ## 19. 需要你决定或操作的事项
 
-- [ ] 是否把 `feature/skill-plugins` 合并回 `feature/ide-workbench` 或 `main`。本分支基于 `feature/ide-workbench`（含长期记忆），没有推送，也没有开 PR；
+- [x] 合并去向：已快进合入 `feature/ide-workbench`（含长期记忆）。两个分支都没有推送，也没有开 PR；是否进 `main` 随集成分支一起决定；
 - [ ] Bridge 网关拒绝以 `mcp__` 开头的工具名，flywhl 里所有 MCP 工具（不只插件的）经这个网关都会失败。真实模型回归是在用例里改名绕过的；要在日常使用里经 Bridge 用 MCP，需要放开网关的这条限制；
 - [ ] 想让某个插件的 hook 或 MCP 联网，在用户配置的 `skills.plugin_network` 里写它的 id（MCP）或 `id:hooks`（hook），先看 §10.6 的说明；
 - [ ] 信任过的仓库里，项目技能内容变化不会重新要求确认（§18），如果需要更严，可以在用户配置里写 `[skills] project = false` 关掉项目技能。
