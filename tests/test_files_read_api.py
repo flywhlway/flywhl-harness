@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -205,6 +206,9 @@ async def test_ten_thousand_entries_page_over_http_is_fast(app_ws):
         r = await c.get("/api/fs/list", params={"path": "big"})
         took = time.perf_counter() - t
     assert r.status_code == 200 and len(r.json()["entries"]) == 500 and r.json()["total"] == 10_000
-    # coverage 的逐行跟踪会让这段慢好几倍（容器里的覆盖率作业实测 320ms）：只在覆盖率模式下放宽，普通运行仍按 300ms 验收
-    budget = 1.0 if "coverage" in sys.modules else 0.3
+    # 300ms 是在开发机和一次性容器里验收的数字，两种情况下放宽到 1 秒，只防数量级的退化：
+    # - coverage 的逐行跟踪会让这段慢好几倍（容器里的覆盖率作业实测 320ms）；
+    # - 托管的 CI 运行器和别的作业共用磁盘与 CPU，墙钟时间有抖动（GitHub 的 macOS 运行器实测 334ms）
+    relaxed = "coverage" in sys.modules or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")
+    budget = 1.0 if relaxed else 0.3
     assert took < budget, f"{took * 1000:.0f}ms"
