@@ -180,7 +180,8 @@ async def test_web_api_end_to_end_with_approval(ws):
     finally:
         server.should_exit = True
         await asyncio.wait_for(task, 15)   # lifespan 退出时会关闭 harness
-    assert approved and (ws / "web.txt").read_text().strip().startswith("hello web")
+    said = [str(m.get("text") or m.get("content") or "")[:200] for m in detail.get("messages", []) if m.get("role") == "assistant"]
+    assert approved and (ws / "web.txt").read_text().strip().startswith("hello web"), (types, said)   # 失败时看模型调没调工具
     assert {E.RUN_START, E.MESSAGE_UPDATE, E.TOOL_START, E.TOOL_END, E.RUN_END} <= set(types)
     assert detail["runs"][0]["status"] == "completed"
     assert any(m["role"] == "assistant" for m in detail["messages"])

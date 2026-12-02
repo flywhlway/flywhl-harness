@@ -36,6 +36,9 @@ def render_summary(payload: dict[str, Any]) -> str:
     if payload.get("memory_ops"):
         parts.append("## 本会话写入的长期记忆\n" + "\n".join(f"- {x}" for x in payload["memory_ops"])
                      + "\n（已经存过的不要重复存；要看内容用 memory 的 view）")
+    if payload.get("skills"):
+        parts.append("## 加载过的技能（原文节选，压缩前照着做的就是这一版）\n"
+                     + "\n\n".join(e.get("text", "") for e in payload["skills"] if isinstance(e, dict)))
     for key, tag, what in (("read_files", "read-files", "读过"), ("modified_files", "modified-files", "改过")):
         if payload.get(key):
             more = payload.get(f"{key}_omitted")

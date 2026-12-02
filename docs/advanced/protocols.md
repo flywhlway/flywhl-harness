@@ -23,7 +23,7 @@ flowchart LR
 | Function Calling | 模型 ↔ harness | 工具 schema、调用意图、调用结果 | harness | `llm/` 各 provider 的请求与流解析 |
 | MCP | harness ↔ 工具服务器 | 可调用的能力（tools）、可读的数据（resources）、提示模板（prompts） | MCP 服务器 | `tools/mcp.py`（只实现了 tools） |
 | A2A | agent ↔ agent | 任务委托、状态同步、流式更新、产物 | 远端 Agent（黑盒） | 未实现 |
-| Agent Skills | 文件 → 模型 | 可复用的操作说明与附带脚本 | 模型自己读、自己用已有工具执行 | `prompts.find_skills` |
+| Agent Skills | 文件 → 模型 | 可复用的操作说明与附带脚本 | 模型用 `skill` 工具加载，再用已有工具执行 | `skills/`（见[技能与插件](./skills.md)） |
 | AGENTS.md | 文件 → 模型 | 项目级指令与约定 | 模型 | `prompts.find_project_context` |
 
 一个容易混淆的点：**MCP 工具最终仍然是通过 Function Calling 交给模型的**。harness 把 MCP 服务器暴露的工具翻译成普通的工具 schema，模型并不知道一个工具来自本地还是 MCP 服务器。MCP 解决的是“工具在哪里、怎么被发现、怎么被调用”，而不是“模型怎么表达想调用工具”。
@@ -283,49 +283,34 @@ Skills 以目录组织，入口是 `SKILL.md`，frontmatter 至少包含 `name` 
 | | Agent Skills | MCP |
 |---|---|---|
 | 本质 | 给模型读的说明与资源 | 可调用的能力接口 |
-| 执行者 | 模型用已有工具（read、bash）照着做 | MCP 服务器 |
+| 执行者 | 模型加载后用已有工具（read、bash）照着做 | MCP 服务器 |
 | 加载方式 | 本地文件，按需读取 | 连接服务器，启动时列出全部工具 |
 | 上下文占用 | 清单每项几十 token | 每个工具的完整 schema |
 | 适合 | 流程、规范、组合已有工具的“做法” | 需要独立进程、凭证或远程系统的能力 |
 
-### flywhl 的实现：find_skills 与 `<available_skills>`
+### flywhl 的实现：清单前缀与 `skill` 工具
 
-```python
-# src/flywhl_harness/prompts.py · find_skills
-for base in (workspace / ".flywhl" / "skills", workspace / "skills"):
-    if not base.is_dir():
-        continue
-    for skill in sorted(base.glob("*/SKILL.md")):
-        text = _read_project_file(skill, root)     # 与 AGENTS.md 同一套读取规则，见下文
-        if text is None:
-            continue
-        head = text[:2000]
-        m = re.match(r"^---\s*\n(.*?)\n---", head, re.S)
-        meta = dict(re.findall(r"^(\w+):\s*(.+)$", m.group(1), re.M)) if m else {}
-        out.append({
-            "name": meta.get("name", skill.parent.name).strip(),
-            "description": meta.get("description", "").strip(),
-            "location": str(skill.relative_to(workspace)),
-        })
-```
+完整设计在[技能与插件](./skills.md)，这里只讲渐进披露这条线：
 
-`build_project_context` 把清单渲染为：
+1. **发现**（`skills/catalog.py`）：用户目录 `<FLYWHL_HOME>/skills`、额外目录、项目里每一层的 `.flywhl/skills`、`.claude/skills`、`.claude/commands` 与工作区的 `skills/`，再加上已启用插件里的技能。frontmatter 按 YAML 子集解析，块标量、多行写法都认；
+2. **清单**（`skills/context.py`）：单独一条 `<skills-context>` 前缀消息，每个来源一段 `<skill-list source trust>`，只放名字和压成一行的描述，按窗口的 1% 分配预算。清单按会话冻结，会话中途新增的技能以变化提醒的形式出现在下一次输入前面；
+3. **加载**（`skills/tool.py`）：模型调用 `skill` 工具，拿到渲染后的正文（参数替换、`${CLAUDE_SKILL_DIR}` 等变量）和支持文件列表；`file` 参数读目录里的参考资料。用户也可以在控制台或 CLI 输入 `/名字` 直接调用。
 
 ```text
-<available_skills>
-需要时先用 read 读取对应 SKILL.md，再按其中的步骤执行：
-- release-notes：根据 git log 生成发布说明（.flywhl/skills/release-notes/SKILL.md）
-</available_skills>
+<skill-list source="project" trust="trusted">
+- release-notes：根据两个 tag 之间的 git log 生成中文发布说明
+</skill-list>
 ```
 
-实现边界：
+和“清单里写路径、模型用 read 去读”相比，多一个专门的工具有三个好处：
 
-- 只读文件前 2000 字符，用正则解析 `键: 值` 单行格式。YAML 的多行写法（如 `description: >` 后换行）只会得到 `>`；`name` 缺省时退回目录名；
-- 只搜索工作区内的两个目录，没有用户级的全局技能目录；
-- 清单在会话创建时随系统提示一起冻结；会话中新增的技能要到下一个会话才可见；
-- 技能脚本由模型通过 `bash` 执行，因此仍受权限策略约束——技能不是绕过审批的通道。
+- 能按技能名做权限控制：`deny:skill(名字)` 同时约束模型和 `/名字`；
+- 能执行 `disable-model-invocation`、`allowed-tools` 这类字段：前者拒绝模型调用，后者是可信来源的预授权，到下一条人的输入为止有效；
+- 结果能钉住，不被上下文清理清掉。
 
-一个可以直接放进 `.flywhl/skills/release-notes/SKILL.md` 的示例：
+技能脚本仍由模型通过 `bash` 执行，受权限策略与沙箱约束：项目技能的 `allowed-tools` 不生效，技能不是绕过审批的通道。
+
+一个可以直接放进 `.flywhl/skills/release-notes/SKILL.md`（或 `.claude/skills/` 下同名目录）的示例：
 
 ```markdown
 ---

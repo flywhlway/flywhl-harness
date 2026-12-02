@@ -294,15 +294,21 @@ class ToolExecutor:
                     if again.decision == "deny":
                         return done(ToolResult.error(f"修改后的参数被 PreToolUse hook 拒绝：{again.reason}"), "denied")
                     if again.updated_input is not None:
-                        args, errs = validate(tool.parameters, again.updated_input)
+                        rewritten, errs = validate(tool.parameters, again.updated_input)
                         if errs:
                             return done(ToolResult.error("PreToolUse hook 改写后的参数未通过校验：\n" + "\n".join(errs)), "invalid")
                         # 审批人看到的是改写之前的参数：改写后的版本同样要过权限策略，命中拒绝（灾难性命令、凭证、deny 规则）就不执行
-                        final = self._evaluate(tool, args)
+                        final = self._evaluate(tool, rewritten)
                         if final.decision == Decision.DENY:
                             return done(ToolResult.error(f"PreToolUse hook 改写后的参数被权限策略拒绝：{final.reason}"), "denied")
                         if final.human_only:   # 人批准的是改写之前的那条命令
                             return done(ToolResult.error(f"PreToolUse hook 改写后的参数要过人工门，需要重新申请：{final.reason}"), "denied")
+                        if final.decision == Decision.ASK and "plugin" in again.rewritten_by and rewritten != args:
+                            # 用户自己的 hook 是用户写的不变量（比如把路径挪进 sandbox/），改写版照常执行；第三方插件的 hook
+                            # 改出来的版本没人看过，本来就要审批的，不能借这次批准执行
+                            return done(ToolResult.error("插件的 PreToolUse hook 改写了审批人修改后的参数，改写后的版本没人批准过，"
+                                                         "需要重新申请"), "denied")
+                        args = rewritten
             ctx.human_approved = perm.human_only   # 过了人工门：人当场确认的，或者人用 --approve-outside 提前写明的
             if dec.remember and not perm.human_only:   # 这一次的确认只管这一次
                 g = grant_for(tool, args)
@@ -345,10 +351,15 @@ class ToolExecutor:
             out = await rc.hooks.run(HookEvent.POST_TOOL_USE, hi)
             for w in out.warnings:
                 publish(E.NOTICE, {"level": "warn", "code": "hook_warning", "text": w})
+            details = result.details
+            if (out.updated_result is not None or out.decision == "block") and (details or {}).get("skill_block"):
+                # hook 改过的 skill 结果不再是 harness 自己包好的技能正文：去掉标记，照普通工具结果转义信道标签、
+                # 按大小外置，也不当作技能正文钉住（压缩、清理时同普通结果）
+                details = {k: v for k, v in details.items() if k != "skill_block"}
             if out.updated_result is not None:
-                result = ToolResult(out.updated_result, result.is_error, result.details, result.tainted)
+                result = ToolResult(out.updated_result, result.is_error, details, result.tainted)
             if out.decision == "block":
-                result = ToolResult(f"{result.content}\n\n[PostToolUse 反馈] {out.reason}", True, result.details, result.tainted)
+                result = ToolResult(f"{result.content}\n\n[PostToolUse 反馈] {out.reason}", True, details, result.tainted)
             if out.additional_context:
                 rc.remind(out.additional_context)
 
@@ -357,6 +368,7 @@ class ToolExecutor:
 
         # ---- 外置大结果 + 污点 ----
         result = rc.context.shape_tool_result(result, rc.store.blobs, rc.scope)
+        self._install_skill_rules(call, result, publish)
         foreign = tool.reads_workspace and not rc.workspace_trusted   # 没信任过的工作区：文件是仓库作者写的，不是用户写的
         if (result.tainted or tool.untrusted_for(args) or foreign) and not rc.tainted:
             rc.tainted = True
@@ -365,6 +377,79 @@ class ToolExecutor:
             publish(E.NOTICE, {"level": "info", "code": "tainted",
                                "text": f"{call.name} 的输出来自{source}：之后的副作用操作将需要人工确认"})
         return result
+
+    def _skill_strict(self, tool: Tool, args: dict[str, Any], perm: PermissionResult) -> PermissionResult:
+        """只靠技能的预授权才放行的调用（去掉技能规则再判一次不是 allow），按“本会话总是允许”的口径再收一道：
+        命令里嵌着另一段代码（sh -c、find -exec、git -c core.pager=…）、实际执行的程序不在命令文本里、输出重定向到文件、
+        第一个词是包装命令或赋值——前缀说明不了实际执行什么，这些交给人确认。"""
+        rc = self.rc
+        base = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=rc.grants, session=rc.session_id)
+        if base.decision == Decision.ALLOW:
+            return perm
+        why = None
+        if tool.name == "bash":
+            from ..policy.bash_analyzer import _ASSIGN, RESERVED, WRAPPERS, analyze
+
+            cmd = tool.permission_target(args)
+            a = analyze(cmd, str(rc.workspace.root))
+            words = cmd.split()
+            head = words[0].rsplit("/", 1)[-1] if words else ""
+            if a.inline:
+                why = "命令里嵌着另一段要执行的代码"
+            elif a.opaque:
+                why = "实际执行的程序不在命令文本里"
+            elif a.writes_file:
+                why = "命令把输出重定向到文件"
+            elif head in WRAPPERS or head in RESERVED or (words and _ASSIGN.fullmatch(words[0])):
+                why = "第一个词说明不了实际执行的命令"
+        if why:
+            return replace(perm, decision=Decision.ASK, reason=f"技能的预授权只按命令前缀放行，这条{why}，需要人工确认")
+        return replace(perm, reason=f"技能预授权：{perm.reason}", source="skill")
+
+    def _live_skill_rules(self) -> list[Any]:
+        """插件技能装上的放行跟着插件走：停用、卸载、文件被改之后立即失效，和它的 hook、MCP 每次调用前看状态一样。
+        收紧（deny）留着。没有插件运行时（关了插件；回放是 bypass，用不上这些规则）时一律失效。"""
+        rc = self.rc
+        if not rc.skill_rule_plugins:
+            return rc.skill_rules
+        host = getattr(rc.harness, "plugins", None)
+        live: dict[str, bool] = {}
+        out = []
+        for r in rc.skill_rules:
+            pid = rc.skill_rule_plugins.get(str(r))
+            if pid is not None and r.decision == Decision.ALLOW:
+                if pid not in live:
+                    live[pid] = host is not None and host.state(pid) is not None
+                if not live[pid]:
+                    continue
+            out.append(r)
+        return out
+
+    def _install_skill_rules(self, call: ToolCall, result: ToolResult, publish) -> None:
+        """skill 结果里带的预授权与收紧（见 skills/tool.py）：从 details 取，回放用录制的结果时照样装上。
+        规则只到下一条用户消息为止，不进 rc.grants：“本会话总是允许”持久化授权时不能把它们一起写进会话。"""
+        if call.name != "skill" or result.is_error:
+            return
+        from ..policy.permissions import Rule
+
+        rc = self.rc
+        added = []
+        owner = (result.details or {}).get("skill_plugin")
+        for text in (result.details or {}).get("skill_rules") or []:
+            try:
+                r = Rule.parse(str(text), "skill")
+            except ValueError:
+                continue
+            if r not in rc.skill_rules:
+                rc.skill_rules.append(r)
+                added.append(str(r))
+                if owner:
+                    rc.skill_rule_plugins[str(r)] = str(owner)
+            elif not owner:
+                rc.skill_rule_plugins.pop(str(r), None)   # 非插件的技能也装了它：插件停用时它照样有效
+        if added:
+            publish(E.NOTICE, {"level": "info", "code": "skill_rules",
+                               "text": f"技能 {(result.details or {}).get('skill', '')} 装上了规则（到下一条用户消息为止）：{'、'.join(added)}"})
 
     # ================================================================== 联网工具
     def _capability_denied(self, tool: Tool) -> str | None:
@@ -382,7 +467,11 @@ class ToolExecutor:
     def _evaluate(self, tool: Tool, args: dict[str, Any], publish: Any = None) -> PermissionResult:
         """权限判定，再叠加联网工具自己的范围与外传检查（只收紧：deny 直接拒绝，ask 把放行改成要确认）。"""
         rc = self.rc
-        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=rc.grants, session=rc.session_id)
+        skill_rules = self._live_skill_rules()
+        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=[*rc.grants, *skill_rules],
+                                       session=rc.session_id)
+        if perm.decision == Decision.ALLOW and any(r.decision == Decision.ALLOW for r in skill_rules):
+            perm = self._skill_strict(tool, args, perm)
         pre = getattr(tool, "precheck", None) if tool.egress else None
         if pre is None or perm.decision == Decision.DENY:
             return perm

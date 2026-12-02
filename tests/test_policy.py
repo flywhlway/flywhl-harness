@@ -53,6 +53,34 @@ def test_rule_priority_deny_over_allow(tmp_path):
     assert p.evaluate(t.get("bash"), {"command": "ls"}).decision == Decision.ALLOW
 
 
+@pytest.mark.parametrize("mode, rules", [("default", ["allow:bash(cp *)", "allow:bash(echo *)"]),
+                                         ("accept_edits", ["allow:bash(cp *)", "allow:bash(echo *)"]), ("bypass", [])])
+def test_bash_writes_into_project_skill_dirs_ask_like_file_tools(tmp_path, mode, rules):
+    """只做静态判定，不执行命令。写进项目技能目录的说明以后每个会话都会读到：bash 写和 write/edit 一样要问人，读不问。"""
+    ws = Workspace(tmp_path, snapshots=False)
+    p, t = PermissionPolicy(mode, rules, workspace=ws), _tools()
+    sneaky = ("cp a .'claude'/skills/x/b.md", 'cp a .cl""aude//skills/x/b.md', "cp a .claude/./commands/go.md",
+              "cp a .\\claude/skills/b.md", "cp a .claude/sk*/x.md", "cp a .claude/settings.json", "cp a skills/x/SKILL.md")
+    for cmd in ("cp a.md .claude/skills/x/SKILL.md", "echo hi > .claude/commands/go.md", "cp a .Claude/Skills/x/b.md", *sneaky):
+        r = p.evaluate(t.get("bash"), {"command": cmd})
+        assert r.decision == Decision.ASK and "以后每个会话都会读到" in r.reason and r.source == "managed", (cmd, r)
+    assert p.evaluate(t.get("write"), {"path": ".claude/skills/x/SKILL.md", "content": "x"}).decision == Decision.ASK
+    for cmd in ("ls .claude/skills", "cat .claude/commands/go.md", "cp a b"):
+        assert p.evaluate(t.get("bash"), {"command": cmd}).decision == Decision.ALLOW, cmd
+
+
+def test_writes_into_project_skill_dirs_are_never_auto_approved(tmp_path):
+    """default 模式下 cp 本来就要问：同样标成托管，auto_approve 规则写得再宽也不自动批准。只做静态判定。"""
+    ws = Workspace(tmp_path, snapshots=False)
+    p, bash = PermissionPolicy("default", workspace=ws, auto_approve=["bash(cp *)"]), _tools().get("bash")
+    perm = p.evaluate(bash, {"command": "cp a .claude/skills/x/SKILL.md"})
+    assert perm.decision == Decision.ASK and perm.source == "managed"
+    rule, why = p.auto_approval(bash, {"command": "cp a .claude/skills/x/SKILL.md"}, perm)
+    assert rule is None and "托管基线" in why
+    other = p.evaluate(bash, {"command": "cp a b"})
+    assert p.auto_approval(bash, {"command": "cp a b"}, other)[0] is not None
+
+
 def test_compound_command_cannot_piggyback(tmp_path):
     ws = Workspace(tmp_path, snapshots=False)
     p = PermissionPolicy("default", ["allow:bash(git status*)"], workspace=ws)

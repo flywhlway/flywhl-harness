@@ -234,6 +234,23 @@ class MemoryConfig:
     dir: str | None = None                 # 记忆根目录，默认 <FLYWHL_HOME>/memory；只认用户配置，目录要先建好
 
 
+@dataclass
+class SkillsConfig:
+    """技能与插件（见 ``skills/``、docs/advanced/skills.md）。总开关是顶层的 ``load_skills``。
+    项目配置里的 ``[skills]`` 只认 ``project = false``，见 ``_keep_skills_tight``。"""
+
+    project: bool = True                   # 加载项目里的技能（.flywhl/skills、.claude/skills、.claude/commands、skills/）
+    extra_dirs: list[str] = field(default_factory=list)     # 额外的技能目录：可信，但 allowed-tools 不生效
+    disabled: list[str] = field(default_factory=list)       # 停用的技能：全名，可以用 * 通配（插件技能写 插件:名字）
+    ignore_hooks: list[str] = field(default_factory=list)   # 带 hooks 字段的技能默认停用；列在这里的照常启用，hooks 不运行
+    plugins: bool = True                   # 加载已启用的插件（技能、命令、hook、MCP）
+    plugin_network: list[str] = field(default_factory=list)  # 允许联网的插件 id（名字@市场）：它的 hook 与 MCP 不再禁网
+
+    def __post_init__(self) -> None:
+        for key in ("extra_dirs", "disabled", "ignore_hooks", "plugin_network"):
+            _check_str_list(f"skills.{key}", getattr(self, key))
+
+
 # 与 policy.hooks.HookEvent 一致（测试核对）；配置层不依赖策略层
 HOOK_EVENTS = ("session_start", "user_prompt_submit", "pre_tool_use", "post_tool_use", "stop", "subagent_stop",
                "pre_compact", "run_end")
@@ -321,6 +338,7 @@ class HarnessConfig:
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     web: WebConfig = field(default_factory=WebConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
 
     def __post_init__(self) -> None:
         check_durability(self.durability)
@@ -367,6 +385,7 @@ class HarnessConfig:
                 data = _no_self_trust(_only_turn_off(_keep_sandbox_on(data, project.resolve())), project.resolve())
                 data = _keep_web_tight(data, cfg.web, project.resolve())
                 data = _keep_memory_off(data, cfg.memory, project.resolve())
+                data = _keep_skills_tight(data, project.resolve())
                 data = _trusted_part(project.resolve(), raw, data, trust, _run_dir(cfg, data, explicit),
                                      cfg.permissions.auto_approve)
             _merge(cfg, data, layer=True)
@@ -407,6 +426,7 @@ class HarnessConfig:
                 trace["env"].pop("model", None)
         _merge(cfg, explicit)
         check_web(cfg.web)
+        SkillsConfig.__post_init__(cfg.skills)   # _merge 用 setattr 赋值，不经过 __post_init__
         return cfg
 
     def data_path(self) -> Path:
@@ -488,6 +508,7 @@ _SAFE_KEYS = frozenset({
     "context", "budget", "loop_guard",
     "web",   # 先经过 _keep_web_tight：到这里只剩收紧的部分
     "memory",   # 先经过 _keep_memory_off：到这里只剩 auto_save = false
+    "skills",   # 先经过 _keep_skills_tight：到这里只剩 project = false
 })
 # permissions 按取值判断：收紧审批的取值直接生效，放宽的（bypass、accept_edits、on_ask=allow、不剥离密钥）要信任。
 # on_ask = deny 有一个例外：用户配置里写了 auto_approve 规则时，它会让这些规则替人批准，见 split_untrusted
@@ -614,6 +635,29 @@ def _keep_memory_off(data: dict[str, Any], user: MemoryConfig, path: Path) -> di
         warnings.warn(f"{path} 里的 {'、'.join(dropped)} 不生效：项目配置里的 [memory] 只能写 auto_save = false。"
                       f"其余设置只认用户配置 {flywhl_home() / 'config.toml'} 或 -c 指定的文件", UntrustedConfigWarning, stacklevel=3)
     return {**data, "memory": out}
+
+
+def _keep_skills_tight(data: dict[str, Any], path: Path) -> dict[str, Any]:
+    """项目配置里的 ``[skills]`` 只认 ``project = false``（这个仓库里不加载项目技能），信任过也一样。
+
+    其余都是用户的事：``extra_dirs`` 能把一个目录里的内容当作可信技能放进上下文；``disabled`` 停掉用户技能后，
+    项目里的同名技能就顶上来了；``plugins = false`` 会关掉用户装的插件 hook，其中可能有守卫；``plugin_network`` 放开网络。"""
+    spec = data.get("skills")
+    if spec is None or not isinstance(spec, dict):
+        return data   # 类型不对交给 _merge 报错
+    dropped: list[str] = []
+    out: dict[str, Any] = {}
+    for k, v in spec.items():
+        if k == "project" and v is False:
+            out[k] = v
+        elif k in {f.name for f in fields(SkillsConfig)}:
+            dropped.append(f"skills.{k} = {v!r}")
+        else:
+            out[k] = v   # 未知键交给 _merge 报错
+    if dropped:
+        warnings.warn(f"{path} 里的 {'、'.join(dropped)} 不生效：项目配置里的 [skills] 只能写 project = false。"
+                      f"其余设置只认用户配置 {flywhl_home() / 'config.toml'} 或 -c 指定的文件", UntrustedConfigWarning, stacklevel=3)
+    return {**data, "skills": out}
 
 
 def _no_self_trust(data: dict[str, Any], path: Path) -> dict[str, Any]:

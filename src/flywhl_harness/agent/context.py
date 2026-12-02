@@ -37,7 +37,9 @@ from ..tools.extra import latest_todos, render_todos
 from ..types import Message, MsgKind, TextBlock, ToolCall
 from .compaction import message_tokens
 
-_REMINDER_TAG = re.compile(r"<\s*/?\s*system-reminder\b[^>]*>", re.I)  # 含大小写变体与带属性的写法
+# 含大小写变体与带属性的写法。技能的通道标签同样转义：网页、文件里写一段 <skill trust="trusted"> 冒充已加载的可信技能
+_REMINDER_TAG = re.compile(r"<\s*/?\s*(?:system-reminder|skills-context|skill-list|skill|plugin-context)\b[^>]*>", re.I)
+_TAG_HINT = ("system-reminder", "skill", "plugin-context")
 
 
 @dataclass
@@ -100,7 +102,12 @@ class ContextManager:
         同时转义结果中的 ``<system-reminder>`` 标签：这个标签是 harness 与模型之间的“信道”，
         网页、文件、MCP 返回的内容里若出现它，就是在冒充 harness 下指令（提示注入的常见手法）。
         """
-        if "system-reminder" in result.content.lower():
+        if (result.details or {}).get("skill_block"):
+            # skill 加载的正文：标签是 harness 自己加的（正文已经转义过），不外置——模型要照着它一步步做，
+            # 只给头尾预览等于没加载。大小由 skills/tool.py 的 PIN_BYTES 封顶
+            return result
+        low = result.content.lower()
+        if any(t in low for t in _TAG_HINT):
             result = ToolResult(_REMINDER_TAG.sub(lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
                                                   result.content), result.is_error, result.details, result.tainted)
         limit = self.cfg.tool_result_max_tokens
@@ -138,7 +145,8 @@ class ContextManager:
             if i < watermark and m.role == "assistant" and any(_big_args(c.arguments) for c in m.tool_calls):
                 out.append(_clear_args(m))
                 continue
-            if i < watermark and m.role == "tool" and estimate_tokens(m.text) > 400:
+            if i < watermark and m.role == "tool" and estimate_tokens(m.text) > 400 and not (m.details or {}).get("skill_block"):
+                # 加载过的技能正文不清理：清掉之后模型只能凭记忆照做，或者再加载一遍（去重会告诉它“已加载”）
                 ref = (m.details or {}).get("externalized_ref") or (m.details or {}).get("full_output_ref")
                 hint = f"，句柄 {ref}（可用 read_ref 重新读取）" if ref else "，如需请重新调用工具获取"
                 out.append(Message(role="tool", content=[TextBlock(f"[较早的工具结果已清理以节省上下文：原文约 {estimate_tokens(m.text)} tokens{hint}]")],

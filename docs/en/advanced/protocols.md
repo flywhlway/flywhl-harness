@@ -11,7 +11,7 @@ Function Calling, MCP, A2A, Agent Skills and AGENTS.md are often lumped together
 | Function Calling | model and harness | tool schemas, call intent, results | the harness | provider request and stream code under `llm/` |
 | MCP | harness and tool server | tools, resources, prompts | the MCP server | `tools/mcp.py`, tools only |
 | A2A | agent and agent | task delegation, status, artifacts | a remote agent, as a black box | not implemented |
-| Agent Skills | files to model | reusable instructions and scripts | the model, with existing tools | `prompts.py` `find_skills()` |
+| Agent Skills | files to model | reusable instructions and scripts | the model loads them with the `skill` tool, then uses existing tools | `skills/` |
 | AGENTS.md | files to model | project instructions | the model | `prompts.py` `find_project_context()` |
 
 An MCP tool still reaches the model as an ordinary tool schema. The model cannot tell a local tool from an MCP one, so the harness has to carry the trust difference itself.
@@ -35,7 +35,7 @@ An MCP tool still reaches the model as an ordinary tool schema. The model cannot
 
 **Not implemented:** Streamable HTTP, resources and prompts, client capabilities such as sampling, and `reconcile` for in-flight MCP calls. The chapter also notes that large tool sets crowd the context and lists remedies (tool search, code-mode, CLI plus README, per-session tool sets). The repo only truncates descriptions and fixes the order.
 
-**Skills** use progressive disclosure. `find_skills()` scans `.flywhl/skills/*/SKILL.md` and `skills/*/SKILL.md` in the workspace, reads the first 2000 characters and parses single-line `key: value` frontmatter. The list goes into the project-context message (sent ahead of the history, not part of the system prompt) as `<available_skills>`, and the model reads the full `SKILL.md` on demand. Multi-line YAML values are not parsed. The list is frozen with the session. Skill scripts run through `bash`, so permissions still apply.
+**Skills** use progressive disclosure. `skills/catalog.py` finds skills in the user directory, extra directories, each project level's `.flywhl/skills`, `.claude/skills` and `.claude/commands`, the workspace `skills/`, and enabled plugins. `skills/context.py` sends names and one-line descriptions as a separate `<skills-context>` prefix message, labelled by source and trust and frozen per session; skills added mid-session arrive as a change notice ahead of the next prompt. The model loads a skill's body with the `skill` tool (`skills/tool.py`), and users can call one as `/name`. Skill scripts run through `bash`, so permissions and the sandbox still apply. The full design is in the Chinese chapter on skills and plugins.
 
 **AGENTS.md** is gathered by `find_project_context()`. It walks up from the workspace to the git root, takes one of `AGENTS.md` or `CLAUDE.md` per directory, and enforces a 32 KiB limit counted in UTF-8 bytes. Nearer files win when the budget runs out, and the output order puts ancestors first. Outside a git repo only the workspace itself is read. These files bypass the permission layer, so a symlink pointing outside the project or at a secret is skipped with a warning.
 
@@ -49,7 +49,8 @@ An MCP tool still reaches the model as an ordinary tool schema. The model cannot
 | `tools/mcp.py` `MCPTool` | Name prefix, effect mapping, annotation distrust, content conversion |
 | `tools/mcp.py` `load_mcp_tools()` | Starts configured servers; sorts tools; reads `read_only_tools` and `trust_annotations` |
 | `tools/shell.py` `_clean_env()` | Strips secret-looking variables from the server environment |
-| `prompts.py` `find_skills()` | Skill discovery and the `<available_skills>` list |
+| `skills/catalog.py` `discover()` | Skill discovery, shadowing, trust |
+| `skills/context.py`, `skills/tool.py` | The skill list prefix and the `skill` tool |
 | `prompts.py` `find_project_context()` | Layered AGENTS.md loading with a byte budget |
 | `examples/mcp_echo_server.py` | A minimal stdio server for trying the setup |
 

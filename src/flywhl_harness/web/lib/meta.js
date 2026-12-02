@@ -175,6 +175,7 @@ export const SYS_KINDS = {
   stop_feedback: { label: "验收未通过，继续执行", icon: "alert", attention: true },
   wrap_up: { label: "预算收尾指令", icon: "gauge" },
   compaction: { label: "压缩摘要", icon: "database" },
+  skill: { label: "技能正文（/名字 调用）", icon: "command" },
 };
 export const USER_KINDS = { steer: { label: "插话", icon: "steer" }, follow_up: { label: "排队", icon: "queue" } };
 

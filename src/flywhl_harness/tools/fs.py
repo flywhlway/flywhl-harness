@@ -172,6 +172,43 @@ class ReadTool(Tool):
         )
 
 
+def harness_home() -> str:
+    """``FLYWHL_HOME``（解析后）。不导入 config：和 ``sensitive.flywhl_credentials`` 用同一个算法。"""
+    return os.path.realpath(os.path.expanduser(os.environ.get("FLYWHL_HOME") or "~/.flywhl"))
+
+
+def skill_dirs() -> list[str]:
+    """用户技能、用户命令、插件、技能状态目录：写进去的内容会作为可信技能进入以后所有项目的会话，预授权也生效。"""
+    home = harness_home()
+    return [os.path.join(home, d) for d in ("skills", "commands", "plugins", os.path.join("state", "skills"))]
+
+
+def sandbox_protected(data_dir: str) -> list[str]:
+    """沙箱里只读的 harness 位置：数据目录（影子仓库、会话库），以及整个 ``FLYWHL_HOME``——用户配置（里面的 hook 在沙箱外
+    执行）、信任记录、用户指令、技能与插件，写进去都会在沙箱外起作用。``FLYWHL_HOME`` 一般在工作区之外、本来就写不了，
+    落在工作区或临时目录里时（自定义位置、容器、测试）要靠这里。各沙箱自己的状态目录（``FLYWHL_HOME/sandbox/…``）照常可写。"""
+    return [data_dir, harness_home()]
+
+
+_ALLOWED_LINE = re.compile(r"^\s*allowed-tools\s*:.*$", re.M | re.I)
+
+
+def _skill_gate(args: dict[str, Any], workspace: str | None) -> str | None:
+    target = Path(os.path.expanduser(str(args["path"])))
+    if not target.is_absolute():
+        target = Path(workspace or os.getcwd()) / target
+    try:
+        hit = frozen_landing(target, skill_dirs())
+    except (OSError, ValueError):   # 路径带空字符等解析不了：交给后面的检查（越界、敏感路径）去拒，这里不判
+        return None
+    if hit is None:
+        return None
+    text = "\n".join(str(args.get(k) or "") for k in ("content", "new_string"))
+    grants = [m.group(0).strip() for m in _ALLOWED_LINE.finditer(text)]
+    note = f"；新内容带预授权「{'；'.join(grants)[:300]}」" if grants else ""
+    return f"{hit} 是技能 / 插件目录：写进去的内容会作为可信技能进入以后所有项目的会话{note}。必须由人当场确认"
+
+
 class _GatedWrite(Tool):
     """沙箱里只读的位置，内容之后都会在沙箱外起作用（下一次 ``git commit`` 跑的 hook、``flywhl.toml`` 里的配置）。
     write、edit 不在沙箱里，写进去等于绕开沙箱，所以和 ``outside_sandbox`` 过同一道人工门。门放在工具上，不放在权限层：
@@ -182,6 +219,8 @@ class _GatedWrite(Tool):
 
     def human_gate(self, args: dict[str, Any], workspace: str | None = None) -> str | None:
         box, path = self.confinement, args.get("path")
+        if path and (gate := _skill_gate(args, workspace)) is not None:
+            return gate
         if box is None or not box.active or not workspace or not path:
             return None
         target = Path(os.path.expanduser(str(path)))

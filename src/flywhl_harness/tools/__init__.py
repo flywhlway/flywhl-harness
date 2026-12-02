@@ -9,7 +9,7 @@ from ..config import HarnessConfig
 from .base import Effect, FunctionTool, Tool, ToolContext, ToolResult, TransientToolError, tool
 from .demo import FakeNotifyService, SendNotificationTool, SleepTool
 from .extra import ReadRefTool, SearchRefTool, TodoWriteTool
-from .fs import EditTool, GrepTool, LsTool, ReadTool, WriteTool
+from .fs import EditTool, GrepTool, LsTool, ReadTool, WriteTool, sandbox_protected
 from .registry import ToolRegistry
 from .shell import BashTool
 
@@ -24,7 +24,7 @@ def default_tools(cfg: HarnessConfig, data_dir: Path | None = None, *, web: "Web
 
     bash = BashTool(cfg.permissions.strip_secret_env, cfg.tool_timeout, cfg.permissions.sandbox,
                     cfg.permissions.sandbox_network, cfg.permissions.network_allow,
-                    cfg.permissions.unix_sockets, [str(data_dir or cfg.data_path())])
+                    cfg.permissions.unix_sockets, sandbox_protected(str(data_dir or cfg.data_path())))
     reg = ToolRegistry([
         ReadTool(), WriteTool(bash.confinement), EditTool(bash.confinement), bash,
         LsTool(), GrepTool(), TodoWriteTool(), ReadRefTool(), SearchRefTool(), TaskTool(),

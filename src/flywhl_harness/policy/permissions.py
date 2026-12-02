@@ -137,9 +137,25 @@ MANAGED_BASELINE = [
     "ask:write(flywhl.toml)", "ask:edit(flywhl.toml)", "ask:write(*/flywhl.toml)", "ask:edit(*/flywhl.toml)",
     # .git/ 里的 config 与 hooks 会被之后的 git 命令执行（core.fsmonitor、pre-commit……）：accept_edits 也不能自动放行
     *(f"ask:{t}({g})" for g in (".git", "*/.git", ".git/*", "*/.git/*") for t in ("write", "edit")),
+    # 项目技能：写进去的说明以后每个会话都会读到（还会在清单里自荐），accept_edits 也不能自动放行
+    *(f"ask:{t}({g})" for g in (".claude/skills/*", "*/.claude/skills/*", ".claude/commands/*", "*/.claude/commands/*",
+                                "skills/*/SKILL.md", "*/skills/*/SKILL.md") for t in ("write", "edit")),
     "ask:bash(*.flywhl*)",
     "deny:bash(rm -rf /)", "deny:bash(rm -rf /*)", "deny:bash(rm -rf ~*)", "deny:bash(mkfs*)", "deny:bash(:(){*)",
 ]
+
+# bash 写项目技能目录：文件工具有上面的托管 ask，bash 的写操作同样要问人（读不问：ls、cat 是常见操作）。
+# 去掉引号、反斜杠，合并重复的斜杠与 /./ 之后，写操作的命令文本里出现 .claude 或 SKILL.md 就算（.claude/ 下的
+# settings 同样会被以后的会话加载，一并问人）。变量、通配符拼出来的名字认不出：和 ask:bash(*.flywhl*) 一样只是
+# 一道提示，不是沙箱那样的硬边界
+_SKILL_DIRS = re.compile(r"\.claude\b|\bskill\.md\b", re.I)
+_SKILL_DIRS_REASON = "bash 写项目技能目录"
+
+
+def _writes_skill_dirs(command: str) -> bool:
+    flat = re.sub(r"[\"'\\]", "", command)
+    flat = re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", flat))
+    return bool(_SKILL_DIRS.search(flat))
 
 _FILE_TOOLS = {"read", "write", "edit", "ls", "grep"}
 _RISK = {Effect.READ: "low", Effect.WRITE: "medium", Effect.EXTERNAL: "high"}
@@ -272,6 +288,14 @@ class PermissionPolicy:
             # allow 规则（含“本会话总是允许”的授权）按命令前缀匹配：git status "$(rm -rf ~)" 会命中 git status*，
             # 但替换里的命令不受规则约束；仓库配置给 git diff 挂的 textconv 同理——这类命令一律交给人确认
             decision, reason = Decision.ASK, "命令实际执行的程序不在命令文本里（命令替换、进程替换、仓库配置或解析不了的命令），不受 allow 规则约束，需要人工确认"
+        if analysis and analysis.level != "read" and decision != Decision.DENY and self.baseline \
+                and _writes_skill_dirs(targets[0]):
+            # 与文件工具的托管 ask 同一档：allow 规则、会话授权、技能预授权、accept_edits、bypass 都不能自动放行；
+            # 本来就要问的也标成托管，auto_approve、--approve-outside 不放行
+            why = f"（{reason}）" if decision == Decision.ASK and reason else ""
+            decision, source, hit = Decision.ASK, "managed", _SKILL_DIRS_REASON
+            reason = ("命令会写项目里的 .claude/ 或技能文件（技能、命令、设置）：写进去的内容以后每个会话都会读到，"
+                      f"需要人工确认{why}")
         if tainted and effect != Effect.READ and decision == Decision.ALLOW and self.mode != Mode.BYPASS:
             decision, reason = Decision.ASK, "会话读取过不可信内容，副作用操作升级为人工确认（防提示注入）"
         if decision == Decision.ASK and analysis and analysis.reasons and analysis.reasons[0] not in reason:

@@ -84,6 +84,7 @@ class HookOutput:
     additional_context: str | None = None
     stop_run: bool = False               # 下一回合开始时终止 Run，不打断当前调用，本轮剩余调用照常执行（Claude Code 的 continue:false）
     warnings: list[str] = field(default_factory=list)
+    rewritten_by: list[str] = field(default_factory=list)   # 聚合结果：改写过参数的 hook 的来源（managed、user、plugin……）
 
 
 HookFn = Callable[[HookInput], Awaitable[HookOutput | None]]
@@ -189,6 +190,7 @@ class HookBus:
             if out.updated_input is not None:
                 inp.tool_input = out.updated_input   # 链式传递给下一个 hook
                 agg.updated_input = out.updated_input
+                agg.rewritten_by.append(h.source)
             if out.updated_result is not None:
                 agg.updated_result = out.updated_result
                 if inp.tool_result is not None:
@@ -253,6 +255,10 @@ class CommandHook:
         passed = {k: os.environ[k] for k in self.pass_env if k in os.environ}
         return {**_clean_env(True), **passed, **self.env, "FLYWHL_HOOK_EVENT": event}
 
+    def payload(self, inp: HookInput) -> dict[str, Any]:
+        """写进 stdin 的 JSON。插件 hook（skills/plugins.py）覆盖它，改发 Claude Code 的方言。"""
+        return inp.to_json()
+
     async def __call__(self, inp: HookInput) -> HookOutput | None:
         base = self.cwd or inp.cwd or os.getcwd()
         changed = self.changed_files(base)
@@ -267,7 +273,7 @@ class CommandHook:
                 stderr=asyncio.subprocess.PIPE, cwd=base, env=run.env, start_new_session=True,
             )
             try:
-                out, err = await proc.communicate(json.dumps(inp.to_json(), ensure_ascii=False).encode("utf-8"))
+                out, err = await proc.communicate(json.dumps(self.payload(inp), ensure_ascii=False).encode("utf-8"))
             except BaseException:
                 # HookBus 的超时会取消这里：必须杀掉整个进程组，否则超时的 hook 脚本（及其子进程）会在后台继续运行
                 with contextlib.suppress(ProcessLookupError, PermissionError):

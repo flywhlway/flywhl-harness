@@ -143,8 +143,13 @@ class AgentLoop:
                 yield ev
             if self.outcome is not None:
                 return
-            if rc.memory_update:   # 会话开始之后别处新增、修改的记忆：追加进历史，不动前缀（见 memory/context.py）
-                yield self._append(user_message(rc.memory_update, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_update_digest))
+            if rc.skill_invocation:   # 用户 /名字 调用：技能正文紧跟在 prompt 后面（见 skills/tool.py 的 expand）
+                yield self._append(user_message(rc.skill_invocation, kind=MsgKind.SKILL, skill=rc.skill_name,
+                                                rules=[str(r) for r in rc.skill_rules], plugin=rc.skill_plugin or None))
+                if rc.skill_rules:   # 与模型加载时一样告诉人：这次运行里哪些调用不再逐次审批
+                    yield self._ev(E.NOTICE, level="info", code="skill_rules",
+                                   text=f"技能 {rc.skill_name} 装上了规则（到下一条用户消息为止）："
+                                        f"{'、'.join(str(r) for r in rc.skill_rules)}")
         # 修复/恢复：上一次中断遗留的、尚未得到结果的工具调用（崩溃恢复的关键一步）。
         # 必须先于恢复说明处理：tool 结果要紧跟在它的 assistant 调用之后，中间插入任何 user 消息
         # 都会让 OpenAI 兼容协议拒绝请求，也会让 prepare_history 把真实结果当作孤立结果丢弃。
@@ -160,6 +165,8 @@ class AgentLoop:
         while True:
             self._safe_point()
             for text in rc.inbox.drain_steer():
+                rc.skill_rules.clear()   # 技能的预授权与收紧到下一条用户消息为止（与 Claude Code 一致）
+                rc.skill_rule_plugins.clear()
                 yield self._append(user_message(text, kind=MsgKind.STEER))
 
             verdict = rc.budget.check()
@@ -313,7 +320,7 @@ class AgentLoop:
     # ================================================================== 阶段实现
     async def _accept_prompt(self, prompt: str) -> AsyncIterator[Event]:
         rc = self.rc
-        extra = None
+        extra = blocked = None
         if rc.hooks.has(HookEvent.USER_PROMPT_SUBMIT):
             out = await self._hook(HookEvent.USER_PROMPT_SUBMIT, HookInput(
                 event=HookEvent.USER_PROMPT_SUBMIT, run_id=rc.run_id, session_id=rc.session_id,
@@ -321,9 +328,20 @@ class AgentLoop:
             for ev in self._hook_notices():
                 yield ev
             if out.decision in ("block", "deny"):
-                self.outcome = Outcome("failed", f"输入被 hook 拦截：{out.reason}", by="hook")
-                return
-            extra = out.additional_context
+                blocked = out.reason
+            else:
+                extra = out.additional_context
+        # 会话开始之后别处新增、修改的技能与记忆：追加进历史、不动前缀（见 skills/context.py、memory/context.py）。
+        # - 排在这条输入前面：人的输入是模型最后看到的那条，否则模型容易只回应提醒；
+        # - 等 hook 放行之后再写：恢复时按“这次运行有没有落盘的条目”判断开始没有，hook 跑着时崩溃不能把输入弄丢；
+        # - 输入被拦下也照样写：准备运行时已经记成“提醒过”，这次不写，以后就不会再提醒
+        if rc.skills_update:
+            yield self._append(user_message(rc.skills_update, kind=MsgKind.SKILLS_CONTEXT, digest=rc.skills_update_digest))
+        if rc.memory_update:
+            yield self._append(user_message(rc.memory_update, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_update_digest))
+        if blocked is not None:
+            self.outcome = Outcome("failed", f"输入被 hook 拦截：{blocked}", by="hook")
+            return
         yield self._append(user_message(prompt, kind=MsgKind.PROMPT))
         if extra:
             rc.remind(extra)
@@ -407,14 +425,17 @@ class AgentLoop:
 
     def _prefix(self) -> str:
         """每次请求都带上的固定内容，估算上下文水位时算在一起。"""
-        return "\n\n".join(p for p in (self.rc.system_prompt, self.rc.project_context, self.rc.memory_context) if p)
+        rc = self.rc
+        return "\n\n".join(p for p in (rc.system_prompt, rc.project_context, rc.skills_context, rc.memory_context) if p)
 
     def _prefix_messages(self) -> list[Message]:
-        """不进历史、每次请求都排在最前面的消息：项目指令，然后是长期记忆快照。压缩碰不到它们，前缀缓存也不受影响。"""
+        """不进历史、每次请求都排在最前面的消息：项目指令、技能清单、长期记忆快照。压缩碰不到它们，前缀缓存也不受影响。"""
         rc = self.rc
         out = []
         if rc.project_context:
             out.append(user_message(rc.project_context, kind=MsgKind.PROJECT_CONTEXT))
+        if rc.skills_context:
+            out.append(user_message(rc.skills_context, kind=MsgKind.SKILLS_CONTEXT, digest=rc.skills_digest))
         if rc.memory_context:
             out.append(user_message(rc.memory_context, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_digest))
         return out
@@ -564,6 +585,9 @@ class AgentLoop:
         """模型准备结束时取出排队的输入：插话（steer）在前，追加任务（follow_up）在后。"""
         evs = [self._append(user_message(t, kind=MsgKind.STEER)) for t in self.rc.inbox.drain_steer()]
         evs += [self._append(user_message(t, kind=MsgKind.FOLLOW_UP)) for t in self.rc.inbox.drain_follow_up()]
+        if evs:
+            self.rc.skill_rules.clear()   # 技能的预授权与收紧到下一条用户消息为止
+            self.rc.skill_rule_plugins.clear()
         return evs
 
     def _ev(self, type_: str, **data: Any) -> Event:

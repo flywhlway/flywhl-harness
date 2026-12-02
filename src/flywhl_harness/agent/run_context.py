@@ -57,6 +57,17 @@ class RunContext:
     memory_digest: str = ""                                 # 快照的摘要：导出时省略了正文，回放靠它比对指纹
     memory_update: str | None = None                        # 别处新增、修改的记忆：追加在这次运行的输入后面
     memory_update_digest: str = ""
+    skills_context: str | None = None                       # 技能清单：按会话冻结，排在项目指令之后、记忆快照之前（见 skills/context.py）
+    skills_digest: str = ""
+    skills_update: str | None = None                        # 会话开始之后新增、修改的技能：追加在这次运行的输入后面
+    skills_update_digest: str = ""
+    skill_invocation: str | None = None                     # 用户 /名字 调用的技能正文：追加在 prompt 后面
+    skill_name: str = ""
+    skill_plugin: str = ""                                  # /名字 调用的是插件技能时：插件 id
+    # 技能装上的规则（allowed-tools 的 allow、disallowed-tools 的 deny）：到下一条用户消息为止，不进 grants、不持久化
+    skill_rules: list["Rule"] = field(default_factory=list)
+    # 插件技能装上的规则 → 插件 id：插件停用、卸载、文件被改之后它们立即失效（见 executor._live_skill_rules）
+    skill_rule_plugins: dict[str, str] = field(default_factory=dict)
     workspace_trusted: bool = False                         # 用户信任过这个工作区：没信任过时，读到的文件算不可信内容
     # 状态迁移回调（running ↔ waiting_human），由运行时注入
     set_status: Callable[[str, str], Awaitable[None]] = field(default=None)  # type: ignore[assignment]

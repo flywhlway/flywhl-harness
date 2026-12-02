@@ -408,7 +408,12 @@ def config_signature(cfg: HarnessConfig) -> str:
     except OSError:
         secrets = ""
     body = json.dumps(asdict(cfg), ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(f"{body}\0{secrets}".encode()).hexdigest()
+    plugins = ""
+    if cfg.skills.plugins:   # 启用着的插件：hook、MCP 在 Harness 构建时装上，启停或确认更新之后要重建
+        from ..skills.plugins import active_signature
+
+        plugins = active_signature()
+    return hashlib.sha256(f"{body}\0{secrets}\0{plugins}".encode()).hexdigest()
 
 
 def _carry(old: Harness, new: Harness) -> None:
@@ -818,7 +823,7 @@ class HarnessPool:
     @staticmethod
     def _config_stamp() -> tuple[Any, ...]:
         out: list[Any] = []
-        for p in (flywhl_home() / "config.toml", secrets_path()):
+        for p in (flywhl_home() / "config.toml", secrets_path(), flywhl_home() / "plugins" / "installed.json"):
             try:
                 st = os.stat(p)
                 out.append((st.st_mtime_ns, st.st_size, st.st_ino))

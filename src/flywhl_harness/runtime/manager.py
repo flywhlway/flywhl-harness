@@ -44,11 +44,12 @@ from ..llm.base import Provider
 from ..llm.native import native_for
 from ..policy.approvals import ApprovalBroker, ApprovalDecision, Resolver
 from ..policy.hooks import CommandHook, Hook, HookBus, HookEvent, HookInput
-from ..policy.permissions import PermissionPolicy, Rule, outside_rule
+from ..policy.permissions import Decision, PermissionPolicy, Rule, outside_rule
 from ..policy.supply_chain import unpinned_in
 from ..prompts import SUBAGENT_PROMPT, build_project_context, build_system_prompt
 from ..tools import default_tools
 from ..tools.confine import Confinement
+from ..tools.fs import sandbox_protected
 from ..tools.registry import ToolRegistry
 from ..types import unpaired_tool_calls
 from .capabilities import clamp, current_web, session_native, session_web
@@ -203,6 +204,12 @@ class Harness:
             from ..memory.tool import MemoryTool
 
             self.tools.register(MemoryTool(self.config, self.memory))
+        # 技能：skill 工具同样排在最后。关掉 load_skills 时不注册，新会话的工具名单与以前相同
+        if tools is None and self.config.load_skills:
+            from ..skills.tool import SkillTool
+
+            self.tools.register(SkillTool())
+        self.plugins: Any = None   # 插件运行时（skills/plugins.py）：等 hook 总线和沙箱建好之后再建，见下面的 _open_plugins
         # 联网服务：注册了联网工具就用工具身上那一份（熔断、缓存只能有一份）；启用了但没有可用后端时也建一份，
         # 只用来说明“为什么不可用”
         self.web = next((t.service for t in self.tools if t.egress and getattr(t, "service", None) is not None), None)
@@ -219,7 +226,7 @@ class Harness:
         if loose and self.config.permissions.require_pinned:
             raise ValueError("permissions.require_pinned 已开启，以下 hook / MCP 服务器临时拉取的包没有锁定确切版本"
                              f"（npm 包写成 名字@1.2.3，Python 包写成 名字==1.2.3，镜像带 @sha256: 摘要），拒绝启动：{'；'.join(loose)}")
-        self.confinement = Confinement.from_config(self.config.permissions, [str(self.data_dir)])
+        self.confinement = Confinement.from_config(self.config.permissions, sandbox_protected(str(self.data_dir)))
         self.hooks = hooks or HookBus()
         for i, hc in enumerate(self.config.hooks):
             box = self.confinement.scoped("hook", f"{i}-{hc.event}", {"sandbox": hc.sandbox, "sandbox_network": hc.sandbox_network,
@@ -227,6 +234,8 @@ class Harness:
             cmd = CommandHook(hc.command, str(self.workspace_root), env=hc.env, pass_env=hc.pass_env, confinement=box)
             self.hooks.add(Hook(hc.event, cmd, name=f"cmd:{hc.command[:30]}",
                                 matcher=hc.matcher, timeout=hc.timeout, fail_closed=hc.closed, source="project"))
+        # 插件：核对已启用插件的摘要，注册它们的 hook（priority 50，排在用户 hook 之前）。MCP 在 start() 里起
+        self._open_plugins()
         self.approvals = ApprovalBroker(self.store, on_ask=self.config.permissions.on_ask,
                                         timeout=self.config.permissions.approval_timeout, resolver=approval_resolver)
         self.state = RunStateMachine(self.store)
@@ -330,6 +339,146 @@ class Harness:
         s.meta["memory"] = meta   # 同一个对象之后还会被别处整体写回（_note_model_switch），先改它
         self.store.update_session(s.id, meta=s.meta)
 
+    # ================================================================== 技能
+    def _open_plugins(self) -> None:
+        """插件运行时：读安装记录、核对摘要、建 hook。读不了安装记录时只记日志，不让 Harness 起不来。"""
+        if not self.config.skills.plugins:
+            return
+        try:
+            from ..skills.plugins import PluginHost
+        except ImportError:   # pragma: no cover - 插件模块是可选的
+            return
+        try:
+            self.plugins = PluginHost(self)
+        except Exception as e:  # noqa: BLE001
+            log.warning("加载插件失败：%s", e)
+            self.plugins = None
+
+    def plugin_views(self) -> list[Any]:
+        return self.plugins.views() if self.plugins is not None else []
+
+    def skill_catalog(self, workspace: str | Path | None = None) -> Any:
+        """这个工作区现在能用的技能。每次现扫（stat 缓存），不用等 Harness 重建：控制台改了技能、启停了插件马上生效。"""
+        from ..skills.catalog import Catalog, discover
+
+        if not self.config.load_skills:
+            return Catalog([])
+        ws = Path(workspace).expanduser().resolve() if workspace else self.workspace_root
+        return discover(ws, trusted=self.workspace_trusted(ws), cfg=self.config.skills, plugins=self.plugin_views())
+
+    def _skills_for_run(self, s: SessionRecord, path: list[Any]) -> dict[str, Any] | None:
+        """这次运行用的技能清单：``{"digest", "update"?, 统计…}``，存进运行记录。正文在会话库的 BlobStore 里
+        （scope ``skills:<会话>``，不过期），导出轨迹时带上，回放用录制的那份。
+
+        按会话冻结，规则见 ``skills/context.py``。会话的工具名单里没有 skill（老会话、关了技能、子代理）时返回 None。"""
+        if not self.config.load_skills or "skill" not in (s.meta.get("tools") or []):
+            return None
+        from ..skills.context import changes, render_update
+
+        meta = dict(s.meta.get("skills") or {})
+        comp = next((e.id for e in reversed(path) if e.kind == "compaction"), None)
+        trusted = self.workspace_trusted(s.workspace)
+        scope = f"skills:{s.id}"
+        try:
+            cat = self.skill_catalog(s.workspace)
+            stale = (not meta or meta.get("compaction") != comp or meta.get("trusted") != trusted
+                     or (meta.get("digest") and self.store.blobs.get(scope, meta["digest"]) is None))
+            ch = None if stale else changes(cat, meta.get("seen") or {})
+            if stale or ch.removed:   # 删掉、停掉、换了来源的技能不能还留在清单里：重拍
+                return self._rebuild_skills(s, cat, comp, trusted)
+            rec: dict[str, Any] = {"digest": meta.get("digest", ""), **(meta.get("stats") or {})}
+            if ch.changed:
+                text = render_update(ch.changed)
+                rec["update"] = self.store.blobs.put(scope, text)
+                rec["updates"] = len(ch.changed)
+                if any(sk.source == "project" and not sk.trusted for sk in ch.changed):
+                    self._taint_session(s)
+            if ch.seen != meta.get("seen"):
+                self._save_skills_meta(s, {**meta, "seen": ch.seen})
+            return rec if rec["digest"] or rec.get("update") else None
+        except OSError as e:   # 技能目录读不了：这次运行不带清单，不让它起不来
+            return {"error": f"读取技能失败：{e}"}
+
+    def _rebuild_skills(self, s: SessionRecord, cat: Any, comp: str | None, trusted: bool) -> dict[str, Any] | None:
+        from ..skills.catalog import usage
+        from ..skills.context import build
+
+        window = ContextManager(self.config.context, self.model_info).window
+        snap = build(cat, window=window, counts=usage())
+        digest = self.store.blobs.put(f"skills:{s.id}", snap.text) if snap.text else ""
+        self._save_skills_meta(s, {"digest": digest, "seen": snap.seen, "trusted": trusted, "compaction": comp,
+                                   "stats": snap.stats})
+        if snap.untrusted:
+            self._taint_session(s)
+        return {"digest": digest, **snap.stats} if digest else None
+
+    def _save_skills_meta(self, s: SessionRecord, meta: dict[str, Any]) -> None:
+        s.meta["skills"] = meta
+        self.store.update_session(s.id, meta=s.meta)
+
+    def _taint_session(self, s: SessionRecord) -> None:
+        """没信任过的仓库的技能进了上下文：和项目指令一样，开局就是污点。"""
+        if not s.meta.get("tainted"):
+            s.meta["tainted"] = True
+            self.store.update_session(s.id, meta=s.meta)
+
+    def _skills_texts(self, run: RunRecord, s: SessionRecord) -> dict[str, Any]:
+        """运行记录里只有摘要：正文从会话库取。回放带着 ``text`` / ``update_text``。污点按正文重算，不信元数据：
+        清单里有不可信的项目技能（``trust="untrusted"``），这次运行就带着污点。"""
+        sk = (run.config or {}).get("skills") or {}
+        scope = f"skills:{s.id}"
+
+        def text(key: str, digest_key: str) -> str | None:
+            if sk.get(key) is not None:
+                return sk[key]
+            d = sk.get(digest_key)
+            return self.store.blobs.get(scope, d) if d else None
+
+        ctx, upd = text("text", "digest"), text("update_text", "update")
+        out: dict[str, Any] = {"skills_context": ctx, "skills_digest": sk.get("digest", "") if ctx else "",
+                               "skills_update": upd, "skills_update_digest": sk.get("update", "") if upd else ""}
+        inv = (run.config or {}).get("skill") or {}
+        if inv.get("text"):
+            out.update(skill_invocation=inv["text"], skill_name=inv.get("name", ""), skill_plugin=inv.get("plugin") or "")
+        return out
+
+    class SkillRefused(ValueError):
+        """用户 /名字 调用的技能不能用：名字不认识、停用、被 deny:skill 拒绝、设了 user-invocable: false。"""
+
+    def expand_invocation(self, s: SessionRecord, skill: dict[str, Any]) -> dict[str, Any]:
+        """用户 /名字 调用：渲染正文，返回运行记录里的 ``skill`` 项（``text`` 是追加在 prompt 后面的那条消息）。
+        回放传进来的已经带着 ``text``：用录制的，不现读磁盘。"""
+        if skill.get("text") is not None:
+            return dict(skill)
+        from ..skills.tool import expand, refuse_reason
+
+        if not self.config.load_skills:
+            raise Harness.SkillRefused("技能已关闭（load_skills = false）")
+        name = str(skill.get("name") or "").strip().lstrip("/")
+        arguments = str(skill.get("arguments") or "")
+        cat = self.skill_catalog(s.workspace)
+        if why := refuse_reason(cat, name, by="user"):
+            raise Harness.SkillRefused(why)
+        sk = cat.get(name)
+        policy = PermissionPolicy(s.meta.get("mode", self.config.permissions.mode), self.config.permissions.rules,
+                                  workspace=self.workspace(s))
+        tool = self.tools.get("skill") if "skill" in self.tools else None
+        if tool is not None:
+            perm = policy.evaluate(tool, {"name": name}, session=s.id)
+            if perm.decision == Decision.DENY:
+                raise Harness.SkillRefused(f"技能 {name} 被权限规则拒绝：{perm.reason}")
+        try:
+            out = expand(sk, arguments, session_id=s.id, workspace=Path(s.workspace).resolve(), invoked="user")
+        except (OSError, ValueError) as e:
+            raise Harness.SkillRefused(f"读不了技能 {name}：{e}") from None
+        from ..skills.catalog import record_use
+
+        record_use(name)
+        if sk.source == "project" and not sk.trusted:
+            self._taint_session(s)
+        return {"name": name, "source": sk.source, "trusted": sk.trusted, "etag": sk.etag, "arguments": arguments,
+                "rules": out["rules"], "text": out["text"], "plugin": sk.plugin}
+
     def _check_live(self) -> None:
         if self.retired:
             raise Harness.Retired(self.retired)
@@ -348,6 +497,12 @@ class Harness:
             self._mcp.extend(clients)
             for t in mcp_tools:
                 self.tools.register(t, replace=True)
+        if self.plugins is not None:   # 插件的 MCP 服务器逐个起，起不来的只记问题；和用户的服务器重名的跳过
+            for t in await self.plugins.start_mcp(set(self.config.mcp_servers)):
+                if t.name in self.tools:
+                    self.plugins.problems.append(f"插件工具 {t.name} 和已有工具重名，跳过")
+                    continue
+                self.tools.register(t)
         return self
 
     async def aclose(self, grace: float = 10.0) -> None:
@@ -367,6 +522,9 @@ class Harness:
         for c in self._mcp:
             with contextlib.suppress(Exception):
                 await c.close()
+        if self.plugins is not None:
+            with contextlib.suppress(Exception):
+                await self.plugins.aclose()
         if self.web is not None:
             with contextlib.suppress(Exception):
                 await self.web.aclose()
@@ -428,8 +586,8 @@ class Harness:
         cfg = self.config
         sp = system_prompt or build_system_prompt(ws, override=cfg.system_prompt, append=cfg.append_system_prompt)
         trusted = self.workspace_trusted(ws)
-        pc = project_context if system_prompt else build_project_context(ws, trusted=trusted, agents_md=cfg.load_agents_md,
-                                                                         skills=cfg.load_skills)
+        # 技能清单不再放进项目指令：它有自己的前缀消息（skills/context.py），按会话冻结、变化时追加提醒
+        pc = project_context if system_prompt else build_project_context(ws, trusted=trusted, agents_md=cfg.load_agents_md)
         cap = capabilities if capabilities is not None else self.web_capability()
         level = session_web({"capabilities": cap}) if cap is not None else "off"
         native = session_native(cap)
@@ -523,13 +681,17 @@ class Harness:
     def active_run_of(self, session_id: str) -> str | None:
         return next((rid for rid, a in self._active.items() if a.session_id == session_id), None)
 
-    async def start_run(self, session_id: str, prompt: str, *, memory: dict[str, Any] | None = None) -> RunRecord:
-        """``memory`` 是要用的记忆（回放用录制时的那份，可以带 ``text`` / ``update_text``）；不给时按会话的快照算。"""
+    async def start_run(self, session_id: str, prompt: str, *, memory: dict[str, Any] | None = None,
+                        skills: dict[str, Any] | None = None, skill: dict[str, Any] | None = None) -> RunRecord:
+        """``memory`` 是要用的记忆（回放用录制时的那份，可以带 ``text`` / ``update_text``）；不给时按会话的快照算。
+        ``skills`` 同理，是技能清单。``skill`` 是用户 /名字 调用（``{"name", "arguments"}``）：只由显式参数触发，
+        prompt 里写的 /名字 不展开（接口、计划任务、重试都不是人键入的）。不能用时抛 ``Harness.SkillRefused``。"""
         self._check_live()
         s = self._session(session_id)
         self.refuse_foreign(s)   # 先于建 Run：拒绝时不留下排队的孤儿记录
         if (busy := self.active_run_of(session_id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}：请用 steer / follow_up 追加输入，或等待其结束")
+        invocation = self.expand_invocation(s, skill) if skill else None
         warnings: list[str] = []
         path = self.store.path(session_id)
         if not path and self.hooks.has(HookEvent.SESSION_START):
@@ -542,9 +704,16 @@ class Harness:
         snap = memory if memory is not None else self._memory_for_run(s, path)
         if snap:   # 回放传 {} 表示“录制时没有快照”：不现拍
             config["memory"] = snap
+        sks = skills if skills is not None else self._skills_for_run(s, path)
+        if sks:
+            config["skills"] = sks
+        if invocation:
+            config["skill"] = invocation
         run = self.store.create_run(session_id, prompt, config=config)
         if snap is not None and snap.get("error"):
             self.store.append_event_next(run.id, E.NOTICE, {"level": "warn", "code": "memory_unavailable", "text": snap["error"]})
+        if sks is not None and sks.get("error"):
+            self.store.append_event_next(run.id, E.NOTICE, {"level": "warn", "code": "skills_unavailable", "text": sks["error"]})
         self._offline_transition(run.id, RunStatus.QUEUED, "已创建，等待执行")
         self._hook_warnings(run.id, warnings)
         self._note_model_switch(run.id, s)
@@ -615,8 +784,34 @@ class Harness:
             clear_watermark=int(s.meta.get("clear_watermark", 0)), blob_scope=blob_scope,
             tainted=bool(s.meta.get("tainted")),
             **self._memory_texts(run),
+            **(self._skills_texts(run, s) if role == "main" else {}),
         )
+        if role == "main":
+            rc.skill_rules, rc.skill_rule_plugins = self._skill_rules(run, s, resume)
         return rc
+
+    def _skill_rules(self, run: RunRecord, s: SessionRecord, resume: bool) -> tuple[list[Rule], dict[str, str]]:
+        """这次运行开始时就装着的技能规则，以及其中插件技能装上的那些归哪个插件：新运行只有这次 /名字 调用带的；
+        恢复（暂停、崩溃）时从历史里最后一条人的输入之后的 skill 结果与 /名字 消息重建。"""
+        from ..skills.tool import active_rules
+
+        if resume:
+            pairs = active_rules(SessionLog(self.store, s.id).messages())
+        else:
+            inv = (run.config or {}).get("skill") or {}
+            pairs = [(t, inv.get("plugin")) for t in inv.get("rules") or []]
+        out: list[Rule] = []
+        owners: dict[str, str] = {}
+        for t, owner in pairs:
+            try:
+                r = Rule.parse(t, "skill")
+            except ValueError:
+                continue
+            if r not in out:
+                out.append(r)
+            if owner:
+                owners[str(r)] = owner
+        return out, owners
 
     def _memory_texts(self, run: RunRecord) -> dict[str, Any]:
         """运行记录里只有摘要：正文从快照目录取。回放带着 ``text`` / ``update_text``（录制的正文或占位文本）。
@@ -1045,11 +1240,11 @@ class Harness:
 
     # ================================================================== 便捷 API
     async def run(self, prompt: str, *, session_id: str | None = None, title: str | None = None,
-                  on_event: Callable[[Event], Any] | None = None) -> RunResult:
-        """一次性执行：创建（或复用）会话 → 启动 Run → 收集事件直到结束。"""
+                  on_event: Callable[[Event], Any] | None = None, skill: dict[str, Any] | None = None) -> RunResult:
+        """一次性执行：创建（或复用）会话 → 启动 Run → 收集事件直到结束。``skill`` 见 ``start_run``。"""
         if session_id is None:
             session_id = self.create_session(title or clip(prompt, 30)).id
-        run = await self.start_run(session_id, prompt)
+        run = await self.start_run(session_id, prompt, skill=skill)
         events: list[Event] = []
         async for ev in self.subscribe(run.id):
             events.append(ev)
@@ -1104,7 +1299,9 @@ class Harness:
             self.store.update_session(child_s.id, meta={**child_s.meta, "tainted": True})
             child_s = self._session(child_s.id)
         # 子代理没有长期记忆：它看不到用户说的话（用户原话核对不了），任务简报里该带的由父代理带
-        child_tools = parent.tools.subset(tools, exclude=["memory", *(["task"] if parent.depth + 1 >= self.config.subagent_max_depth else [])])
+        # 也没有技能清单和 skill 工具：任务简报里该带的步骤由父代理带。父代理加载的技能收紧了什么，子代理照样受限
+        child_tools = parent.tools.subset(tools, exclude=["memory", "skill",
+                                                          *(["task"] if parent.depth + 1 >= self.config.subagent_max_depth else [])])
         budget = parent.budget.child(BudgetConfig(max_turns=max_turns, max_tool_calls=max_turns * 4))
         cancel = parent.cancel.child()  # 父取消 → 子取消
         contract, child_runs, attempt_prompt = None, [], prompt
@@ -1115,6 +1312,7 @@ class Harness:
             rc = self._build_rc(run, child_s, cancel=cancel, inbox=Inbox(), role="subagent", depth=parent.depth + 1,
                                 tools=child_tools, budget=budget, blob_scope=parent.scope)
             rc.usage_base = budget.usage  # 多次尝试共用一份子预算：每个子 Run 只记自己这次尝试的用量
+            rc.skill_rules = [r for r in parent.skill_rules if r.decision == Decision.DENY]
             rc.config = _no_verify(self.config)
             # 事件序号接在离线写入的 status 事件之后，否则第一批事件会和它撞号
             a = ActiveRun(run.id, child_s.id, rc, AgentLoop(rc), EventHub(self.store, run.id, self.store.max_event_seq(run.id)))

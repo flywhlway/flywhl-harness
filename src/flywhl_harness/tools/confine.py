@@ -89,7 +89,7 @@ class Confinement:
 
     def __init__(self, level: str = "off", network: str = "allow", rules: list[Any] | None = None,
                  sockets: list[tuple[str, str]] | None = None, *, requested: str | None = None, problem: str = "",
-                 state_dir: Path | None = None, protected: list[str] | None = None):
+                 state_dir: Path | None = None, protected: list[str] | None = None, readable: list[str] | None = None):
         self.level = level                  # 实际生效的档位：macos | linux | off
         self.network = network              # 实际生效的网络策略：allow | deny | allowlist
         self.rules = rules or []
@@ -98,6 +98,7 @@ class Confinement:
         self.problem = problem              # 非空：配置要沙箱，这里却用不了
         self.state_dir = state_dir
         self.protected = protected or []    # 只读的位置，比如 harness 的数据目录，见 sandbox._read_only()
+        self.readable = readable or []      # 要在沙箱里只读可见的额外目录（插件根目录），见 sandbox.bwrap_argv()
         self._private_tmp: str | None = None
 
     @classmethod
@@ -132,9 +133,10 @@ class Confinement:
         """配置要求沙箱，不管它用不用得了。"""
         return self.level != "off" or bool(self.problem)
 
-    def scoped(self, kind: str, name: str, overrides: dict[str, Any] | None = None) -> "Confinement":
+    def scoped(self, kind: str, name: str, overrides: dict[str, Any] | None = None, *,
+               readable: list[str] | None = None) -> "Confinement":
         """给一个 hook / MCP 服务器取一份：独立的 /tmp 与可写目录。``overrides`` 里的 ``sandbox = "off"`` 让它在沙箱外运行，
-        ``sandbox_network``、``network_allow`` 单独设网络策略，没写的跟随全局。"""
+        ``sandbox_network``、``network_allow`` 单独设网络策略，没写的跟随全局。``readable`` 追加只读可见的目录，会继承下去。"""
         o = overrides or {}
         if o.get("sandbox") == "off":
             return Confinement(requested="off")
@@ -143,7 +145,7 @@ class Confinement:
         safe = re.sub(r"[^\w.-]", "_", name)
         return Confinement(self.level, network, rules, self.sockets, requested=self.requested, problem=self.problem,
                            state_dir=flywhl_home() / "sandbox" / f"{kind}-{safe}" if self.level != "off" else None,
-                           protected=self.protected)
+                           protected=self.protected, readable=[*self.readable, *(readable or [])])
 
     def status(self) -> dict[str, Any]:
         """给 doctor、启动横幅、「环境与安全」页看的：实际生效的状态，不是配置里写的。"""
@@ -170,10 +172,21 @@ class Confinement:
     def _scope_env(self) -> dict[str, str]:
         if self.state_dir is None:
             return {}
+        # 沙箱按解析后的路径放行这个目录。上一次运行里把它（或上一级）换成符号链接，下一次放行的就是链接指向的地方，
+        # 比如家目录、FLYWHL_HOME 里的技能目录：建之前、建之后各查一次，是链接就拒绝执行
+        self._refuse_linked_state()
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._refuse_linked_state()
         cache = self.state_dir / "cache"
         return {"FLYWHL_STATE_DIR": str(self.state_dir), "XDG_CACHE_HOME": str(cache),
                 "npm_config_cache": str(cache / "npm"), "UV_CACHE_DIR": str(cache / "uv")}
+
+    def _refuse_linked_state(self) -> None:
+        assert self.state_dir is not None
+        for p in (self.state_dir, self.state_dir.parent):
+            if p.is_symlink():
+                raise SandboxUnavailable(f"沙箱的状态目录 {p} 被换成了符号链接，已拒绝执行。"
+                                         "这通常是沙箱里运行的程序换的：确认后删掉这个链接，下次运行会重新建一个空目录")
 
     def _wrap(self, argv: list[str], workspace: str | Path, proxy: EgressProxy | None, chdir: str | None) -> list[str]:
         extra: Iterable[str] = [str(self.state_dir)] if self.state_dir else []
@@ -183,7 +196,7 @@ class Confinement:
                                 unix_sockets=[real for _, real in self.sockets], protected=self.protected)
         return bwrap_argv(argv, workspace, writable=extra, network=self.network, private_tmp=self.private_tmp(),
                           unix_sockets=self.sockets, egress_socket=proxy.unix_path if proxy else None,
-                          local_ports=local_ports(self.rules), chdir=chdir, protected=self.protected)
+                          local_ports=local_ports(self.rules), chdir=chdir, protected=self.protected, readable=self.readable)
 
     @contextlib.asynccontextmanager
     async def enter(self, argv: list[str], workspace: str | Path, env: dict[str, str], *,
@@ -206,6 +219,8 @@ class Confinement:
                     await stack.enter_async_context(_git_redirect_watch(workspace))
                 proxy = await self._start_proxy(stack) if self.network == "allowlist" else None
                 wrapped = await asyncio.to_thread(self._wrap, argv, workspace, proxy, chdir)   # 大工作区要遍历一阵
+            except SandboxUnavailable:   # 自带处置说明，不是「关掉沙箱」能解决的
+                raise
             except (RuntimeError, OSError) as e:   # OSError：TMPDIR 太长，放不下 Unix 套接字的路径；状态目录建不出来
                 raise SandboxUnavailable(f"{e}。{OFF_HINT}") from None
             yield Launch(wrapped, {**env, **proxy.env(EGRESS_PORT if self.level == "linux" else None)} if proxy else env, proxy)

@@ -61,6 +61,7 @@ from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
 from .routes_config import config_router
 from .routes_memory import memory_router
+from .routes_skills import skills_router
 from .routes_files import events_router, files_router, session_files_router
 from .routes_projects import projects_info, projects_router
 from .ws_guard import WebSocketGuard
@@ -98,8 +99,14 @@ class NewSession(BaseModel):
     capabilities: Capabilities | None = None
 
 
+class SkillCall(BaseModel):
+    name: str
+    arguments: str = ""
+
+
 class Prompt(BaseModel):
     prompt: str
+    skill: SkillCall | None = None   # 用户 /名字 调用：只认这个显式参数，prompt 里写的 /名字 不展开
 
 
 class Steer(BaseModel):
@@ -465,15 +472,20 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
         pc = s.meta.get("project_context") or ""   # 不在历史里，但每次请求都带着，水位要算上
         mem_meta = s.meta.get("memory") or {}       # 长期记忆快照同样排在前缀里：正文在记忆目录，按摘要取
         mc = (h.memory.get_snapshot(mem_meta["digest"]) if h.memory is not None and mem_meta.get("digest") else None) or ""
+        sk_meta = s.meta.get("skills") or {}        # 技能清单排在项目指令与记忆之间，正文在会话库
+        sc = (h.store.blobs.get(f"skills:{sid}", sk_meta["digest"]) if sk_meta.get("digest") else None) or ""
         # 联网工具按会话钉住的名单算，与实际发出的请求一致：没开联网的会话不带它们；开工后收紧只是屏蔽，规格照样发送
         pinned = set(s.meta.get("tools") or ())
         specs = [t.spec() for t in h.tools if not t.egress or t.name in pinned]
-        stats = cm.estimate(view.messages, "\n\n".join(x for x in (sp, pc, mc) if x), specs)
+        stats = cm.estimate(view.messages, "\n\n".join(x for x in (sp, pc, sc, mc) if x), specs)
         items = [{"id": m.id, "role": m.role, "kind": m.kind, "tool": m.tool_name, "tokens": message_tokens(m),
                   "preview": (m.text or ", ".join(c.name for c in m.tool_calls))[:160]} for m in view.messages]
         if mc:
             items.insert(0, {"id": "memory-context", "role": "user", "kind": "memory_context", "tool": None,
                              "tokens": estimate_tokens(mc), "preview": mc[:160], "digest": mem_meta.get("digest")})
+        if sc:
+            items.insert(0, {"id": "skills-context", "role": "user", "kind": "skills_context", "tool": None,
+                             "tokens": estimate_tokens(sc), "preview": sc[:160], "digest": sk_meta.get("digest")})
         if pc:
             items.insert(0, {"id": "project-context", "role": "user", "kind": "project_context", "tool": None,
                              "tokens": estimate_tokens(pc), "preview": pc[:160]})
@@ -482,7 +494,9 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
                 "messages_tokens": sum(i["tokens"] for i in items), "items": items,
                 "system_prompt": sp, "compaction": view.compaction.payload if view.compaction else None,
                 "memory": {"digest": mem_meta.get("digest", ""), "stats": mem_meta.get("stats") or {},
-                           "legacy": bool(mem_meta.get("legacy")), "text": mc} if mem_meta else None}
+                           "legacy": bool(mem_meta.get("legacy")), "text": mc} if mem_meta else None,
+                "skills": {"digest": sk_meta.get("digest", ""), "stats": sk_meta.get("stats") or {}, "text": sc}
+                if sk_meta else None}
 
     @r.post("/sessions/{sid}/mode")
     async def set_mode(sid: str, body: ModeBody, h: Harness = Depends(dep)) -> dict[str, Any]:
@@ -497,7 +511,9 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
     async def start(sid: str, body: Prompt, h: Harness = Depends(dep)) -> dict[str, Any]:
         _session_or_404(h, sid)
         try:
-            run = await h.start_run(sid, body.prompt)
+            run = await h.start_run(sid, body.prompt, skill=body.skill.model_dump() if body.skill else None)
+        except Harness.SkillRefused as e:
+            raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         return _run_dict(h, run.id)
@@ -810,6 +826,8 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     app.include_router(session_files_router(project_harness), prefix="/api/p/{pid}")
     app.include_router(memory_router(default_harness, policy=config_policy), prefix="/api")
     app.include_router(memory_router(project_harness, policy=config_policy), prefix="/api/p/{pid}")
+    app.include_router(skills_router(default_harness, policy=config_policy), prefix="/api")
+    app.include_router(skills_router(project_harness, policy=config_policy), prefix="/api/p/{pid}")
     if terminals is not None:
         from .routes_terminal import terminal_router
 

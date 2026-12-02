@@ -767,6 +767,77 @@ def test_bwrap_mounts_dns_config_back_only_when_it_lives_under_run(ws, bwrap, mo
     assert "/run/systemd/resolve" not in sandbox.bwrap_argv("true", ws, network="deny", executable=bwrap)   # 断网时用不上 DNS
 
 
+def test_bwrap_shows_readable_dirs_back_only_where_the_host_view_was_swapped(ws, bwrap, monkeypatch):
+    """插件根目录：FLYWHL_HOME 在 /tmp 下（容器、CI）时沙箱里的 /tmp 已整体换掉，要只读挂回来；工作区里的本来就挂着，不重复挂。
+    挂回来的目录里要是有凭证位置，照样盖住：挂回要排在凭证遮盖之前。"""
+    fake, sub = "/tmp/fw-home/plugins/cache/local/demo/1.0.0", ws / "sub"
+    sub.mkdir()
+    isdir, realpath = sandbox.os.path.isdir, sandbox.os.path.realpath
+    monkeypatch.setattr(sandbox.os.path, "islink", lambda p: False)      # macOS 的 /tmp 是符号链接，按 Linux 算
+    monkeypatch.setattr(sandbox.os.path, "isdir", lambda p: p == fake or isdir(p))
+    monkeypatch.setattr(sandbox.os.path, "realpath", lambda p, **k: p if str(p).startswith(fake) else realpath(p, **k))
+    monkeypatch.setattr(sandbox, "_credential_paths", lambda _ws, _env: [f"{fake}/.env"])
+    argv = sandbox.bwrap_argv("true", ws, executable=bwrap, readable=[fake, str(sub)])
+    triples = list(zip(argv, argv[1:], argv[2:]))
+    assert ("--ro-bind", fake, fake) in triples and argv.index(fake) > argv.index("/tmp")
+    assert ("--ro-bind", "/dev/null", f"{fake}/.env") in triples and argv.index(f"{fake}/.env") > argv.index(fake)
+    assert ("--ro-bind", str(sub), str(sub)) not in triples
+    assert fake not in sandbox.bwrap_argv("true", ws, executable=bwrap)
+
+
+def test_protected_dirs_in_the_workspace_cannot_be_renamed_away_or_created(ws, bwrap):
+    """FLYWHL_HOME 落在工作区里（ws/a/fh）：
+    - 只读挂载点本身改不了名，上一级 ws/a 是普通目录就能整个改名、在原处新建一份可写的：上级都挂到自己身上；
+    - 还不存在的保护目录没法 ro-bind：最上面那一级不存在的盖只读的空 tmpfs；
+    - 状态目录（hook、插件各自的）落在里面：盖完再挂回可写。Seatbelt 按路径写规则，状态目录从只读里扣出来。
+    工作区之外的本来就写不了，不处理。"""
+    real = os.path.realpath
+    home, state = ws / "a" / "fh", ws / "a" / "fh" / "sandbox" / "hook-x"
+    state.mkdir(parents=True)
+    (ws / "b").mkdir()
+    ghost = ws / "b" / "c" / "d"
+    protected = [str(home), str(ghost), "/elsewhere/fh"]
+    argv = sandbox.bwrap_argv("true", ws, executable=bwrap, protected=protected, writable=[str(state)])
+    triples = list(zip(argv, argv[1:], argv[2:]))
+    at = {t: i for i, t in enumerate(triples)}
+    assert ("--bind", real(ws / "a"), real(ws / "a")) in at and ("--ro-bind", real(home), real(home)) in at
+    assert at[("--bind", real(ws / "a"), real(ws / "a"))] < at[("--ro-bind", real(home), real(home))]
+    assert ("--bind", real(ws / "b"), real(ws / "b")) in at
+    assert ("--tmpfs", real(ws / "b" / "c"), "--remount-ro") in at                 # 最上面那一级不存在的
+    rebinds = [i for i, t in enumerate(triples) if t == ("--bind", real(state), real(state))]
+    assert len(rebinds) == 2 and rebinds[1] > at[("--ro-bind", real(home), real(home))]
+    assert "/elsewhere/fh" not in argv
+    profile = sandbox.seatbelt_profile(ws, protected=protected, writable=[str(state)])
+    assert f'(subpath "{real(home)}")' in profile and f'(subpath "{real(ghost)}")' in profile
+    assert f'(require-not (require-any (subpath "{real(state)}")))' in profile
+    assert f'(literal "{real(state)}")' in profile        # 扣出来的只是内容：目录本身删了换成符号链接，下次放行的就是链接指向的地方
+    assert "require-all" not in sandbox.seatbelt_profile(ws, protected=protected)   # 没有落在里面的可写目录：规则不变
+
+
+def test_hooks_overlay_comes_after_every_self_bind_of_git(ws, bwrap):
+    """没有 hooks 的仓库盖一层只读 tmpfs。保护位置里有 .git 下的东西时 .git 会再挂到自己身上，
+    这一挂要是排在 tmpfs 后面，就把它盖掉了，沙箱里照样能建 hooks（容器里实测过）。"""
+    real = os.path.realpath
+    (ws / ".git").mkdir()
+    (ws / ".git" / "config").write_text("", encoding="utf-8")
+    git, hooks = real(ws / ".git"), real(ws / ".git" / "hooks")
+    argv = sandbox.bwrap_argv("true", ws, executable=bwrap)
+    triples = list(zip(argv, argv[1:], argv[2:]))
+    binds = [i for i, t in enumerate(triples) if t == ("--bind", git, git)]
+    overlay = triples.index(("--tmpfs", hooks, "--remount-ro"))
+    assert binds and max(binds) < overlay
+    assert triples.index(("--ro-bind", real(ws / ".git" / "config"), real(ws / ".git" / "config"))) > max(binds)
+
+
+def test_scoped_confinement_inherits_readable_dirs():
+    from flywhl_harness.tools.confine import Confinement
+
+    plugin = Confinement("linux", "deny").scoped("plugin-mcp", "demo@local", readable=["/a"])
+    assert plugin.scoped("mcp", "demo_echo", {}).readable == ["/a"]                  # 插件的 MCP 服务器在插件作用域上再取一份
+    assert plugin.scoped("mcp", "x", {}, readable=["/b"]).readable == ["/a", "/b"]
+    assert Confinement("linux").scoped("hook", "0-PreToolUse").readable == []
+
+
 def test_bwrap_masks_host_sockets_but_keeps_the_pinned_one(ws, bwrap, monkeypatch, sock_dir):
     """MCP 服务器的工作目录在 /tmp 下，里面有宿主服务的套接字：列在 unix_sockets 的挂回来，其余盖成 /dev/null，服务没起的不挂。"""
     kept, other = os.path.join(sock_dir, "kept"), os.path.join(sock_dir, "other")

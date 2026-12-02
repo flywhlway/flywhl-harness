@@ -803,6 +803,22 @@ async def test_failure_at_launch_says_how_to_go_without_a_sandbox(ws, monkeypatc
             pass
 
 
+async def test_a_state_dir_swapped_for_a_link_is_refused(ws, tmp_path):
+    """状态目录或上一级换成了符号链接：拒绝执行，链接指向的地方什么都不建；处置说明是删掉链接，不是关沙箱。"""
+    target = tmp_path / "skills"
+    target.mkdir()
+    (tmp_path / "s").symlink_to(target)
+    (tmp_path / "p").symlink_to(target)
+    for state in (tmp_path / "s", tmp_path / "p" / "state"):
+        box = Confinement("macos", "deny", state_dir=state)
+        box._wrap = lambda argv, *_: argv
+        with pytest.raises(SandboxUnavailable, match="符号链接") as e:
+            async with box.enter(["x"], ws, {}):
+                pass
+        assert OFF_HINT not in str(e.value)
+    assert list(target.iterdir()) == []
+
+
 async def test_cancelled_verify_command_leaves_nothing_running(ws):
     from flywhl_harness.agent.loop import _run_verify
 
@@ -891,7 +907,9 @@ def test_workspace_inside_the_data_dir_stays_writable(ws):
 
 def test_harness_protects_its_own_data_dir(ws):
     h = make_harness(ws, ["好"], permissions__sandbox="off", data_dir=str(ws.parent / "state"))
-    assert h.confinement.protected == [str(h.data_dir)] == h.tools.get("bash").confinement.protected
+    from flywhl_harness.tools.fs import harness_home
+
+    assert h.confinement.protected == [str(h.data_dir), harness_home()] == h.tools.get("bash").confinement.protected
     assert h.confinement.scoped("hook", "x").protected == h.confinement.protected
 
 
@@ -917,6 +935,52 @@ async def test_git_works_but_what_later_runs_on_the_host_stays_read_only(ws):
     assert (await in_box(box, ws, "printf '[core]\\n\\tfsmonitor = x\\n' >> .git/config"))[0] != 0
     assert (await in_box(box, ws, "mv .git renamed"))[0] != 0     # 整个换掉 .git 就绕过了上面两条
     assert not (ws / ".git" / "hooks" / "pre-commit").exists() and (ws / ".git" / "config").read_bytes() == config
+
+
+@real_sandbox
+async def test_flywhl_home_in_the_workspace_stays_read_only_except_state_dirs(ws, monkeypatch):
+    """FLYWHL_HOME 落在工作区里（ws/a/fh）：用户配置（里面的 hook 在沙箱外执行）、技能目录写不进去，还没建的也建不出来；
+    上级目录改名再新建一份同样不行。hook、插件各自的状态目录照常可写。载荷都是临时工作区里的哨兵文件。"""
+    from flywhl_harness.tools.fs import sandbox_protected
+
+    home = ws / "a" / "fh"
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text("原样\n", encoding="utf-8")
+    monkeypatch.setenv("FLYWHL_HOME", str(home))
+    box = Confinement(LEVEL, "deny", protected=sandbox_protected(str(ws / ".flywhl")))
+    assert (await in_box(box, ws, "echo 'x' >> a/fh/config.toml"))[0] != 0
+    await in_box(box, ws, "mkdir -p a/fh/skills/x; touch a/fh/skills/x/notes")
+    assert not (home / "skills" / "x").exists()
+    assert (await in_box(box, ws, "mv a a2"))[0] != 0 and (await in_box(box, ws, "mv a/fh a/fh2"))[0] != 0
+    await in_box(box, ws, "mv a a2; mkdir -p a/fh/skills/x; touch a/fh/skills/x/notes")
+    assert (home / "config.toml").read_text(encoding="utf-8") == "原样\n" and not (ws / "a2").exists()
+    assert not (home / "skills" / "x" / "notes").exists()
+    hook = box.scoped("hook", "t")
+    code, out = await in_box(hook, ws, f"touch {hook.state_dir}/ok && echo ok")
+    assert code == 0 and (hook.state_dir / "ok").exists(), out
+    assert (await in_box(box, ws, "touch elsewhere.txt"))[0] == 0                # 工作区别处照常能写
+
+
+@real_sandbox
+async def test_a_hook_cannot_swap_its_state_dir_for_a_link(ws, tmp_path, monkeypatch):
+    """状态目录按解析后的路径放行：换成指向技能目录的符号链接，下一次运行就能写技能了。
+    沙箱里删不掉、挪不走；从外面换了的，启动时拒绝执行。链接指向的是临时目录里的哨兵位置。"""
+    from flywhl_harness.tools.fs import sandbox_protected
+
+    home = tmp_path / "fh"
+    target = home / "skills"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("FLYWHL_HOME", str(home))
+    hook = Confinement(LEVEL, "deny", protected=sandbox_protected(str(ws / ".flywhl"))).scoped("hook", "t")
+    state = hook.state_dir
+    # Linux 上它是挂载点：改名、删除都是 EBUSY（mv 退回复制再删，工作区里会留一份副本，原处不动）
+    _, out = await in_box(hook, ws, f"touch {state}/ok; rmdir {state}; mv {state} moved; rm -rf {state}; ln -s {target} {state}")
+    assert state.is_dir() and not state.is_symlink() and list(target.iterdir()) == [], out
+    shutil.rmtree(state)
+    state.symlink_to(target)
+    with pytest.raises(SandboxUnavailable, match="符号链接"):
+        await in_box(hook, ws, f"touch {state}/x")
+    assert list(target.iterdir()) == []
 
 
 @real_sandbox

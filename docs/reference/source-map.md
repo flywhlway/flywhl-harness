@@ -33,7 +33,7 @@
 | `events.py` | 70 | 事件类型常量 `E`、`Event`、`EPHEMERAL_EVENTS` |
 | `cancel.py` | 130 | `CancelToken`（`cancel` / `child` / `guard` / `iterate` / `sleep`）、`RunCancelled`、`RunPaused` |
 | `config.py` | 820 | `HarnessConfig` 及子配置（含 `[web]`）；`load()`：默认值 → 用户配置 → 项目配置 → 环境变量 → 参数，未知键报错；项目配置信任（`split_untrusted`、`trusted.json`）、工作区信任（`is_workspace_trusted`） |
-| `prompts.py` | 220 | 系统提示、`build_project_context()`（项目指令通道）、`find_project_context()`（AGENTS.md）、`find_skills()`（渐进披露）、压缩模板、`reminder()` |
+| `prompts.py` | 190 | 系统提示、`build_project_context()`（项目指令通道）、`find_project_context()`（AGENTS.md）、`quote_channel`（通道标签转义）、压缩模板、`reminder()` |
 | `_utils.py` | 160 | `new_id`、`canonical_json`、`estimate_tokens`、截断函数、`extract_json_block` |
 | `cli.py` | 600 | `flywhl` 命令、`TerminalRenderer`、终端审批、`.env` 白名单、项目配置与工作区的信任确认 |
 
@@ -128,6 +128,20 @@
 | `context.py` | 记忆快照：`build()`（按窗口缩放的预算 `limits()`、按类型排正文、未信任工作区只放 feedback）、`changes()` 与 `render_update()`（会话开着时别处的新增与修改） |
 | `tool.py` | `memory` 工具：`list` / `view` / `save` / `delete`；人工门 `human_gate` / `session_gate` / `tainted_gate`、自动放行 `auto_allow`、原话核对 `user_said()`、密钥检查 `secret_reason()` |
 
+### skills/ —— 技能与插件
+
+设计见[技能与插件](/advanced/skills)。
+
+| 文件 | 内容 |
+|---|---|
+| `spec.py` | `SKILL.md` 解析：YAML 子集 `parse_yaml()`（重复键报错）、`parse_skill()` 与 `Skill`、正文渲染 `render()`（参数、变量、`` !`命令` `` 换成中性文字）、`read_regular()`（不跟随链接、不等 FIFO、有上限） |
+| `catalog.py` | 技能目录：`roots_for()`（用户、额外目录、项目、插件四个来源）、`scan()`、`discover()` 与 `Catalog`（先遮蔽后停用、`get()` / `lookup()`）、链接规则、调用次数 `record_use()` |
+| `context.py` | 清单前缀：`build()` 与 `Snapshot`（按窗口 1% 分配描述预算、按来源分段标信任）、`changes()` 与 `render_update()`（变化提醒）、`skill_block()` |
+| `tool.py` | `skill` 工具 `SkillTool`、一次加载的渲染 `expand()`（模型加载与 `/名字` 共用）；`map_allowed()` / `map_disallowed()` 把 frontmatter 映射成权限规则，`active_rules()` 在暂停、崩溃恢复时重建最后一条人的输入之后装上的规则（按插件状态过滤在 `agent/executor.py` 的 `_live_skill_rules()`） |
+| `plugins.py` | 插件：`scan_tree()` 与 `tree_digest()`（校验、摘要）、`stage()` / `install()` / `review()` / `enable()`（确认即启用）、`Registry`；运行时 `PluginHost`、Claude Code 方言的 `PluginHook`、`PluginMCPTool`、`guards()`（拆掉守卫 hook 按放宽处理） |
+| `market.py` | 市场：`parse_source()`、`public_pin()`（第三方市场条目的地址不许落到回环、私网与保留地址，并钉住解析结果防 DNS 重绑定）、`add()` / `refresh()` / `remove()`、`browse()`、从市场 `install()` |
+| `cli.py` | `flywhl skills …`、`flywhl plugin …`：`cmd_skills()`、`cmd_plugin()`；非交互启用必须带 `--digest` |
+
 ### observe/、server/、web/
 
 | 文件 | 内容 |
@@ -146,6 +160,8 @@
 | `web/views/settings.js` | 「环境与安全」页：当前实际生效的配置（只读）、安全体检、桌面通知等本机偏好 |
 | `server/routes_memory.py` | 「记忆」页的接口：单条读写带 etag、回收站、用户指令、项目认领；只读策略 403，密钥 400 |
 | `web/views/memory.js` | 「记忆」页：用户指令编辑、记忆列表与编辑、删除撤销、回收站、存放位置 |
+| `server/routes_skills.py` | 「技能」页的接口：技能目录、用户技能增删改（etag、预授权回传摘要确认）、插件确认与启停、市场；`safe` 策略下只能做收紧的操作 |
+| `web/views/skills.js` | 「技能」页：按来源列技能、看全文与支持文件、编辑用户技能、插件确认页与更新差异、市场浏览与安装 |
 | `web/boot.js` | 首帧设置明暗主题；必须是外链脚本，因为 CSP 不执行内联脚本 |
 | `web/lib/` | `api`（请求与错误）、`ui`（提示、对话框、菜单、命令面板，含焦点管理）、`meta`（状态与副作用的文案）、`icons`、`dom` |
 | `web/md.js` | 先转义再渲染的极简 Markdown |
@@ -167,6 +183,7 @@
 | `tests/test_sandbox_default.py` | 默认开启的系统沙箱：档位解析、项目配置的限制、沙箱外执行的人工门（含回放与批准后改写），bash、命令 hook、MCP 服务器、验收命令四条通道读不到凭证哨兵、写不了工作区外，只读位置、影子 git 不执行嵌套仓库配置、出站代理与转发器 |
 | `tests/test_hardening.py` | 第二轮加固：伪装成只读的执行、仓库配置驱动 git、符号链接与判定后换链接、凭证清单、正则子进程、hook 改写与失败策略、沙箱断网、Web 令牌 / CSP / 请求体、回滚参数、断线续传、终端控制序列 |
 | `tests/test_workspace_trust.py`、`tests/test_project_files.py` | 工作区信任与污点、项目指令文件的独立通道、项目文件的符号链接与读取边界 |
+| `tests/test_skills_*.py` | 技能与插件：frontmatter 与渲染、来源与遮蔽、清单冻结与变化提醒、`skill` 工具与预授权、插件确认与 hook、市场、控制台接口、命令行；`tests/live/test_live_skills.py` 是真实模型回归 |
 | `tests/test_approve_outside.py` | `--approve-outside` 的模式匹配与拒绝条件、放行记录、沙箱外保留 `SSH_AUTH_SOCK` |
 | `tests/test_serve_exposure.py` | `flywhl serve` 的 `--expose`、Host 白名单、令牌长度、`--no-token` 的拒绝条件 |
 | `tests/test_durability.py` | 会话库落盘强度（`durability`）的配置与 SQLite 设置 |

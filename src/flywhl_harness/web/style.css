@@ -982,6 +982,12 @@ pre.diff .hunk { color: var(--info); background: var(--info-soft); }
 .mem-acts { flex: none; display: flex; gap: 4px; align-items: center; }
 .mem-form { display: grid; gap: var(--sp-3); }
 .mem-form .textarea { width: 100%; min-height: 180px; }
+.skl-tabs { margin-bottom: var(--sp-3); padding: 0; }
+.skl-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-xs); line-height: 1.55; max-height: 320px; overflow: auto;
+  padding: 8px 10px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-2); margin: 4px 0 8px; }
+.skl-review h3.field-label { margin-top: 8px; }
+.mk-entries:empty { display: none; }
+.mk-entries .row-between { padding: 4px 0; gap: 8px; }
 .row-end { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: var(--sp-2); }
 .row-end .muted { font-size: var(--fs-xs); margin-right: auto; }
 .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: var(--fs-xs); }

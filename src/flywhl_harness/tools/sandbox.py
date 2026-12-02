@@ -257,13 +257,20 @@ def seatbelt_profile(workspace: str | Path, *, writable: Iterable[str] | None = 
         frozen.append(f"(literal {_str(os.path.join(ws, '.git'))})")
     # 规则写的是路径，上级目录改个名，里面的东西就不再匹配。工作区在临时目录这类可写位置下时改得了，所以路径上每一级都不许动
     frozen += [f"(literal {_str(p)})" for p in sorted({ws, *(str(q) for f in (ws, *read_only) for q in Path(f).parents)})]
+    deny = (f"(subpath {_str(os.path.join(ws, '.flywhl'))}) (literal {_str(os.path.join(ws, 'flywhl.toml'))}) "
+            f"{' '.join(frozen)}")
+    # 可写目录落在只读位置里（hook、插件各自的状态目录，都在 FLYWHL_HOME 下）：里面的内容从只读里扣出来，目录本身不扣。
+    # 目录本身能删能建，就能换成指向技能目录、家目录的符号链接，下一次运行按解析后的路径放行的就是那里
+    carve = [p for p in extra if any(_under(p, f) and p != f for f in (os.path.join(ws, ".flywhl"), *read_only))]
+    if carve:
+        deny = (f"(require-all (require-any {deny}) (require-not (require-any {' '.join(f'(subpath {_str(p)})' for p in carve)})))"
+                f" {' '.join(f'(literal {_str(p)})' for p in carve)}")
     lines = [
         "(version 1)",
         "(allow default)",
         f"(deny file-read* file-write* {' '.join(_credential_filters(dict(os.environ) if env is None else env))})",
         f"(deny file-write* (require-not (require-any {allowed})))",
-        f"(deny file-write* (subpath {_str(os.path.join(ws, '.flywhl'))}) (literal {_str(os.path.join(ws, 'flywhl.toml'))})"
-        f" {' '.join(frozen)})",
+        f"(deny file-write* {deny})",
         f"(deny mach-lookup {' '.join(_MACH_DENY)})",
         "(deny job-creation)",   # launchd 任务同样跑在沙箱外。实测 launchd 已经不接受沙箱进程提交的任务，这里写明而不依赖它
         # Unix 套接字连着本机的守护进程（docker.sock、tmux、ssh-agent），任何网络策略下都先整体拒绝
@@ -374,6 +381,40 @@ def pin_sockets(paths: Iterable[str]) -> list[tuple[str, str]]:
     return [(p, os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))) for p in paths]
 
 
+def _freeze_in_workspace(ws: str, frozen: Iterable[str], dirs: set[str]) -> list[str]:
+    """工作区里只读的位置（工作区之外的本来就写不了，/tmp 下的这样一挂反而露出来了）。
+
+    - 已存在的 ro-bind。只读挂载点本身改不了名，但上一级要是普通目录，就能整个改名、在原处新建一份可写的：
+      从工作区往下到它的每一级都挂到自己身上（同 ``.git``），挂载点改不了名；
+    - 还不存在的保护目录（``dirs``，比如 FLYWHL_HOME 落在工作区里时还没建的子目录）没法 ro-bind，不处理就能在沙箱里
+      新建出来：找到最上面那一级不存在的，盖一层只读的空 tmpfs（bwrap 会在宿主上留下空目录做挂载点）。
+      不存在的文件（``flywhl.toml``）不处理：建出来只是工作区里的普通文件，配置加载时按项目配置的规矩收紧。"""
+    parents: set[str] = set()
+    tops: list[list[str]] = []
+    for p in dict.fromkeys(frozen):
+        if not _under(p, ws) or p == ws:
+            continue
+        chain, cur = [], os.path.dirname(p)
+        while cur != ws and _under(cur, ws):
+            chain.append(cur)
+            cur = os.path.dirname(cur)
+        chain.reverse()
+        missing = next((d for d in [*chain, p] if not os.path.lexists(d)), None)
+        if missing is None:
+            parents.update(chain)
+            tops.append(["--ro-bind", p, p])
+        elif p in dirs:
+            parents.update(d for d in chain if len(d) < len(missing))
+            tops.append(["--tmpfs", missing, "--remount-ro", missing])
+    argv: list[str] = []
+    for d in sorted(parents, key=len):   # 先挂上级，再盖只读：后挂的盖住先挂的
+        if os.path.isdir(d) and not os.path.islink(d):
+            argv += ["--bind", d, d]
+    for t in tops:
+        argv += t
+    return argv
+
+
 def _under(path: str, base: str) -> bool:
     return path == base or path.startswith(base.rstrip(os.sep) + os.sep)
 
@@ -458,11 +499,12 @@ def bwrap_argv(command: str | list[str], workspace: str | Path, *, writable: Ite
                env: dict[str, str] | None = None, network: str = "allow", executable: str | None = None,
                private_tmp: str | None = None, unix_sockets: Iterable[tuple[str, str]] = (),
                egress_socket: str | None = None, local_ports: Iterable[str] = (), chdir: str | None = None,
-               protected: Iterable[str] = ()) -> list[str]:
+               protected: Iterable[str] = (), readable: Iterable[str] = ()) -> list[str]:
     """把命令包进 bubblewrap：字符串按 bash 命令，列表按完整的 argv。不可用、工作区大到数不完凭证位置时抛 ``RuntimeError``，
     由调用方拒绝执行。``private_tmp`` 是挂成沙箱里 ``/tmp`` 的宿主目录（会话内的命令共用），不给就每条命令一个空的；
     ``unix_sockets`` 是 ``pin_sockets()`` 定下的 (配置的路径, 真实位置)；``network = "allowlist"`` 时 ``egress_socket`` 是
-    宿主上出站代理的 Unix 套接字，``local_ports`` 是白名单里的本机端口；``chdir`` 默认是工作区；``protected`` 见 ``_read_only()``。"""
+    宿主上出站代理的 Unix 套接字，``local_ports`` 是白名单里的本机端口；``chdir`` 默认是工作区；``protected`` 见 ``_read_only()``；
+    ``readable`` 是要只读可见的额外目录（插件根目录），落在被整体换掉的 /tmp、/run 下面时挂回来。"""
     bwrap = require_bwrap(executable)
     if network not in _NETWORK_POLICIES:
         raise ValueError(f"未知的沙箱网络策略 {network!r}（可选：{' | '.join(_NETWORK_POLICIES)}）")
@@ -490,25 +532,34 @@ def bwrap_argv(command: str | list[str], workspace: str | Path, *, writable: Ite
     for p in binds:
         argv += ["--bind", p, p]
     argv += ["--bind", ws, ws]
+    # .git 挂到自己身上（挂载点改不了名，整个 .git 换掉就绕过了里面的只读）、没有 hooks 时盖的只读 tmpfs，
+    # 都交给 _freeze_in_workspace：上级目录的自绑定必须排在所有只读覆盖前面，后绑的 .git 会把 hooks 的覆盖盖掉
+    dirs = {os.path.realpath(q) for q in protected}
     git = os.path.join(ws, ".git")
-    if os.path.isdir(git) and not os.path.islink(git):   # 挂载点改不了名：整个 .git 换掉就绕过了里面的只读
-        argv += ["--bind", git, git]
-        hooks = os.path.join(git, "hooks")
-        if not os.path.lexists(hooks):   # 不存在的路径没法 ro-bind：盖一层只读的空 tmpfs。bwrap 会在 .git 里留下一个空目录做挂载点
-            argv += ["--tmpfs", hooks, "--remount-ro", hooks]
-    for p in (os.path.join(ws, ".flywhl"), os.path.join(ws, "flywhl.toml"), *_read_only(ws, protected)):
-        if os.path.exists(p) and _under(p, ws):   # 工作区之外的本来就写不了，/tmp 下的这样一挂反而露出来了
-            argv += ["--ro-bind", p, p]
+    if os.path.isdir(git) and not os.path.islink(git):   # 没有 hooks 也要保护：git init --template= 建出来的仓库就没有它
+        dirs.add(os.path.join(git, "hooks"))
+    frozen = [os.path.join(ws, ".flywhl"), os.path.join(ws, "flywhl.toml"), *_read_only(ws, protected)]
+    argv += _freeze_in_workspace(ws, frozen, dirs)
+    # 可写目录落在只读位置里（FLYWHL_HOME 在工作区里时，hook、插件各自的状态目录）：盖完再挂回可写
+    for p in binds:
+        if any(_under(p, f) and p != f for f in frozen if _under(f, ws)):
+            argv += ["--bind", p, p]
+    # 其余位置靠开头的 --ro-bind / / 就看得见；/tmp、/run 已整体换掉，FLYWHL_HOME 在那下面时（容器、CI）插件读不到自己的脚本。
+    # 放在凭证遮盖之前：挂回来的目录里要是有凭证位置，照样盖住
+    hidden = [h for h in ("/run", "/var/run", "/tmp", "/var/tmp") if not os.path.islink(h)]
+    shown = sorted({os.path.realpath(p) for p in readable if os.path.isdir(p)}, key=len)
+    shown = [p for p in shown if any(_under(p, h) for h in hidden) and not any(_under(p, q) for q in (ws, *binds))]
+    for p in shown:
+        argv += ["--ro-bind", p, p]
     for p in _credential_paths(ws, dict(os.environ) if env is None else env):
         argv += ["--tmpfs", p] if os.path.isdir(p) else ["--ro-bind", "/dev/null", p]
     # 宿主上其余的套接字（家目录里的 Docker Desktop、colima、screen……）逐个盖成 /dev/null。/run、/tmp、/var/tmp 已经整体换掉，
     # 但挂回去的工作区与可写目录可能就在 /tmp 下面，里面的照样要盖
     pinned = {real for _, real in unix_sockets}
-    hidden = [h for h in ("/run", "/var/run", "/tmp", "/var/tmp") if not os.path.islink(h)]
     cwd = os.path.realpath(chdir) if chdir else ws
     if any(_under(cwd, h) for h in hidden) and not any(_under(cwd, p) for p in (ws, *binds)):
         argv += ["--ro-bind", cwd, cwd]   # 配置里写的工作目录（MCP 的 cwd）在换掉的目录下
-    for p in _visible_sockets(host_sockets(), hidden, [ws, *binds, cwd]):
+    for p in _visible_sockets(host_sockets(), hidden, [ws, *binds, cwd, *shown]):
         if p not in pinned:
             argv += ["--ro-bind", "/dev/null", p]
     # 显式放行的挂回来：只挂真的套接字；沙箱能写的目录里的不挂
