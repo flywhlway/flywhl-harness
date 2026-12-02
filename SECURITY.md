@@ -21,7 +21,8 @@
 
 | 版本 | 状态 |
 |---|---|
-| 0.3.x | 支持 |
+| 0.4.x | 支持 |
+| 0.3.x | 不再支持 |
 | 0.2.x | 不再支持 |
 | 0.1.x | 不再支持 |
 
@@ -66,6 +67,6 @@ flywhl-harness is a local, single-user developer tool. Multi-user and multi-tena
 
 Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/flywhlway/flywhl-harness/security/advisories). If the **Report a vulnerability** button is not shown, open an Issue that only says you have a security problem to discuss, with no details, and a maintainer will open a private draft advisory with you.
 
-Only the latest 0.x minor version is supported, currently 0.3.x; 0.2.x and 0.1.x are not. The project has one maintainer, so these are targets rather than guarantees: an acknowledgement within 7 days and an assessment within 30 days.
+Only the latest 0.x minor version is supported, currently 0.4.x; 0.3.x, 0.2.x and 0.1.x are not. The project has one maintainer, so these are targets rather than guarantees: an acknowledgement within 7 days and an assessment within 30 days.
 
 Prompt injection alone is not a vulnerability. Bypassing the OS sandbox, the human approval gate, the credential denial or, from 0.3.0 on, the web tools' egress checks is.
