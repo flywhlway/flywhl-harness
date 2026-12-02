@@ -10,6 +10,7 @@ import { icon } from "../lib/icons.js";
 import { announce, openMenu, toast, confirmDialog, dialog } from "../lib/ui.js";
 import { paths } from "./fsapi.js";
 import { watch } from "./events.js";
+import { added } from "./watchack.js";
 
 const ROW = 22, OVERSCAN = 20, PAGE = 500, UPLOAD_MAX = 8 * 1024 * 1024;
 const DRAG_TYPE = "application/x-flywhl-paths";
@@ -33,6 +34,7 @@ export class FileTree {
     this.ids = new Map();       // 路径 → DOM id（aria-activedescendant 用）
     this.edit = null;           // 内联输入：{ mode: "new" | "rename", dir, kind, path, input }
     this.reloadTimers = new Map();
+    this.watched = new Set();   // 已经报给服务端的目录：新加进来的要在订阅生效后重新列一遍
     this.lastTrash = null;
     this.typeahead = { buf: "", at: 0 };
     this.build();
@@ -154,7 +156,10 @@ export class FileTree {
 
   subscribe() {
     const dirs = [...this.dirs.keys()].filter((d) => d === "" || this.expanded.has(d)).slice(0, 2000);
-    watch(this.wb.pid, "tree", { dirs });
+    const fresh = added(this.watched, dirs);
+    this.watched = new Set(dirs);
+    // 目录是先列出来、后订阅的：两者之间的增删没有事件。订阅生效后把刚纳入的目录重新列一遍
+    watch(this.wb.pid, "tree", { dirs }).then(() => { for (const d of fresh) if (this.dirs.has(d)) this.scheduleReload(d); });
   }
 
   // ------------------------------------------------------------------ 展开与折叠

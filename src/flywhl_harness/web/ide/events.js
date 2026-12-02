@@ -7,6 +7,9 @@
 //
 // 消息类型：fs（变更）、project（项目打开 / 关闭 / 信任变化）、lagged（服务端队列溢出：该全量刷新了）、hello（连上）。
 // 连接状态：hello 只在连上时来一次，后打开的标签页错过了它；主在收到需求（打开时和每 30 秒的心跳）时回报一次状态，断线时也广播。
+// 订阅回执：watch() 返回的 Promise 在包含这次声明的订阅生效后兑现（见 watchack.js），调用方据此核对刚纳入订阅的目录和文件。
+import { Acks } from "./watchack.js";
+
 const CHANNEL = "flywhl-fs-events";
 const LOCK = "flywhl-fs-events-leader";
 const MAX_DIRS = 2000, MAX_FILES = 500;   // 与服务端上限一致
@@ -15,7 +18,8 @@ const tab = rid(6);
 
 const listeners = new Map();   // pid → Set(fn)；"*" 收所有项目
 const wants = new Map();       // 本标签页：pid → Map(key → {dirs, files})
-const others = new Map();      // 主才用：标签页 → { seen, wants: {pid: {dirs, files}} }
+const others = new Map();      // 主才用：标签页 → { seen, seq, wants: {pid: {dirs, files}} }
+const acks = new Acks();       // 本标签页的声明版本号，和等订阅生效的人
 let bc = null, leader = false, es = null, client = null, mode = null;
 let started = false, subTimer = 0, wantTimer = 0, connected = false;
 const statusFns = new Set();
@@ -62,14 +66,22 @@ async function subscribeAll() {
       merged.set(pid, m);
     }
   };
+  // 这次提交算进了哪些声明：本标签页到 mine 为止，其他标签页到它们最近一次报上来的版本为止。
+  // 和读需求在同一段同步代码里取，中间没有 await，两者对得上
+  const mine = acks.seq;
+  const tabs = {};
   add(myWants());
-  for (const [id, o] of others) { if (now - o.seen > 75000) others.delete(id); else add(o.wants); }
+  for (const [id, o] of others) { if (now - o.seen > 75000) others.delete(id); else { add(o.wants); tabs[id] = o.seq; } }
   for (const [pid, m] of merged) {
     try {
-      await fetch(`/api/events/${client}/subscribe`, {
+      const resp = await fetch(`/api/events/${client}/subscribe`, {
         method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pid, dirs: [...m.dirs].slice(0, MAX_DIRS), files: [...m.files].slice(0, MAX_FILES) }),
       });
+      if (!resp.ok) continue;   // 服务端不认这个客户端了：等重连后的 hello 重新订阅，那时再兑现
+      const ready = (await resp.json().catch(() => ({}))).ready !== false;
+      acks.settle(pid, mine, ready);
+      bc?.postMessage({ t: "synced", pid, tabs, ready });
     } catch { /* 断线时 EventSource 会重连，重连后的 hello 会触发重新订阅 */ }
   }
 }
@@ -95,7 +107,7 @@ function becomeLeader() {
 
 function announce() {
   if (leader) { scheduleSubscribe(); return; }
-  bc?.postMessage({ t: "want", tab, wants: myWants() });
+  bc?.postMessage({ t: "want", tab, wants: myWants(), seq: acks.seq });
 }
 
 function start() {
@@ -108,7 +120,8 @@ function start() {
     const m = e.data || {};
     if (m.t === "ev") deliver(m.msg);
     else if (m.t === "leader" && !leader) announce();
-    else if (m.t === "want" && leader) { others.set(m.tab, { seen: Date.now(), wants: m.wants }); scheduleSubscribe(); postStatus(); }
+    else if (m.t === "want" && leader) { others.set(m.tab, { seen: Date.now(), wants: m.wants, seq: m.seq || 0 }); scheduleSubscribe(); postStatus(); }
+    else if (m.t === "synced" && !leader && m.tabs?.[tab] != null) acks.settle(m.pid, m.tabs[tab], m.ready !== false);
     else if (m.t === "status" && !leader) setStatus(m.connected, m.mode);
     else if (m.t === "bye" && leader) { others.delete(m.tab); scheduleSubscribe(); }
   };
@@ -127,13 +140,18 @@ export function onEvents(pid, fn) {
   return () => listeners.get(pid)?.delete(fn);
 }
 
-/** 声明本标签页某个使用方（树、标签页……）想看的目录和文件；同一个 key 再调用会替换 */
+/**
+ * 声明本标签页某个使用方（树、标签页……）想看的目录和文件；同一个 key 再调用会替换。
+ * 返回的 Promise 在包含这次声明的订阅生效后兑现：在那之前磁盘上的改动没有事件，调用方要把刚纳入订阅的目录和文件再核对一遍。
+ */
 export function watch(pid, key, { dirs = [], files = [] } = {}) {
   start();
   if (!wants.has(pid)) wants.set(pid, new Map());
   wants.get(pid).set(key, { dirs, files });
+  const { promise } = acks.next(pid);
   clearTimeout(wantTimer);
   wantTimer = setTimeout(announce, 60);
+  return promise;
 }
 
 export function unwatch(pid, key) {

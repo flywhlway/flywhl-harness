@@ -198,6 +198,140 @@ async def test_unsubscribe_stops_watcher_and_reconnect_ends_old_stream(tmp_path)
     await hub.aclose()
 
 
+# ---------------------------------------------------------------------- 订阅生效（settle）
+async def test_settle_native_means_changes_from_now_on_are_seen(tmp_path):
+    if not native_available():
+        pytest.skip("没有安装 watchfiles")
+    got: list = []
+    w = ProjectWatcher(tmp_path, got.extend, targets=lambda: (set(), set()))
+    w.start()
+    try:
+        assert await w.settle(5) is True   # 不靠 sleep 猜监听什么时候建好
+        (tmp_path / "right-after.txt").write_text("x")
+        await _until(lambda: any(p == "right-after.txt" for p, _ in got), timeout=3)
+        assert w.mode == "watchfiles", w.fallback_reason
+        assert await w.settle(0.5) is True   # 建好之后再问，立刻返回
+    finally:
+        await w.stop()
+
+
+async def test_settle_poll_records_the_baseline_of_new_targets_before_returning(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "a.txt").write_text("1")
+    got: list = []
+    dirs: set[str] = set()
+    files: set[str] = set()
+    # 间隔拉到 30 秒：不靠 settle 催，这个测试里一轮都等不到
+    w = ProjectWatcher(tmp_path, got.extend, targets=lambda: (dirs, files), force_poll=True, dir_interval=30, file_interval=30)
+    w.start()
+    try:
+        assert await w.settle(5) is True
+        dirs.add("sub")           # 订阅范围在 watcher 起来之后才加进来（展开目录、打开文件）
+        files.add("sub/a.txt")
+        assert await w.settle(5) is True   # 返回时基线已经记下
+        (tmp_path / "sub" / "a.txt").write_text("22")
+        (tmp_path / "sub" / "b.txt").write_text("new")
+        assert got == []
+        assert await w.settle(5) is True   # 再催一轮：上面两处改动都比得出来
+        assert ("sub/a.txt", "modified") in got and ("sub/b.txt", "added") in got, got
+    finally:
+        await w.stop()
+
+
+async def test_settle_after_native_failure_waits_for_a_poll_round(tmp_path, monkeypatch):
+    from flywhl_harness.runtime import watch as watch_mod
+
+    class Broken:
+        class Change:
+            added, modified, deleted = 1, 2, 3
+
+        @staticmethod
+        def awatch(*a, **kw):
+            raise OSError("inotify watch limit reached")
+
+    monkeypatch.setattr(watch_mod, "watchfiles", Broken)
+    (tmp_path / "f.txt").write_text("1")
+    got: list = []
+    w = ProjectWatcher(tmp_path, got.extend, targets=lambda: (set(), {"f.txt"}), file_interval=30, dir_interval=30)
+    w.start()
+    try:
+        assert await w.settle(5) is True   # 等监听的人被叫醒后改等轮询的一轮，不会一直挂着
+        assert w.mode == "poll"
+        (tmp_path / "f.txt").write_text("22")
+        assert await w.settle(5) is True
+        assert ("f.txt", "modified") in got
+    finally:
+        await w.stop()
+
+
+async def test_settle_gives_up_when_the_watcher_is_not_running_or_too_slow(tmp_path, monkeypatch):
+    w = ProjectWatcher(tmp_path, lambda _ch: None, targets=lambda: (set(), set()), force_poll=True)
+    assert await w.settle(0.2) is False   # 还没 start
+    w.start()
+    try:
+        assert await w.settle(5) is True
+
+        def slow_scan(*a, **kw):
+            import time as _t
+            _t.sleep(0.4)
+            return []
+
+        monkeypatch.setattr(w, "_scan", slow_scan)
+        assert await w.settle(0.05) is False   # 这一轮扫不完：超时返回，不抛异常
+    finally:
+        await w.stop()
+    assert await w.settle(0.2) is False   # 停了之后
+
+
+async def test_subscribe_answers_only_after_the_new_paths_are_covered(tmp_path):
+    """订阅的应答就是“可以核对了”的信号：应答之后的改动必须有事件，哪怕订阅范围是刚加进来的。"""
+    h, pool, ws = _pool(tmp_path)
+    (ws / "src").mkdir()
+    (ws / "src" / "m.py").write_text("x = 1\n")
+    hub = FileEvents(pool, force_poll=True, dir_interval=30, file_interval=30)
+    try:
+        c, _gen = hub.connect("client-0101")
+        first = await hub.subscribe("client-0101", pool.default_id, [""], [])
+        assert first["ready"] is True
+        # 展开 src、打开 m.py：订阅范围变了。应答一回来就改磁盘，不留任何等待
+        second = await hub.subscribe("client-0101", pool.default_id, ["", "src"], ["src/m.py"])
+        assert second["ready"] is True
+        (ws / "src" / "m.py").write_text("x = 2  # 改了\n")
+        (ws / "src" / "n.py").write_text("y = 1\n")
+        third = await hub.subscribe("client-0101", pool.default_id, ["", "src"], ["src/m.py"])   # 催一轮扫描
+        assert third["ready"] is True
+        seen: dict[str, str] = {}
+        while not c.queue.empty():
+            msg = c.queue.get_nowait()
+            if isinstance(msg, dict) and msg.get("type") == "fs":
+                seen.update({x["path"]: x["kind"] for x in msg["changes"]})
+        assert seen.get("src/m.py") == "modified" and seen.get("src/n.py") == "added", seen
+        # 清空订阅：没有 watcher 可等，直接应答
+        cleared = await hub.subscribe("client-0101", pool.default_id, [], [])
+        assert cleared["ready"] is True and pool.default_id not in hub.watchers
+    finally:
+        await hub.aclose()
+        await pool.aclose()
+
+
+async def test_subscribe_reports_not_ready_instead_of_hanging(tmp_path, monkeypatch):
+    h, pool, ws = _pool(tmp_path)
+    hub = FileEvents(pool, force_poll=True, settle_timeout=0.05)
+    try:
+        hub.connect("client-0102")
+
+        async def never(self, timeout=3.0):
+            await asyncio.sleep(timeout)
+            return False
+
+        monkeypatch.setattr(ProjectWatcher, "settle", never)
+        res = await hub.subscribe("client-0102", pool.default_id, [""], [])
+        assert res["ready"] is False and res["dirs"] == 1   # 订阅照样登记，只是不保证没有空窗
+    finally:
+        await hub.aclose()
+        await pool.aclose()
+
+
 async def test_subscribe_validation(tmp_path):
     h, pool, ws = _pool(tmp_path)
     hub = FileEvents(pool, force_poll=True)

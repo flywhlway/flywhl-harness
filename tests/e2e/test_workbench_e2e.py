@@ -1,4 +1,4 @@
-"""工作台的四条关键路径：编辑保存、冲突合并、删除后撤销、终端哨兵回显。
+"""工作台的关键路径：编辑保存、刚打开时的磁盘改动、冲突合并、删除后撤销、终端哨兵回显。
 
 在真的浏览器里按键操作，结果以磁盘（或隔离 TMPDIR 里的哨兵文件）为准。运行方式见 tests/e2e/README.md。
 """
@@ -33,23 +33,20 @@ def test_open_edit_and_save(page, server):
     page.wait_for_selector(".wb-tab.dirty", state="detached")
 
 
-def wait_for_live_events(page, server) -> None:
-    """等文件推送真正生效再改磁盘。服务端在第一次订阅时才起监听，没有就绪信号：
-    页面刚加载完就写文件，改动可能落在监听生效之前而收不到。这里在根目录新建探针文件，等它出现在树里。
-    探针自己也可能被漏掉，没出现就换个名字再建：树只对新建、删除重新列目录，同一个文件再写一次只算修改"""
-    probes = page.locator(".wb-tree [role=treeitem]", has_text="probe-")
-    for i in range(20):
-        (server.ws / f"probe-{i}.txt").write_text("", encoding="utf-8")
-        for _ in range(10):   # 每个探针等 1 秒
-            if probes.count():
-                return
-            page.wait_for_timeout(100)
-    raise AssertionError("20 秒内文件推送都没有生效")
+def test_changes_right_after_opening_are_not_missed(page, server):
+    """页面是先读内容、后订阅变更的。订阅生效前磁盘上的改动没有事件，靠订阅生效后的核对补上：
+    这里不做任何等待就改磁盘，树和干净的编辑器都要跟上。"""
+    (server.ws / "just-added.txt").write_text("", encoding="utf-8")   # 树刚列出来就多了一个文件
+    page.locator(".wb-tree [role=treeitem]", has_text="just-added.txt").wait_for(timeout=5000)
+    target = server.ws / "notes.txt"
+    open_file(page, "notes.txt")
+    target.write_text("1\n2\n3\n4\n5-disk\n", encoding="utf-8")   # 刚打开就被别人改了，这里没有未保存的修改
+    page.locator(".cm-content", has_text="5-disk").first.wait_for(timeout=5000)
+    page.wait_for_selector(".wb-conflict:visible", state="detached")   # 静默重载，不出冲突条
 
 
 def test_conflict_is_merged_in_the_merge_view(page, server):
     target = server.ws / "notes.txt"
-    wait_for_live_events(page, server)
     open_file(page, "notes.txt")
     page.keyboard.press("Control+Home")
     page.keyboard.type("X")   # 第一行有未保存的修改
