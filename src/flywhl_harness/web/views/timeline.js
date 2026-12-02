@@ -3,7 +3,7 @@
 import { api } from "../lib/api.js";
 import { $, copyText, esc, fmt, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { RISK, SYS_KINDS, TOOL_STATUS, USER_KINDS, callSummary, effectBadge, shortUrl, statusBadge, toolIcon } from "../lib/meta.js";
+import { RISK, SYS_KINDS, TOOL_STATUS, USER_KINDS, callSummary, costLabel, effectBadge, errorText, shortUrl, statusBadge, toolIcon } from "../lib/meta.js";
 import { flashCopied, promptDialog, toast } from "../lib/ui.js";
 import { md } from "../md.js";
 
@@ -55,7 +55,7 @@ export function assistantItem(m, results, ctx) {
     w.append(body);
   }
   if (m.meta?.native_web) w.append(h("div", { class: "native-web", html: nativeSources(m.meta.native_web) }));
-  if (m.stop_reason === "error") w.append(callout("danger", "模型调用失败：" + (m.error || "未知错误")));
+  if (m.stop_reason === "error") w.append(callout("danger", "模型调用失败：" + (errorText(m.error) || "未知错误")));
   if (m.stop_reason === "refusal") w.append(callout("warning", "模型基于安全策略拒绝了这个请求"));
   if (m.stop_reason === "aborted") w.append(callout("info", "输出在生成过程中被取消，以上是已生成的部分"));
   const calls = blocks(m, "tool_call");
@@ -67,7 +67,8 @@ export function assistantItem(m, results, ctx) {
   const u = m.usage;
   const bits = [];
   if (m.model) bits.push(`<span>${icon("cpu", "sm")}${esc(m.model)}</span>`);
-  if (u) bits.push(`<span class="tnum" title="输入（含缓存命中）/ 输出 token">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>`);
+  // 有的服务（流式的工具调用轮）不回报用量：全是 0 时不显示，免得读成“这一轮没花 token”
+  if (u && (fmt.tokIn(u) || u.output_tokens)) bits.push(`<span class="tnum" title="输入（含缓存命中）/ 输出 token">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>`);
   if (u?.cache_read_tokens) bits.push(`<span class="tnum">缓存命中 ${fmt.k(u.cache_read_tokens)}</span>`);
   if (m.stop_reason === "max_tokens") bits.push(`<span>${icon("alert", "sm")}达到输出长度上限</span>`);
   if (bits.length || text) {
@@ -87,6 +88,7 @@ export function toolCard(call, result, ctx, { streaming = false } = {}) {
   // 优先用这次调用实际判定的副作用等级（bash 按命令判定），没有时才退回工具的静态等级
   const fx = result?.details?.effect || ctx.toolFx[call.name] || "read";
   const card = h("div", { class: "tool", id: "tc-" + call.id, "data-open": "false" });
+  card.call = { name: call.name, args: call.arguments || {} };   // 结果出来后按参数加按钮（bash 的“粘贴到终端”）
   const bodyId = "tb-" + call.id;
   const head = h("button", { class: "tool-head", type: "button", "aria-expanded": "false", "aria-controls": bodyId });
   head.innerHTML = `<span class="tool-ic">${icon(toolIcon(call.name))}</span><span class="name">${esc(call.name)}</span>
@@ -117,6 +119,7 @@ export function setToolState(card, html, cls = "") {
 
 export function markRunning(card, d) {
   card.classList.add("running");
+  if (d.args) card.call = { name: d.name || card.call?.name, args: d.args };   // 流式卡片建的时候参数还是空的
   const fx = card.querySelector(".badge.fx");
   if (fx && d.effect) fx.outerHTML = effectBadge(d.effect);
   if (d.summary) $(".sum", card).textContent = d.summary;
@@ -168,7 +171,28 @@ export function setToolResult(card, msg, ctx) {
     b.onclick = (e) => { e.stopPropagation(); ctx.openSession(d.child_session_id); };
     box.append(h("div", {}, b));
   }
+  const acts = ideActions(card, msg, d, ctx);
+  if (acts) box.append(acts);
   if (card.classList.contains("error") || st === "unknown") setOpen(card, true);
+}
+
+/** 和工作台联动的按钮：改了文件且有执行前快照的 →“在编辑器中对比”；bash →“粘贴到终端”（确认、单行检查都在 ctx 里做） */
+function ideActions(card, msg, d, ctx) {
+  const btns = [];
+  if (ctx.openDiff && d.diff && d.path && d.snapshot && !msg.is_error) {
+    const b = h("button", { class: "btn sm", type: "button", "data-act": "ide-diff", "data-tip": "在工作台里打开快照对比：左边是 agent 改之前，右边是现在的文件",
+      html: `${icon("history", "sm")}在编辑器中对比` });
+    b.onclick = (e) => { e.stopPropagation(); ctx.openDiff(d.path, { sha: d.snapshot, ts: msg.ts || Date.now() / 1000, message: "agent 修改前" }); };
+    btns.push(b);
+  }
+  const cmd = card.call?.name === "bash" ? card.call.args?.command : null;
+  if (ctx.pasteToTerminal && typeof cmd === "string" && cmd.trim()) {
+    const b = h("button", { class: "btn sm", type: "button", "data-act": "paste-term", "data-tip": "写进当前终端的输入行，不会自动执行",
+      html: `${icon("terminal", "sm")}粘贴到终端` });
+    b.onclick = (e) => { e.stopPropagation(); ctx.pasteToTerminal(cmd); };
+    btns.push(b);
+  }
+  return btns.length ? h("div", { class: "tool-ide-acts" }, ...btns) : null;
 }
 
 // 联网结果里的标题、摘要、网址全是外部数据：一律 esc()，链接只认 http(s)，新窗口打开且不带 Referer
@@ -425,14 +449,18 @@ export function pendingCompaction(d) {
 export function runSummary(r) {
   const u = r.usage || {};
   const secs = Math.max(0, (r.updated_at || 0) - (r.created_at || 0));
-  const reason = r.result?.reason || r.status_reason || "";
+  const reason = errorText(r.result?.reason || r.status_reason || "");
   // 联网工具按次计费，计入费用上限但不在模型 usage 里：有这笔钱时和检查器一样单列
   const webCost = Number(r.result?.tool_cost_usd || 0);
-  const cost = webCost ? `<span title="模型费用 + 联网工具按次计费">${icon("coins", "sm")}${fmt.money(u.cost_usd)} + 联网 ${fmt.money(webCost)}</span>`
-    : `<span title="费用">${icon("coins", "sm")}${fmt.money(u.cost_usd)}</span>`;
+  const mc = costLabel(u.cost_usd);
+  const cost = webCost ? `<span title="模型费用 + 联网工具按次计费">${icon("coins", "sm")}${mc.text} + 联网 ${fmt.money(webCost)}</span>`
+    : `<span title="${esc(mc.title)}">${icon("coins", "sm")}${mc.text}</span>`;
+  // 一个 token 都没回传时（运行刚开始就停了，或者网关只在部分轮次回传），“↑0 ↓0”像是真的没花，显示“—”
+  const tok = fmt.tokTotal(u) ? `<span title="输入（含缓存命中）/ 输出 token，各轮累计">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>`
+    : `<span title="模型服务没有回传 token 用量">${icon("arrowUp", "sm")}— ${icon("arrowDown", "sm")}—</span>`;
   return h("div", { class: "run-summary", html: `${statusBadge(r.status)}<span class="reason">${esc(reason)}</span>
     <span class="stats tnum"><span title="轮次">${icon("repeat", "sm")}${esc(r.result?.turns ?? "—")} 轮</span>
-    <span title="输入（含缓存命中）/ 输出 token，各轮累计">${icon("arrowUp", "sm")}${fmt.k(fmt.tokIn(u))} ${icon("arrowDown", "sm")}${fmt.k(u.output_tokens)}</span>
+    ${tok}
     ${u.cache_read_tokens ? `<span title="缓存命中的输入 token（按缓存价计费）">缓存命中 ${fmt.k(u.cache_read_tokens)}</span>` : ""}
     ${cost}<span title="耗时">${icon("clock", "sm")}${fmt.dur(secs)}</span></span>` });
 }

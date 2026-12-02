@@ -72,7 +72,33 @@ The inspector on the right is the most useful part for learning:
 - **Overview**: the current run's ID, attempt, version, worker and heartbeat; budget bars for this run (turns, tool calls, tokens, cost, plus searches and fetches when the web tools are on), with a session total when the session has several runs; every CAS state transition with its reason and initiator (runs that ended before the page opened are loaded from the trace); an expandable full state machine; the session's earlier runs (resume or retry, deterministic replay, trace JSON download).
 - **Context**: current usage against the two threshold lines (clear old results, compact to a summary); the token split between system, tools and messages; each message the model sees now with its share of tokens; the active compaction summary; the frozen system prompt.
 - **Events**: the raw event stream with `seq`, filterable by type and searchable. "Simulate reconnect" drops the SSE connection on purpose and resumes two seconds later with `Last-Event-ID`. Check that `seq` stays continuous with no repeats.
-- **History**: the append-only session branch tree. "Branch from here" moves `head` to any earlier point, and your next input grows a new branch. Below it is the list of workspace snapshots, any of which you can roll back to (after a confirmation).
+- **History**: the append-only session branch tree. "Branch from here" moves `head` to any earlier point, and your next input grows a new branch. Below it is the list of workspace snapshots, any of which you can roll back to. The confirmation first lists the files that will be overwritten, deleted or restored, and calls out the ones you edited by hand after the snapshot.
+
+### Workbench: projects, files and terminal
+
+**Workbench** in the sidebar (`#/ide`) is a small IDE: a file tree, an editor and an integrated terminal, with the current project's sessions in the right panel. The terminal and recursive file watching need the optional extra: `pipx install 'flywhl-harness[ide]'` (or `uv tool install 'flywhl-harness[ide]'`). Without it everything else works, file changes are polled (directories every 2 s, files every 1 s), and the terminal panel says what to install.
+
+**Projects.** The project switcher (top left) registers other directories. Each project has its own `.flywhl/` (session database, snapshots, trash) and opens on demand; up to 8 are open at once and idle ones close least-recently-used first (active runs pause at a safe point and continue next time). `/`, your home directory, `~/.flywhl` and directories that would share a data directory with another project are refused. New projects start untrusted: settings that need trust (hooks, MCP, relaxed permissions) are ignored until you confirm them on the project card. A project with an active run or an open terminal cannot be removed.
+
+**Files.** The tree follows `.gitignore`; `.git/` and `.flywhl/` are read-only (except `.flywhl/config.toml` and `.flywhl/skills/`). Sensitive files come in two tiers by name: private keys and credentials never open, `.env`-like files show their content only after you confirm. Neither tier appears in search, quick open or zip downloads, and unsaved backups of them are never written to browser storage. Saving checks the ETag: if the file changed on disk after you opened it (say the agent just wrote it), a conflict bar offers a three-way merge, overwriting with your version, or discarding yours. Files over 5 MB are shown read-only in chunks. Deleting moves to the trash (`.flywhl/trash/`, kept 7 days, capped at 2 GB) and `Cmd+Z` with the tree focused undoes it. Manual saves take a snapshot (saves within 30 s share one) and "History" in the editor toolbar compares against any snapshot. Uploads are limited to 8 MB per file.
+
+**Integrated terminal.** `` Ctrl+` `` toggles it and `` Ctrl+Shift+` `` opens a new one; up to 10 terminals, at most two panes per tab. After a page reload the terminals are still there, output is replayed from where you left off, and tabs and splits come back as they were. The terminal is your own login shell, **outside the bash tool's sandbox**, and no agent tool can reach it. Whether it is available depends on how you start the server:
+
+| Started with | Terminal |
+|---|---|
+| `flywhl serve` (loopback + token) | on |
+| `--expose` | off; on with `--terminal`, with a startup warning that anyone holding the token can run commands as you |
+| `--no-token` | off; `--no-token --terminal` refuses to start (exit code 2) |
+| no `[ide]` extra | off, the UI says what to install |
+
+The terminal WebSocket only accepts same-origin pages and allow-listed hosts, and the token only counts in the cookie or the `Authorization` header, never in the query string. A terminal nobody is watching is hung up after 30 idle minutes, and an exited one is kept for 5 minutes. On shutdown each process group gets SIGHUP, then SIGKILL after 3 seconds.
+
+**Working with sessions.** The session panel on the right (`Cmd+L`, or the session button) lists and creates sessions of the current project:
+
+- Typing `@` completes file names from the quick-open index and inserts only the path (`@src/app.py`), never the content; the agent still reads files with its own tools under the usual permissions.
+- Select code in the editor and press `Cmd+L` to insert it into the input as a fenced block with path and line numbers. It is not sent automatically, and sensitive files ask first.
+- When the agent writes or edits a file, the tree and the tab show a diamond marker (editing → just edited). Markers live in the page only and are gone after a reload.
+- An expanded tool card with a diff has "Compare in editor" (opens the pre-run snapshot against the current file), and a bash card has "Paste to terminal": a confirmation shows the command, which is then typed into the input line without pressing Enter. Multi-line commands, control characters (Tab included) and invisible characters are refused, and non-ASCII characters are listed by code point in the confirmation.
 
 ## Connect a real model
 
@@ -226,6 +252,8 @@ The 11 numbered scripts in `examples/` all use scripted or built-in demo models 
 +-- harness.db            # SQLite (WAL): sessions / entries / runs / steps / events / approvals / blobs
 +-- external_notify.db    # the demo "external system": send_notification writes here, deduplicated by idempotency key
 +-- shadow.git/           # shadow git repo: workspace snapshots before writes, separate from your own .git
++-- trash/                # files deleted in the workbench (purged after 7 days or past 2 GB)
+~/.flywhl/projects.json   # projects registered in the workbench
 ```
 
 To start over, delete `.flywhl/`.
@@ -235,6 +263,8 @@ To start over, delete `.flywhl/`.
 **Port in use?** `flywhl serve --port 9000`.
 
 **Need access from the LAN or behind a reverse proxy?** Listening on a non-loopback address requires an explicit `--expose`, and the host name or IP people will use goes in `--allow-host`: `flywhl serve --host 0.0.0.0 --expose --allow-host 192.168.1.20`. A token is mandatory: one is generated automatically, a manual `--token` needs at least 16 characters, and `--no-token` is refused. The Host allowlist stays on when listening on all interfaces. It accepts loopback names and what `--allow-host` lists, never `*`; a specific listen IP joins it automatically. On `0.0.0.0` and `::` the printed `?token=...` link uses a loopback address, so swap in the `--allow-host` address from another machine and open it once. The server also rejects cross-site writes. It can approve actions and switch permission mode, which amounts to running commands on the machine. See [19 Security](/en/governance/security).
+
+**Want the terminal while listening on the network?** Add `--terminal`: `flywhl serve --host 0.0.0.0 --expose --allow-host 192.168.1.20 --terminal`. Think it through first: a leaked token is then a shell on this machine.
 
 **Does the Web UI need the internet?** No. It uses system fonts and built-in icons and requests no external resources.
 

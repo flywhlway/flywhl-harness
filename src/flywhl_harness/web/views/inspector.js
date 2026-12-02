@@ -1,8 +1,8 @@
 // 检查器：观察一次 Run 的内部——概览（状态、预算、状态流转）、上下文、事件流、历史（分支与快照）。
-import { api } from "../lib/api.js";
+import { api, apiUrl } from "../lib/api.js";
 import { $, $$, copyText, debounce, esc, fmt, h, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { RUN_STATUS, TERMINAL, eventGroup, statusBadge } from "../lib/meta.js";
+import { RUN_STATUS, TERMINAL, branchLabel, costLabel, eventGroup, snapLabel, statusBadge } from "../lib/meta.js";
 import { confirmDialog, dialog, toast } from "../lib/ui.js";
 
 const TABS = [
@@ -170,7 +170,7 @@ function renderOverview(p, V, app) {
       ${meter("联网搜索", c.searches, u.max_web_searches ?? rw.max_searches_per_run ?? lim.searches)}
       ${webCap === "fetch" || c.fetches ? meter("网页读取", c.fetches, u.max_web_fetches ?? rw.max_fetches_per_run ?? lim.fetches) : ""}` : "";
   const costText = c.toolCost ? `模型 ${fmt.money(modelCost)} + 联网 ${fmt.money(c.toolCost)}${maxCost ? " / " + fmt.money(maxCost) : ""}`
-    : `${fmt.money(usage.cost_usd)}${maxCost ? " / " + fmt.money(maxCost) : ""}`;
+    : maxCost ? `${fmt.money(usage.cost_usd)} / ${fmt.money(maxCost)}` : costLabel(usage.cost_usd).text;
   // 本会话累计：同一个任务常常跨几次运行（失败后发“继续”、追加要求），每次运行的预算从零算起。
   // 只看最新一次运行，前面花掉的轮次、token、读取次数在概览里就消失了，和时间线对不上
   const live = V.usageFor && V.usage ? { [V.usageFor]: V.usage } : {};
@@ -182,7 +182,7 @@ function renderOverview(p, V, app) {
         <dt>轮次</dt><dd>${fmt.int(total.turns)}</dd>
         <dt>工具调用</dt><dd>${fmt.int(total.tools)}</dd>
         <dt>Token</dt><dd>${tokText(total.usage)}</dd>
-        <dt>费用</dt><dd>${total.toolCost ? `模型 ${fmt.money(total.usage.cost_usd)} + 联网 ${fmt.money(total.toolCost)}` : fmt.money(total.usage.cost_usd)}</dd>
+        <dt>费用</dt><dd title="${esc(costLabel(total.usage.cost_usd).title)}">${total.toolCost ? `模型 ${costLabel(total.usage.cost_usd).text} + 联网 ${fmt.money(total.toolCost)}` : costLabel(total.usage.cost_usd).text}</dd>
         ${total.web || webOn ? `<dt>联网搜索</dt><dd>${fmt.int(total.searches)} 次</dd><dt>网页读取</dt><dd>${fmt.int(total.fetches)} 次</dd>` : ""}
       </dl>
       <p class="muted" style="font-size:var(--fs-xs);margin:8px 0 0">预算上限按每次运行计算：新任务（包括失败后发送的“继续”）重新计数，“重试”接着原来的计数。</p>
@@ -223,7 +223,7 @@ function renderOverview(p, V, app) {
           ${x.status === "failed" ? `<button class="btn sm" type="button" data-resume="${esc(x.id)}">${icon("retry", "sm")}重试</button>` : ""}
           ${["paused", "interrupted"].includes(x.status) ? `<button class="btn sm" type="button" data-resume="${esc(x.id)}">${icon("play", "sm")}继续运行</button>` : ""}
           ${TERMINAL.has(x.status) ? `<button class="btn sm" type="button" data-replay="${esc(x.id)}" data-tip="用录制的模型输出重放，不调用模型、不执行任何副作用">${icon("rewind", "sm")}确定性回放</button>` : ""}
-          <a class="btn sm ghost" href="/api/runs/${encodeURIComponent(x.id)}/trajectory" target="_blank" rel="noopener">${icon("external", "sm")}轨迹 JSON</a>
+          <a class="btn sm ghost" href="${esc(apiUrl(`/api/runs/${encodeURIComponent(x.id)}/trajectory`))}" target="_blank" rel="noopener">${icon("external", "sm")}轨迹 JSON</a>
         </span></li>`).join("") || `<li class="muted" style="font-size:var(--fs-sm);padding:8px 10px">还没有运行</li>`}</ul>
     </div>`;
 
@@ -464,12 +464,12 @@ async function renderHistory(p, V, app) {
       <div class="toolbar"><button class="btn sm" type="button" id="branch-root">${icon("branch", "sm")}从开头新建分支</button></div>
       <ul class="tree">${tree.map((n) => `<li class="${n.on_path ? "on" : ""} ${n.head ? "head" : ""}" style="padding-left:${Math.min(depth(n), 8) * 4 + 6}px">
         <span aria-hidden="true">${n.head ? icon("commit", "sm") : forks.has(n.parent_id) ? icon("branch", "sm") : ""}</span>
-        <span class="lb" title="${esc(n.label)}">${n.head ? '<span class="sr-only">当前位置：</span>' : ""}${esc(n.label || n.kind)}</span>
-        <button class="btn ghost sm" type="button" data-branch="${esc(n.id)}" aria-label="从这里创建分支">从此分支</button></li>`).join("") || `<li>暂无条目</li>`}</ul>
+        <span class="lb" title="${esc(n.label)}">${n.head ? '<span class="sr-only">当前位置：</span>' : ""}${esc(branchLabel(n))}</span>
+        <button class="btn ghost sm" type="button" data-branch="${esc(n.id)}" aria-label="从这里创建分支">从此分支</button></li>`).join("") || `<li class="empty">暂无条目</li>`}</ul>
     </div>
     <div class="panel-section">
       <div class="panel-title">工作区快照<span class="aside">写操作前自动创建</span></div>
-      <ul class="list">${snaps.map((s) => `<li class="list-row"><span class="badge mono square">${esc(s.sha.slice(0, 8))}</span><span class="p" title="${esc(s.message)}">${esc(s.message)}</span><span class="muted" style="font-size:11px">${esc(fmt.ago(s.ts))}</span>
+      <ul class="list">${snaps.map((s) => `<li class="list-row"><span class="badge mono square">${esc(s.sha.slice(0, 8))}</span><span class="p" title="${esc(s.message)}">${esc(snapLabel(s.message))}</span><span class="muted" style="font-size:11px">${esc(fmt.ago(s.ts))}</span>
         <span class="row-actions"><button class="btn sm" type="button" data-rollback="${esc(s.sha)}">${icon("undo", "sm")}回滚到此</button></span></li>`).join("") || `<li class="muted" style="font-size:var(--fs-sm);padding:8px 10px">暂无快照（只有写操作才会创建）</li>`}</ul>
     </div>`;
   const branch = async (entryId) => {
@@ -483,9 +483,13 @@ async function renderHistory(p, V, app) {
   $("#branch-root", p).onclick = () => branch(null);
   $$("[data-branch]", p).forEach((b) => (b.onclick = () => branch(b.dataset.branch)));
   $$("[data-rollback]", p).forEach((b) => (b.onclick = async () => {
+    const sha = b.dataset.rollback;
+    b.disabled = true;
+    const plan = await api.get(`/api/sessions/${V.sid}/rollback-preview?sha=${encodeURIComponent(sha)}`).catch(() => null);
+    b.disabled = false;
     const ok = await confirmDialog({
-      title: "回滚工作区？", desc: `工作区文件将恢复到快照 ${b.dataset.rollback.slice(0, 8)} 时的状态，快照之后新增的文件会被删除。会话历史不受影响。`,
-      confirmText: "回滚", danger: true,
+      title: "回滚工作区？", desc: `工作区文件将恢复到快照 ${sha.slice(0, 8)} 时的状态，快照之后新增的文件会被删除。会话历史不受影响。`,
+      body: rollbackPlan(plan), confirmText: "回滚", danger: true, wide: !!plan?.enabled,
     });
     if (!ok) return;
     try {
@@ -494,6 +498,37 @@ async function renderHistory(p, V, app) {
       renderHistory(p, V, app);
     } catch (e) { toast(e.message, { tone: "danger", title: "回滚失败" }); }
   }));
+}
+
+/**
+ * 回滚确认框里的改动清单（rollback-preview 的结果）：会被覆盖、删除、恢复的文件各列一段，
+ * 快照之后人工改过的文件单独提醒：回滚会把这些手动修改一起抹掉。取不到预览时只留确认框的说明文字。
+ */
+function rollbackPlan(plan) {
+  if (!plan?.enabled) return null;
+  const box = h("div", { class: "rollback-plan" });
+  if (plan.human?.length) {
+    const c = h("div", { class: "callout warning" });
+    c.innerHTML = `<span class="ic">${icon("alert", "sm")}</span><div class="callout-text">快照之后你手动改过 ${plan.human.length} 个文件，回滚会把这些修改一起抹掉：
+      <span class="mono">${plan.human.slice(0, 5).map(esc).join("、")}${plan.human.length > 5 ? " 等" : ""}</span></div>`;
+    box.append(c);
+  }
+  const LIMIT = 50;
+  const groups = [["overwritten", "恢复成快照里的内容"], ["deleted", "快照之后新增，会被删除"], ["restored", "快照之后删掉的，会恢复"]];
+  let total = 0;
+  for (const [key, label] of groups) {
+    const list = plan[key] || [];
+    total += list.length;
+    if (!list.length) continue;
+    const sec = h("details", { class: "rollback-group" });
+    sec.open = list.length <= 12;
+    sec.innerHTML = `<summary>${esc(label)}<span class="badge outline">${list.length}</span></summary>
+      <ul class="mono">${list.slice(0, LIMIT).map((x) => `<li>${esc(x.path)}${x.human ? ` <span class="badge warning">手动改过</span>` : ""}</li>`).join("")}
+      ${list.length > LIMIT ? `<li class="muted">还有 ${list.length - LIMIT} 个没列出</li>` : ""}</ul>`;
+    box.append(sec);
+  }
+  if (!total) box.append(h("p", { class: "muted" }, "工作区和这个快照一致：回滚不会改动任何文件。"));
+  return box;
 }
 
 // ====================================================================== 小部件

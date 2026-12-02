@@ -34,6 +34,7 @@ dependencies = [
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=1.0"]   # Anthropic provider 使用官方 SDK
+ide = ["watchfiles>=1.0", "websockets>=14.0"]   # 控制台工作台：递归监听文件变更（没装时退回轮询）、集成终端的 WebSocket
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "coverage>=7.10"]
 
 [project.urls]
@@ -77,9 +78,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # 真实模型测试默认不跑（要花钱、要密钥、结果有随机性）：pytest -m live tests/live 显式运行
-addopts = "-m 'not live'"
+# 浏览器端到端测试默认也不跑（要 Playwright 和浏览器，只在一次性容器里跑）：见 tests/e2e/README.md
+addopts = "-m 'not live and not e2e'"
 markers = [
     "live: 调用真实模型的端到端测试（需要密钥，见 tests/live/README.md）",
+    "e2e: 工作台的浏览器端到端测试（Playwright，在一次性容器里运行，见 tests/e2e/README.md）",
     "os_sandbox: 测试 bash 工具的系统沙箱档位；系统沙箱不能嵌套，scripts/safe_pytest.py 在外层沙箱之外单独运行它们",
 ]
 

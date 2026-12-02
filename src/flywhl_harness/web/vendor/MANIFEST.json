@@ -1,0 +1,133 @@
+{
+  "generator": "scripts/vendor/build.mjs",
+  "esbuild": "0.28.2",
+  "total_bytes": 1304001,
+  "packages": {
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.1",
+    "@codemirror/lang-css": "6.3.1",
+    "@codemirror/lang-html": "6.4.12",
+    "@codemirror/lang-javascript": "6.2.5",
+    "@codemirror/lang-json": "6.0.2",
+    "@codemirror/lang-markdown": "6.5.2",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/lang-sql": "6.10.0",
+    "@codemirror/lang-yaml": "6.1.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/legacy-modes": "6.5.5",
+    "@codemirror/merge": "6.12.3",
+    "@codemirror/search": "6.7.2",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/streamparser": "6.0.0",
+    "@codemirror/view": "6.43.15",
+    "@lezer/common": "1.5.5",
+    "@lezer/css": "1.3.9",
+    "@lezer/highlight": "1.2.5",
+    "@lezer/html": "1.3.13",
+    "@lezer/javascript": "1.5.6",
+    "@lezer/json": "1.0.3",
+    "@lezer/lr": "1.4.12",
+    "@lezer/markdown": "1.8.1",
+    "@lezer/python": "1.1.19",
+    "@lezer/yaml": "1.0.4",
+    "@marijn/find-cluster-break": "1.0.4",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-search": "0.16.0",
+    "@xterm/addon-web-links": "0.12.0",
+    "@xterm/addon-webgl": "0.19.0",
+    "@xterm/xterm": "6.0.0",
+    "crelt": "1.0.7",
+    "style-mod": "4.1.4",
+    "w3c-keyname": "2.2.8"
+  },
+  "files": {
+    "LICENSES.txt": {
+      "sha256": "9e447864836ce8825aa50450842822cb5f310b36d053d4b86602e91362688990",
+      "bytes": 42539
+    },
+    "chunks/addon-webgl-HEVIPMCK.js": {
+      "sha256": "3d1b74abb400434dd552577a55314e910125aa464e86f8d66f54a430772d69b0",
+      "bytes": 125449
+    },
+    "chunks/chunk-4763I7DP.js": {
+      "sha256": "6750b0e4578e5970b17efeae21a21c33a52ab01e48d67f07392943d3d5f1d33f",
+      "bytes": 86853
+    },
+    "chunks/chunk-5UN7ED42.js": {
+      "sha256": "5192de0e7defeef4672f400b99c12447b812f8bec892befb629fe33f4dfbf26e",
+      "bytes": 36499
+    },
+    "chunks/chunk-IA5GYOUY.js": {
+      "sha256": "aa467fae5dc246dccae8ff71fea2f76275769bc49454cb5d5bd56644c8d4fb93",
+      "bytes": 314521
+    },
+    "chunks/chunk-ITVCAALU.js": {
+      "sha256": "b01ae424e25820ba627a74958b04db1a30421ac2b13200ab5642beea6f0a1aa4",
+      "bytes": 27001
+    },
+    "chunks/chunk-S65J3GC7.js": {
+      "sha256": "a6b30a2284674d2105d1d97279ab2118de2e77f63068b69b420ccd11d1a2aae7",
+      "bytes": 28199
+    },
+    "chunks/chunk-YYPSXXO3.js": {
+      "sha256": "ab9e4a779ad667ee4e24d81d91ae043d9a220156b961e2fbf71f53aebdc0d662",
+      "bytes": 28595
+    },
+    "chunks/dist-2SUSMDDQ.js": {
+      "sha256": "31649395741ac6b43cfca7a467d3f434b1a01dd7a88da092da74c7dcae981be5",
+      "bytes": 12718
+    },
+    "chunks/dist-3RJ2THPN.js": {
+      "sha256": "f6789765ad61bdd3c54345554040d11e357515f66c60604f3c2df71b061debb9",
+      "bytes": 391
+    },
+    "chunks/dist-6GDQ6N6J.js": {
+      "sha256": "11a8cc4f5d55b3c13ea8ca06194feb23429f60716af1751fd96cc95c5d3b3737",
+      "bytes": 2432
+    },
+    "chunks/dist-IFALAZVU.js": {
+      "sha256": "d58ff5b96a53c6bf498cd0ea4aec41b61b0363f635d7dd7751745e53c65e2552",
+      "bytes": 32333
+    },
+    "chunks/dist-J6EKI65J.js": {
+      "sha256": "f19ef976c37cfa2fefd9b37b84a37f44a051d2c9a051e15844474214b928f7a1",
+      "bytes": 295
+    },
+    "chunks/dist-KPCZFVQV.js": {
+      "sha256": "eb4fe3d467ded1a8055b7fb701584fa3a00924ba7a22507b3b10f80d7075fc4d",
+      "bytes": 188
+    },
+    "chunks/dist-NJVSBREZ.js": {
+      "sha256": "328e6222ef0c34148d84ea5aa716e95a3d4727df21c29626e6f1300360b04285",
+      "bytes": 45071
+    },
+    "chunks/dist-OO2OSZ4M.js": {
+      "sha256": "3e13c76dccb6392dfa24b7a69d0fa1fc2704c4aa0675584978a3a3d8c16ba69c",
+      "bytes": 45136
+    },
+    "chunks/dockerfile-X7SOZCHC.js": {
+      "sha256": "d413049328fa0451e388cc512401181e33043f6a4ebc2f4d47c160d7f3cd3eaa",
+      "bytes": 4173
+    },
+    "chunks/shell-HUFRKFSJ.js": {
+      "sha256": "be07e9940077eb67689c5a287e91a34879711f8836b538027a05da5cd28d91a6",
+      "bytes": 2569
+    },
+    "chunks/toml-BHMHTIM2.js": {
+      "sha256": "72fc16a5b8910272458e0421cc458c272f12690cade22be62a584ed547e7e5cc",
+      "bytes": 1136
+    },
+    "cm.js": {
+      "sha256": "66e7166b3732466bd3e342b28e43ec48884adb400e2e0d0bd827a585ee89f295",
+      "bytes": 74967
+    },
+    "xterm.css": {
+      "sha256": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6",
+      "bytes": 7112
+    },
+    "xterm.js": {
+      "sha256": "c3b68c9790132428c9da38bc7a460206c636f7c7f80cff057732849ffd0f1eff",
+      "bytes": 385824
+    }
+  }
+}

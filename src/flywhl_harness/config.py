@@ -306,23 +306,30 @@ class HarnessConfig:
     # ------------------------------------------------------------------ 加载
     @classmethod
     def load(cls, path: str | Path | None = None, *, trust: Callable[[TrustRequest], bool] | None = None,
-             **overrides: Any) -> "HarnessConfig":
+             project_root: str | Path | None = None, **overrides: Any) -> "HarnessConfig":
         """加载顺序（后者覆盖前者）：默认值 → 用户配置 → 项目配置 → 环境变量 → 显式参数。
 
         - 用户配置 ``~/.flywhl/config.toml``（目录见 ``flywhl_home()``）与 ``path`` 显式指定的文件视为可信；
         - 不给 ``path`` 时从启动目录找 ``flywhl.toml`` / ``.flywhl/config.toml``。其中的高危设置只在这份文件的
           当前内容被信任过之后生效；未信任时交给 ``trust`` 回调决定（返回 True 即记入 ``trusted.json``），
           没有回调则忽略这些设置并发出 ``UntrustedConfigWarning``；
+        - ``project_root`` 改为在这个目录下找项目配置，过滤规则与上一条完全相同（找到的文件不当作 ``path``：
+          显式路径算可信，会跳过过滤），工作区也定为这个目录（显式给了 ``workspace`` 的除外）。不能与 ``path`` 同时给；
         - 两层文件里的 ``hooks`` 与 ``permissions.rules`` 是追加而不是替换：项目配置删不掉用户配置里的守卫 hook 与 deny 规则；
         - 显式参数只给了 ``provider``（不是 auto）时，前几层的模型若自带别家供应商（``deepseek:…``、只写供应商名、
           演示模型名）就丢掉，改用该供应商的默认模型；不带供应商的模型名照常保留。
         """
+        if path and project_root is not None:
+            raise ValueError("path 与 project_root 只能给一个：path 指定的文件按可信加载，project_root 下找到的要过滤")
         cfg = cls()
         user_file = (flywhl_home() / "config.toml").resolve()
         if user_file.is_file():
             _merge(cfg, tomllib.loads(user_file.read_text(encoding="utf-8")), layer=True)
         explicit = {k: v for k, v in overrides.items() if v is not None}
-        project = Path(path) if path else next((p for p in map(Path, PROJECT_CONFIG_FILES) if p.is_file()), None)
+        base = Path(project_root).expanduser().resolve() if project_root is not None else Path()
+        if project_root is not None:
+            explicit.setdefault("workspace", str(base))   # 项目的工作区就是项目根：环境变量 FLYWHL_WORKSPACE 也不能把它改走
+        project = Path(path) if path else next((p for p in (base / f for f in PROJECT_CONFIG_FILES) if p.is_file()), None)
         if project is not None and project.is_file() and project.resolve() != user_file:
             raw = project.read_bytes()      # 只读一次：哈希与解析的必须是同一份内容
             data = tomllib.loads(raw.decode("utf-8"))

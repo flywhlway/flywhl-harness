@@ -1190,6 +1190,9 @@ async def test_fast_repeated_approvals_raise_a_notice(ws):
     assert st["repeated"] == [{"key": "allow:write(a.txt)", "count": 3}]
     # 运行结束后时间线按历史重绘：疲劳提示随会话详情补回，排队这类过程性提示不留
     assert [n["text"] for n in kept[res.run_id]] == notes
+    # 带着事件时间：重绘时按时间插回原位，而不是堆在运行末尾
+    ts = {e.data["text"]: e.ts for e in res.events if e.type == E.NOTICE}
+    assert [n["ts"] for n in kept[res.run_id]] == [ts[t] for t in notes]
 
 
 async def test_trajectory_of_an_unknown_run_is_404(ws):

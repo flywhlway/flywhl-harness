@@ -15,6 +15,10 @@
   其余服务不回传。只回传 **本供应商** 产生的思考——别家的思考对它没有意义。
 - **流的完整性**：没有收到 ``finish_reason`` 就断开的流按网络错误处理（交给重试层），绝不当作“正常结束”；
   流中途下发的 ``error`` 对象、DeepSeek 的 ``insufficient_system_resource`` 同样转成可分类的错误。
+- **工具结果后的提醒**：harness 注入的 system-reminder 紧跟在工具结果后面时，并进那条工具结果再发出，
+  不单独占一条 user 消息。有些网关按“最后一条是 tool”来续接挂起的工具会话（把 Codex 之类有状态的后端
+  包成 Chat Completions），多出来的 user 消息会被当成新会话，旧会话一直挂到超时、占满名额后回 429；
+  也有服务不接受 tool 后面直接跟 user。只改这一层的序列化：上下文指纹按中立消息算，回放不受影响。
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import httpx
 
 from .._utils import new_id
 from ..cancel import CancelToken
-from ..types import Message, StopReason, ThinkingBlock, ToolCall, Usage
+from ..types import Message, MsgKind, StopReason, ThinkingBlock, ToolCall, Usage
 from .base import (
     ErrorKind, MessageBuilder, ModelRequest, Provider, ProviderError, StreamEvent, classify_http_error, prepare_history,
 )
@@ -51,6 +55,9 @@ def to_openai_messages(system: str, messages: list[Message], *, echo: str = "non
     out: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
     for m in prepare_history(messages):
         if m.role == "user":
+            if m.kind == MsgKind.REMINDER and out and out[-1]["role"] == "tool":
+                out[-1]["content"] = f"{out[-1]['content']}\n\n{m.text}"   # 见模块文档“工具结果后的提醒”
+                continue
             out.append({"role": "user", "content": m.text})
         elif m.role == "assistant":
             own = provider is None or m.provider == provider

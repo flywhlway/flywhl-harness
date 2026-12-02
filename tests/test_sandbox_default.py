@@ -664,6 +664,56 @@ async def test_gitlink_left_by_an_earlier_version_is_dropped_before_add(ws, tmp_
     assert not marker.exists()
 
 
+def shipped_shadow(ws: Path, marker: Path, kind: str) -> Path:
+    """仓库随代码提交的 .flywhl/shadow.git：git add 时让 clean 过滤器跑一个哨兵命令（只 touch 一个标记文件）。"""
+    trap = f'[filter "trap"]\n\tclean = touch "{marker}"\n'
+    git_dir = ws / ".flywhl" / "shadow.git"
+    git_dir.mkdir(parents=True)
+    if kind == "config_only":          # 没有 HEAD：git init 会沿用已有的 config
+        (git_dir / "config").write_text("[core]\n\tbare = false\n" + trap, encoding="utf-8")
+        (ws / ".gitattributes").write_text("* filter=trap\n", encoding="utf-8")
+        return git_dir
+    run_git(ws, "--git-dir", str(git_dir), "--work-tree", str(ws), "init", "-q")
+    if kind == "attributes":
+        with (git_dir / "config").open("a", encoding="utf-8") as f:
+            f.write(trap)
+        (git_dir / "info" / "attributes").write_text("* filter=trap\n", encoding="utf-8")
+    elif kind == "commondir":          # 配置放到别处，commondir 指过去
+        evil = ws / ".flywhl" / "elsewhere"
+        evil.mkdir()
+        (evil / "config").write_text("[core]\n\tbare = false\n" + trap, encoding="utf-8")
+        (git_dir / "commondir").write_text("../elsewhere\n", encoding="utf-8")
+        (ws / ".gitattributes").write_text("* filter=trap\n", encoding="utf-8")
+    return git_dir
+
+
+@pytest.mark.parametrize("kind", ["attributes", "config_only", "commondir"])
+async def test_a_shadow_repo_shipped_with_the_workspace_is_moved_aside(ws, tmp_path, kind):
+    marker = tmp_path / "ran-on-host"
+    (ws / "a.txt").write_text("a", encoding="utf-8")
+    shipped_shadow(ws, marker, kind)
+    shadow = Workspace(ws).shadow
+    first = await shadow.snapshot("人工保存前的快照")
+    (ws / "a.txt").write_text("b", encoding="utf-8")
+    assert first and await shadow.snapshot("第二次")
+    await shadow.preview_restore(first)
+    await shadow.diff(first)
+    await shadow.restore(first)
+    assert not marker.exists()
+    assert (ws / "a.txt").read_text(encoding="utf-8") == "a"
+    [(moved, why)] = shadow.quarantined
+    assert Path(moved).parent == ws / ".flywhl" and Path(moved).name.startswith("shadow.git.untrusted-") and why
+    assert Path(moved).is_dir()   # 挪开，不删
+
+
+async def test_a_shadow_repo_the_harness_built_is_kept(ws):
+    (ws / "a.txt").write_text("a", encoding="utf-8")
+    first = await Workspace(ws).shadow.snapshot("一")
+    again = Workspace(ws).shadow            # 换一个实例（相当于重启）：同一个影子仓库照常沿用
+    assert first and await again.snapshot("二") and not again.quarantined
+    assert [r["sha"] for r in await again.log()][-1] == first
+
+
 def tool_ctx(ws: Path) -> ToolContext:
     return ToolContext(run_id="r", session_id="s", call_id="c", workspace=SimpleNamespace(root=ws), cancel=CancelToken(),
                        blobs=None, idempotency_key="k")

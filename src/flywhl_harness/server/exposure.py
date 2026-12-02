@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import ipaddress
+import os
+from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from ..config import HookConfig
@@ -36,10 +38,14 @@ def is_wildcard(host: str) -> bool:
         return False
 
 
-def serve_refusal(host: str, *, expose: bool, no_token: bool, token: str | None, allow_hosts: Iterable[str]) -> str | None:
+def serve_refusal(host: str, *, expose: bool, no_token: bool, token: str | None, allow_hosts: Iterable[str],
+                  terminal: bool = False) -> str | None:
     """只看命令行参数就能判定的拒绝理由，``None`` 表示可以继续。``token`` 是 ``--token`` 的原值，没写时是 ``None``。"""
     if "*" in allow_hosts:
         return "--allow-host 不接受 *：Host 白名单挡的是 DNS 重绑定，不能关闭。请写出访问用的主机名或 IP，可重复"
+    if no_token and terminal:
+        return ("--no-token 不能和 --terminal 一起用：终端就是一个宿主 shell，没有令牌时本机任何连得上端口的进程都能打开它。\n"
+                "要用终端就去掉 --no-token")
     if host in LOOPBACK_HOSTS:
         return None
     if no_token:
@@ -51,6 +57,40 @@ def serve_refusal(host: str, *, expose: bool, no_token: bool, token: str | None,
         return (f"--token 用于非回环地址时至少要 {MIN_TOKEN_LENGTH} 个字符，当前 {len(token)} 个。"
                 "不写 --token 就用 ~/.flywhl/server_token 里生成的令牌")
     return None
+
+
+@dataclass(frozen=True)
+class TerminalPolicy:
+    """集成终端开不开。``reason`` 是关着时给界面看的原因，``warning`` 是开着但要提醒的话（启动时打印）。"""
+    enabled: bool
+    reason: str = ""
+    warning: str = ""
+
+
+def terminal_policy(*, expose: bool, no_token: bool, terminal: bool, available: bool) -> TerminalPolicy:
+    """集成终端的开关矩阵。``available``：平台支持伪终端，并且装了 WebSocket 依赖（``[ide]`` extra）。
+
+    - 默认（回环地址 + 令牌）：开；
+    - ``--expose``：关，加 ``--terminal`` 才开，并打印提醒；
+    - ``--no-token``：关（和 ``--terminal`` 一起用时 ``serve_refusal`` 已经拒绝启动）；
+    - 缺依赖：关，提示安装命令。"""
+    if no_token:
+        return TerminalPolicy(False, "没有访问令牌（--no-token）时不提供终端")
+    if not available:
+        return TerminalPolicy(False, "终端需要 WebSocket 依赖：pip install 'flywhl-harness[ide]'"
+                              if os.name == "posix" else "当前平台不支持集成终端")
+    if expose and not terminal:
+        return TerminalPolicy(False, "对外监听（--expose）时默认不提供终端，启动时加 --terminal 打开")
+    if expose:
+        return TerminalPolicy(True, warning="终端已对网络开放：拿到访问令牌的人都能在这台机器上以你的身份执行任意命令")
+    return TerminalPolicy(True)
+
+
+def terminal_available() -> bool:
+    """平台有伪终端、uvicorn 有可用的 WebSocket 实现。"""
+    import importlib.util
+
+    return os.name == "posix" and any(importlib.util.find_spec(m) is not None for m in ("websockets", "wsproto"))
 
 
 def console_hosts(host: str, allow_hosts: Iterable[str]) -> list[str]:
@@ -102,5 +142,5 @@ def no_token_refusal(port: int, reachers: Iterable[str]) -> str:
             "修法：去掉 --no-token，或者收紧上面列出的沙箱设置，让命令连不到这个端口")
 
 
-__all__ = ["MIN_TOKEN_LENGTH", "console_hosts", "console_reachers", "console_url", "is_wildcard", "no_token_refusal",
-           "rules_reach_loopback", "serve_refusal"]
+__all__ = ["MIN_TOKEN_LENGTH", "TerminalPolicy", "console_hosts", "console_reachers", "console_url", "is_wildcard",
+           "no_token_refusal", "rules_reach_loopback", "serve_refusal", "terminal_available", "terminal_policy"]

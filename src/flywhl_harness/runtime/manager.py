@@ -342,9 +342,27 @@ class Harness:
         return self.config.trust_workspace or is_workspace_trusted(workspace)
 
     def workspace(self, session: SessionRecord) -> Workspace:
-        if session.workspace not in self._workspaces:
-            self._workspaces[session.workspace] = Workspace(session.workspace, self.data_dir, snapshots=self.config.snapshots)
-        return self._workspaces[session.workspace]
+        return self.workspace_at(session.workspace)
+
+    def foreign_workspace(self, session: SessionRecord) -> str | None:
+        """会话记录的工作区不在本项目里时返回原因（给控制台的快照、回滚接口用）。
+
+        会话库放在工作区里（默认的 ``.flywhl/harness.db``）时，它可能是随仓库一起提交进来的，里面的会话可以写任意路径，
+        回滚就会在那里覆盖、删除文件。这种情况只认工作区根和它下面的目录；会话库在工作区之外（共用数据目录）时不限制。"""
+        root, data = self.workspace_root, self.data_dir.resolve()
+        if data != root and root not in data.parents:
+            return None
+        ws = Path(session.workspace).expanduser().resolve()
+        if ws == root or root in ws.parents:
+            return None
+        return f"这个会话记录的工作区 {ws} 不在本项目里（会话库可能是随仓库带进来的），不对它做快照操作"
+
+    def workspace_at(self, path: str | Path) -> Workspace:
+        """按路径取缓存里的 Workspace。控制台的文件服务也走这里：和 agent 用同一个实例，才共用影子仓库的锁，快照不会互相踩。"""
+        key = str(Path(path).expanduser().resolve())
+        if key not in self._workspaces:
+            self._workspaces[key] = Workspace(key, self.data_dir, snapshots=self.config.snapshots)
+        return self._workspaces[key]
 
     def log(self, session_id: str) -> SessionLog:
         return SessionLog(self.store, session_id)

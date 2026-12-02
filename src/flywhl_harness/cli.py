@@ -38,8 +38,9 @@ from .config import (HarnessConfig, TrustRequest, flywhl_home, is_workspace_trus
 from .events import E, Event
 from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
-from .policy.permissions import auto_approve_rule, outside_rule
+from .policy.permissions import outside_rule
 from .runtime.manager import Harness
+from .runtime.projects import HarnessPool, ServeOverrides
 from .tools.confine import OFF_HINT, Confinement
 from .tools.mcp import MCPError
 
@@ -208,32 +209,17 @@ def confirm_workspace(args: argparse.Namespace, cfg: HarnessConfig) -> None:
         pass
 
 
-def _config(args: argparse.Namespace) -> HarnessConfig:
-    cfg = HarnessConfig.load(getattr(args, "config", None), trust=confirm_trust(args),
-                             workspace=getattr(args, "workspace", None),
-                             provider=getattr(args, "provider", None), model=getattr(args, "model", None))
-    if getattr(args, "mode", None):
-        cfg.permissions.mode = args.mode
-    if getattr(args, "yes", False):
-        cfg.permissions.on_ask = "allow"
-    if getattr(args, "sandbox", None):
-        cfg.permissions.sandbox = args.sandbox
-    if getattr(args, "net_allow", None):   # 给了白名单主机就是要白名单：没写 --network 时按 allowlist
-        cfg.permissions.network_allow = [*cfg.permissions.network_allow, *args.net_allow]
-        cfg.permissions.sandbox_network = "allowlist"
-    if getattr(args, "network", None):
-        cfg.permissions.sandbox_network = args.network
-    if getattr(args, "approve", None):
-        if cfg.permissions.on_ask == "allow":
-            raise SystemExit("--approve 不能和 --yes（或配置里的 on_ask = \"allow\"）一起用：后者已经放行所有需要审批的操作")
-        for r in args.approve:
-            try:
-                auto_approve_rule(r)
-            except ValueError as e:
-                raise SystemExit(f"--approve：{e}") from None
-        cfg.permissions.auto_approve = [*cfg.permissions.auto_approve, *args.approve]
-        cfg.permissions.on_ask = "deny"     # 给了自动批准规则就是无人值守：其余需要审批的一律拒绝
-    return cfg
+def _config(args: argparse.Namespace, *, declined: list[TrustRequest] | None = None) -> HarnessConfig:
+    """``declined`` 收集没被信任的项目配置请求（serve 把它交给控制台，在页面上确认）。"""
+    ov = ServeOverrides.from_args(args)
+    ask = confirm_trust(args)
+    trust = ask if declined is None else (lambda req: ask(req) or declined.append(req) or False)
+    cfg = HarnessConfig.load(getattr(args, "config", None), trust=trust,
+                             workspace=getattr(args, "workspace", None), **ov.load_kwargs())
+    try:
+        return ov.apply(cfg)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
 
 
 def _print_sandbox(h: Harness) -> None:
@@ -359,14 +345,17 @@ async def cmd_serve(args: argparse.Namespace) -> int:
 
     from .server.app import create_app
     from .server.exposure import (console_hosts, console_reachers, console_url, is_wildcard, no_token_refusal,
-                                  serve_refusal)
+                                  serve_refusal, terminal_available, terminal_policy)
 
     allow = args.allow_host or []
-    refusal = serve_refusal(args.host, expose=args.expose, no_token=args.no_token, token=args.token, allow_hosts=allow)
+    want_terminal = getattr(args, "terminal", False)   # 直接构造 Namespace 的调用方可能没有这一项
+    refusal = serve_refusal(args.host, expose=args.expose, no_token=args.no_token, token=args.token, allow_hosts=allow,
+                            terminal=want_terminal)
     if refusal:   # 先于加载配置：参数不对时不要弹信任确认，也不要建数据库
         print(_c("red", refusal), file=sys.stderr)
         return 2
-    cfg = _config(args)
+    declined: list[TrustRequest] = []   # 没信任的项目配置：控制台的项目信息里给出，可以在页面上确认
+    cfg = _config(args, declined=declined)
     confirm_workspace(args, cfg)
     h = Harness(cfg)
     reachers = console_reachers(h.confinement, args.port, cfg.hooks, cfg.mcp_servers) if args.no_token else []
@@ -374,16 +363,64 @@ async def cmd_serve(args: argparse.Namespace) -> int:
         print(_c("red", no_token_refusal(args.port, reachers)), file=sys.stderr)
         return 2
     token = None if args.no_token else (args.token or server_token())
-    app = create_app(h, token=token, allowed_hosts=console_hosts(args.host, allow))
+    # 之后在控制台里打开的项目同样套用这次的命令行覆盖项（--mode、--sandbox、--network、--yes、--approve……）
+    pool = HarnessPool(h, overrides=ServeOverrides.from_args(args),
+                       default_config_trust=declined[0] if declined else None)
+    term = terminal_policy(expose=args.expose, no_token=args.no_token, terminal=want_terminal,
+                           available=terminal_available())
+    terminals = None
+    if term.enabled:
+        from .runtime.terminal import TerminalManager
+
+        terminals = TerminalManager()
+    app = create_app(h, token=token, allowed_hosts=console_hosts(args.host, allow), pool=pool,
+                     terminals=terminals, terminal_off=term.reason)
     url = console_url(args.host, args.port, token)
     print(_c("bold", f"flywhl-harness {__version__}") + f"  {url}  "
           + _c("dim", f"({h.provider.name}/{h.model}，工作区 {h.workspace_root})"))
     _print_sandbox(h)
     if is_wildcard(args.host) and not allow:
         print(_c("yellow", "从别的机器访问要加 --allow-host <主机名或IP>"))
-    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
+    if term.warning:
+        print(_c("yellow", term.warning))
+    elif want_terminal and not term.enabled:
+        print(_c("yellow", f"集成终端没有打开：{term.reason}"))
+    server = console_server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning", **_ws_options()))
     await server.serve()
     return 0
+
+
+def console_server(config: Any) -> Any:
+    """控制台用的 uvicorn 服务：关停一开始先让应用的推送流收尾。
+
+    SSE 推送不会自己结束，而 uvicorn 的优雅关停要等所有连接断开（Python 3.12 起连强制退出也在 ``wait_closed`` 里等），
+    页面开着时 Ctrl+C 就退不出来，lifespan 里的收尾（运行在安全点暂停、终端挂断）也不会执行。
+    10 秒的优雅关停超时兜底：还有别的长请求时取消掉，照样执行收尾。"""
+    import uvicorn
+
+    class ConsoleServer(uvicorn.Server):
+        async def shutdown(self, sockets: Any = None) -> None:
+            begin = getattr(self.config.app, "state", None) and getattr(self.config.app.state, "begin_shutdown", None)
+            if begin:
+                begin()
+            await super().shutdown(sockets=sockets)
+
+    if config.timeout_graceful_shutdown is None:
+        config.timeout_graceful_shutdown = 10
+    return ConsoleServer(config)
+
+
+def _ws_options() -> dict[str, Any]:
+    """uvicorn 的 WebSocket 设置：帧上限 1MB（终端输入每帧不超过 64KB），20 秒一次 ping，20 秒没回就断开。
+    有 websockets 时用它的 sans-I/O 实现（uvicorn 0.35 起提供），没有就交给 uvicorn 自动选。"""
+    import importlib.util
+
+    from uvicorn.config import WS_PROTOCOLS
+
+    ws = "auto"
+    if importlib.util.find_spec("websockets") is not None:
+        ws = "websockets-sansio" if "websockets-sansio" in WS_PROTOCOLS else "websockets"
+    return {"ws": ws, "ws_max_size": 1024 * 1024, "ws_ping_interval": 20.0, "ws_ping_timeout": 20.0}
 
 
 def server_token() -> str:
@@ -538,6 +575,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="关闭访问令牌（仅限回环地址，沙箱里的命令连得到控制台端口时拒绝启动，并确认本机没有其他用户）")
     sp.add_argument("--allow-host", action="append",
                     help="额外信任的 Host 主机名或 IP（别的机器访问、反向代理、自定义域名），可重复，不接受 *")
+    sp.add_argument("--terminal", action="store_true",
+                    help="对外监听（--expose）时也提供集成终端；只在本机监听时默认就有。不能和 --no-token 一起用")
     sp.set_defaults(fn=cmd_serve)
     sub.add_parser("chat", parents=[common], help="终端交互").set_defaults(fn=cmd_chat)
     sp = sub.add_parser("run", parents=[common], help="一次性执行")

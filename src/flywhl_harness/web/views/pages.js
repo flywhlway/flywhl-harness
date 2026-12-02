@@ -2,7 +2,7 @@
 import { api } from "../lib/api.js";
 import { $, $$, debounce, esc, fmt, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { ACTIVE, EFFECT, effectBadge, statusBadge, toolIcon } from "../lib/meta.js";
+import { ACTIVE, EFFECT, costLabel, effectBadge, statusBadge, toolIcon } from "../lib/meta.js";
 import { setTitle, toast } from "../lib/ui.js";
 import { approvalCard } from "./timeline.js";
 
@@ -63,9 +63,16 @@ export function mountRuns(root, app) {
   $("#rn-q", inner).oninput = debounce((e) => { S.q = e.target.value.trim().toLowerCase(); renderTable(); }, 150);
   $("#rn-children", inner).onchange = (e) => { S.children = e.target.checked; load(true); };
 
+  // 轮询拿到的数据没变就不重绘：整表重绘会换掉所有按钮和行，正在点的排序按钮失效、键盘焦点丢失。
+  // “更新时间”是相对时间，没变化时也每分钟重绘一次，免得一直停在“刚刚”
+  let sig = "", drawn = 0;
   async function load(manual = false) {
     try {
-      S.runs = await api.get(`/api/runs?limit=500&children=${S.children}`);
+      const runs = await api.get(`/api/runs?limit=500&children=${S.children}`);
+      const next = JSON.stringify(runs);
+      if (!manual && S.loaded && next === sig && Date.now() - drawn < 60_000) return;
+      sig = next; drawn = Date.now();
+      S.runs = runs;
       S.loaded = true;
       renderStats(); renderTable();
     } catch (e) { if (manual || !S.loaded) toast(e.message, { tone: "danger", title: "加载运行记录失败" }); }
@@ -79,11 +86,14 @@ export function mountRuns(root, app) {
     $("#rn-stats", inner).innerHTML = stat("运行总数", fmt.int(r.length), "activity")
       + stat("进行中", fmt.int(r.filter((x) => ACTIVE.has(x.status)).length), "clock")
       + stat("需要处理", fmt.int(r.filter(GROUPS[2].match).length), "alert")
-      + stat("Token 合计", fmt.k(tok), "database") + stat("费用合计", fmt.money(cost), "coins");
+      + stat("Token 合计", fmt.k(tok), "database") + stat("费用合计", costLabel(cost).text, "coins");
   }
 
   function renderTable() {
     const box = $("#rn-table", inner);
+    // 重绘前记下焦点在哪一行或哪个排序按钮上，重绘后放回去
+    const ae = box.contains(document.activeElement) ? document.activeElement : null;
+    const keep = ae?.dataset.rid ? `tr[data-rid="${CSS.escape(ae.dataset.rid)}"]` : ae?.dataset.sort ? `[data-sort="${CSS.escape(ae.dataset.sort)}"]` : null;
     const g = GROUPS.find((x) => x.id === S.group);
     let rows = S.runs.filter(g.match);
     if (S.q) rows = rows.filter((r) => ((r.prompt || "") + " " + (r.session_title || "") + " " + r.id).toLowerCase().includes(S.q));
@@ -98,15 +108,15 @@ export function mountRuns(root, app) {
       const sorted = S.sort === id;
       return `<th class="${cls}" aria-sort="${sorted ? (S.dir < 0 ? "descending" : "ascending") : "none"}"><button type="button" data-sort="${id}">${label}${sorted ? icon(S.dir < 0 ? "chevronDown" : "chevronUp", "sm") : ""}</button></th>`;
     };
-    box.innerHTML = `<table class="table responsive"><thead><tr><th>状态</th><th>任务</th><th class="num">尝试</th><th class="num">轮次</th>
+    box.innerHTML = `<table class="table responsive runs"><thead><tr><th>状态</th><th>任务</th><th class="num">尝试</th><th class="num">轮次</th>
       ${th("tokens", "Token", "num")}${th("cost", "费用", "num")}${th("dur", "耗时", "num")}${th("updated_at", "更新时间", "num")}</tr></thead>
-      <tbody>${rows.map((r) => `<tr class="clickable" data-sid="${esc(r.session_id)}" tabindex="0" aria-label="打开会话：${esc(r.session_title || r.prompt || r.id)}">
+      <tbody>${rows.map((r) => `<tr class="clickable" data-sid="${esc(r.session_id)}" data-rid="${esc(r.id)}" tabindex="0" aria-label="打开会话：${esc(r.session_title || r.prompt || r.id)}">
         <td>${statusBadge(r.status)}</td>
         <td><div class="cell-main" title="${esc(r.prompt || "")}">${r.parent_run_id ? `<span class="badge square" style="margin-right:6px">${icon("bot")}子代理</span>` : ""}${esc(r.prompt || "（恢复执行）")}</div>
           <div class="cell-sub">${esc(r.session_title || "")} · <span class="mono">${esc(fmt.shortId(r.id))}</span></div></td>
         <td class="num" data-hide-sm>${r.attempt}</td><td class="num" data-hide-sm>${esc(r.result?.turns ?? "—")}</td>
-        <td class="num">${fmt.k(fmt.tokTotal(r.usage))}</td>
-        <td class="num" data-hide-sm>${fmt.money(r.usage?.cost_usd)}</td>
+        <td class="num">${fmt.tokTotal(r.usage) ? fmt.k(fmt.tokTotal(r.usage)) : "—"}</td>
+        <td class="num" data-hide-sm title="${esc(costLabel(r.usage?.cost_usd).title)}">${costLabel(r.usage?.cost_usd).text}</td>
         <td class="num" data-hide-sm>${fmt.dur((r.updated_at || 0) - (r.created_at || 0))}</td>
         <td class="num" title="${esc(fmt.time(r.updated_at))}">${esc(fmt.ago(r.updated_at))}</td></tr>`).join("")}</tbody></table>`;
     $$("[data-sort]", box).forEach((b) => (b.onclick = () => {
@@ -114,10 +124,11 @@ export function mountRuns(root, app) {
       renderTable();
     }));
     $$("tr[data-sid]", box).forEach((tr) => {
-      const open = () => app.navigate("#/s/" + tr.dataset.sid);
+      const open = () => app.navigate(app.link("/s/" + tr.dataset.sid));
       tr.onclick = open;
       tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
     });
+    if (keep) $(keep, box)?.focus();
   }
 
   renderTable();
@@ -169,7 +180,7 @@ export function mountApprovals(root, app) {
     }
     for (const a of items) {
       const card = approvalCard(a, { sid: null, showSource: true, onResolved: () => { card.remove(); app.refreshApprovals(); load(true); loadStats(); } });
-      const link = h("a", { class: "btn ghost sm", href: "#/s/" + a.session_id, html: `${icon("external", "sm")}打开会话` });
+      const link = h("a", { class: "btn ghost sm", href: app.link("/s/" + a.session_id), html: `${icon("external", "sm")}打开会话` });
       $(".approval-foot", card).prepend(link);
       list.append(card);
     }

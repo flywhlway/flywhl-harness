@@ -7,7 +7,8 @@
     uv venv "$HOME/fresh" && uv pip install --python "$HOME/fresh/bin/python" dist/*.whl
     "$HOME/fresh/bin/python" scripts/smoke_install.py
 
-查的是用户装完马上会碰到的几件事：命令行入口、版本号、静态资源进了 wheel、没有密钥时用内置演示模型、一次只读任务能跑完。
+查的是用户装完马上会碰到的几件事：命令行入口、版本号、静态资源进了 wheel、没有密钥时用内置演示模型、一次只读任务能跑完；
+工作台的前端资源齐全、能读写文件，终端和文件监听按是否装了 ``[ide]`` 打开或降级（降级时提示怎么装）。
 HOME 和工作区都是新建的临时目录，环境变量里的密钥全部去掉；演示任务只列目录，不执行命令。
 """
 
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from importlib.metadata import version
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +41,10 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def request(port: int, path: str, body: dict[str, Any] | None = None) -> tuple[int, bytes]:
+def request(port: int, path: str, body: dict[str, Any] | None = None, method: str | None = None) -> tuple[int, bytes]:
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}", data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}, method=method,
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -102,6 +104,25 @@ def main() -> None:
             info = api(port, "/api/info")
             check("没有密钥时用演示模型", info.get("version") == expected and info.get("model") == "flywhl-demo",
                   {k: info.get(k) for k in ("version", "provider", "model")})
+
+            # 工作台：前端模块和预打包的编辑器、终端都进了 wheel；能力按是否装了 [ide] 区分
+            for asset in ("/static/ide/shell.js", "/static/vendor/cm.js", "/static/vendor/xterm.js"):
+                status, _ = request(port, asset)
+                check(f"工作台资源 {asset}", status == 200, status)
+            caps = info.get("capabilities") or {}
+            files, term = caps.get("files") or {}, caps.get("terminal") or {}
+            check("文件管理可用", files.get("enabled") is True, caps)
+            if find_spec("websockets") or find_spec("wsproto"):
+                check("有 WebSocket 依赖：回环地址上终端默认打开", term.get("enabled") is True, term)
+            else:
+                check("没有 WebSocket 依赖：终端关闭并提示安装 [ide]",
+                      term.get("enabled") is False and "flywhl-harness[ide]" in term.get("reason", ""), term)
+            want_watch = "watchfiles" if find_spec("watchfiles") else "poll"
+            check(f"文件变更推送用 {want_watch}", files.get("watch") == want_watch, files)
+            status, raw = request(port, "/api/fs/write", {"path": "hello.txt", "text": "你好\n"}, method="PUT")
+            check("工作台写文件", status == 200, raw[:300])
+            got = api(port, "/api/fs/read?path=hello.txt")
+            check("读回刚写的文件", got.get("text") == "你好\n", got)
 
             session = api(port, "/api/sessions", {"title": "smoke"})
             run = api(port, f"/api/sessions/{session['id']}/runs", {"prompt": "列出目录"})

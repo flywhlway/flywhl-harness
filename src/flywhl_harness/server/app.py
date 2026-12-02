@@ -36,10 +36,10 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -57,6 +57,11 @@ from ..policy.permissions import MANAGED_BASELINE, grant_for
 from ..policy.supply_chain import mcp_argv, mcp_base, referenced_files, unpinned_packages
 from ..runtime.capabilities import clamp
 from ..runtime.manager import Harness
+from ..runtime.projects import HarnessPool, PoolFull
+from .routes_files import events_router, files_router, session_files_router
+from .routes_projects import projects_info, projects_router
+from .ws_guard import WebSocketGuard
+from ..runtime.watch import FileEvents
 from ..runtime.state import TERMINAL, RunStatus
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -168,12 +173,523 @@ def _same_origin(origin: str, host: str) -> bool:
         return False
 
 
+CLOSING = object()
+
+
+async def next_or_closing(q: asyncio.Queue, closing: asyncio.Event, timeout: float) -> Any:
+    """队列里的下一条；服务开始关停时返回 ``CLOSING``；超时抛 ``asyncio.TimeoutError``。
+
+    推送流（SSE）永远不会自己结束，uvicorn 的优雅关停又要等所有连接断开（Python 3.12 起强制退出也一样等）：
+    不在关停开始时主动收尾，服务就退不出来，lifespan 里的收尾（暂停运行、挂断终端）也不会执行。"""
+    if closing.is_set():
+        return CLOSING
+    if not q.empty():   # 快路径：事件密集时不为每条消息建任务
+        return q.get_nowait()
+    get, stop = asyncio.ensure_future(q.get()), asyncio.ensure_future(closing.wait())
+    try:
+        done, _ = await asyncio.wait({get, stop}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in (get, stop):
+            if not t.done():
+                t.cancel()
+    if get in done:
+        return get.result()
+    if stop in done:
+        return CLOSING
+    raise asyncio.TimeoutError
+
+
+def _run_dict(h: Harness, rid: str) -> dict[str, Any]:
+    r = h.store.get_run(rid)
+    if r is None:
+        raise HTTPException(404, f"Run 不存在：{rid}")
+    d = r.to_dict()
+    d["active"] = rid in h._active
+    d["terminal"] = RunStatus(r.status) in TERMINAL
+    h.flush_if_active(rid)
+    d["last_seq"] = h.store.max_event_seq(rid)
+    return d
+
+
+def _session_or_404(h: Harness, sid: str):
+    s = h.store.get_session(sid)
+    if s is None:
+        raise HTTPException(404, f"会话不存在：{sid}")
+    return s
+
+
+def _grant_key(h: Harness, a: Any) -> str | None:
+    """一条审批的“本会话始终允许”规则（工具已不在时算不出）。"""
+    if a.tool not in h.tools:
+        return None
+    with contextlib.suppress(Exception):
+        return str(grant_for(h.tools.get(a.tool), a.args))
+    return None
+
+
+def _approval_dict(h: Harness, a: Any) -> dict[str, Any]:
+    """审批对象 + 审批人做决定需要的上下文：所属会话、变更预览（diff）、命令分析、“始终允许”会添加的规则。
+
+    预览按 **当前** 工作区内容现算：页面刷新、在审批收件箱里处理时，看到的与实时事件里的一致。
+    """
+    d = a.to_dict()
+    s = h.store.get_session(a.session_id)
+    d["session_title"] = s.title if s else None
+    if s is not None and a.tool in h.tools:
+        ws = h.workspace(s)
+        with contextlib.suppress(Exception):
+            d["preview"] = h.tools.get(a.tool).preview(a.args, SimpleNamespace(workspace=ws))
+        if a.tool == "bash":
+            d["analysis"] = analyze(str(a.args.get("command", "")), str(ws.root)).reasons
+    d["grant"] = _grant_key(h, a)
+    d["approved_before"] = h.approvals.fatigue.approved_before(a.session_id, d["grant"]) if d["grant"] else 0
+    return d
+
+
+def _native_info(h: Harness) -> dict[str, Any] | None:
+    """声明过的模型侧联网（主模型对得上时才有）：给人看的名字、地区、看不看得到搜索、单价、未核实的地方。"""
+    spec = h.native_web
+    if spec is None:
+        return None
+    return {"name": spec.name, "label": spec.label, "region": spec.region, "observable": spec.observable,
+            "citations": spec.citations, "price_per_call": spec.price_per_call, "notes": spec.notes}
+
+
+def _web_info(h: Harness) -> dict[str, Any]:
+    """建会话前的联网选项：只给能力和后端名字，不给端点、密钥变量名。"""
+    level, why = h.web_ceiling()
+    native = _native_info(h) if level != "off" else None
+    names = [b.name for b in h.web.usable()] if h.web is not None and level != "off" and native is None else []
+    w = h.config.web
+    return {"available": level != "off", "fetch_available": level == "fetch", "backends": names,
+            "default": clamp(w.default, level)[0], "reason": why, "via": "native" if native else "tools",
+            "native": native, "limits": {"searches": w.max_searches_per_run, "fetches": w.max_fetches_per_run}}
+
+
+def _web_settings(h: Harness) -> dict[str, Any] | None:
+    w = h.config.web
+    if not w.enabled and not h.native_search:
+        return None
+    level, why = h.web_ceiling()
+    backends = [{"name": b.name, "region": WEB_REGIONS.get(b.name, ""), "available": b.missing() is None,
+                 "reason": b.missing() or "", "priced": bool(b.price) or b.name == "searxng"}
+                for b in (h.web.backends if h.web is not None else [])]
+    return {"enabled": w.enabled, "level": level, "reason": why, "default": w.default, "backends": backends,
+            "fetch_backend": w.fetch_backend, "fetch_scope": w.fetch_scope, "fetch_allow": list(w.fetch_allow),
+            "deny_domains": len(w.deny_domains),
+            "limits": {"max_searches_per_run": w.max_searches_per_run, "max_fetches_per_run": w.max_fetches_per_run,
+                       "max_results": w.max_results, "fetch_chars": w.fetch_chars},
+            "unpriced": h.web.unpriced() if h.web is not None and level != "off" else [],
+            "native_via_extra_body": bool(h.native_search), "native_keys": list(h.native_search),
+            "native": {"configured": w.native, "active": _native_info(h), "reason": h.native_web_reason},
+            "sandbox_network": h.config.permissions.sandbox_network,
+            "mcp_tools": sum(1 for t in h.tools if t.name.startswith("mcp__"))}
+
+
+def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
+                info_extra: Callable[[Harness], dict[str, Any]] | None = None,
+                closing: asyncio.Event | None = None) -> APIRouter:
+    """会话、运行、审批、快照等接口。同一份路由挂两次：``/api``（默认项目）与 ``/api/p/{pid}``（按项目），
+    ``dep`` 决定这次请求落在哪个 Harness 上。``info_extra`` 给 ``/info`` 追加字段（项目概况）。
+    ``closing`` 在服务开始关停时置位，推送流据此收尾。"""
+    r = APIRouter()
+    closing = closing or asyncio.Event()
+
+    # ------------------------------------------------------------------ 信息
+    @r.get("/info")
+    async def info(h: Harness = Depends(dep)) -> dict[str, Any]:
+        mi = h.model_info
+        more = info_extra(h) if info_extra is not None else {}
+        return {
+            "version": __version__, "provider": h.provider.name, "model": h.model,
+            "model_info": {"context_window": h.config.context.context_window or mi.context_window,
+                           "max_output": mi.max_output, "input_price": mi.input_price, "output_price": mi.output_price,
+                           "currency": mi.currency},
+            "workspace": str(h.workspace_root), "mode": h.config.permissions.mode,
+            "tools": [{"name": t.name, "description": t.description, "effect": str(t.effect)} for t in h.tools],
+            "budget": h.config.budget.__dict__, "worker_id": h.worker_id,
+            **more,
+            "capabilities": {"web": _web_info(h), **more.get("capabilities", {})},
+        }
+
+    @r.get("/settings")
+    async def settings(h: Harness = Depends(dep)) -> dict[str, Any]:
+        """「环境与安全」页：当前生效的配置（只读）。改配置走 flywhl.toml 与信任确认，页面不提供写入口——
+        否则拿到控制台的人就能绕过信任机制给 Agent 放权。MCP 只给名字、工具数与注解策略：启动参数里常带密钥。"""
+        c, pc = h.config, h.config.permissions
+        names = [t.name for t in h.tools]
+
+        def mcp_entry(n: str, spec: dict[str, Any]) -> dict[str, Any]:
+            prefix = f"mcp__{n}__"
+            tools = [t for t in h.tools if t.name.startswith(prefix)]
+            argv = mcp_argv(spec)
+            return {"name": n, "transport": "stdio" if spec.get("command") else "http", "tools": len(tools),
+                    "trust_annotations": spec.get("trust_annotations") is True,
+                    "sandbox": h.confinement.scoped("mcp", n, spec).status(),
+                    "read_only": [t.name.removeprefix(prefix) for t in tools if str(t.effect) == "read"],
+                    "ignored_hints": sum(1 for t in tools if getattr(t, "ignored_hints", None)),
+                    # 供应链：引用的文件只给路径，没锁版本的只给包名（URL 里的账号、查询串去掉）——完整的启动参数里常带密钥
+                    "files": [str(f) for f in referenced_files(argv, mcp_base(spec, h.workspace_root), spec.get("env"))],
+                    "unpinned": unpinned_packages(argv, mcp_base(spec, h.workspace_root), spec.get("env"))}
+
+        return {
+            "workspace": str(h.workspace_root),
+            "model": {"provider": h.provider.name, "model": h.model, "fallback": list(c.fallback_models),
+                      "context_window": c.context.context_window or h.model_info.context_window,
+                      "max_output": h.model_info.max_output,
+                      # 单价（每百万 token）：都是 0 时界面说明费用按 0 计，时间线上的费用显示“—”而不是“$0”
+                      "price": {"input": h.model_info.input_price, "output": h.model_info.output_price,
+                                "currency": h.model_info.currency}},
+            "permissions": {"mode": pc.mode, "on_ask": pc.on_ask, "approval_timeout": pc.approval_timeout,
+                            "rules": list(pc.rules), "baseline": len(MANAGED_BASELINE),
+                            "strip_secret_env": pc.strip_secret_env, "require_pinned": pc.require_pinned,
+                            "auto_approve": list(pc.auto_approve)},
+            "sandbox": h.confinement.status(),
+            "access": {"token": bool(token), "hosts": sorted(hosts)},
+            "hooks": [{"event": hc.event, "matcher": hc.matcher, "command": hc.command, "timeout": hc.timeout,
+                       "fail_closed": hc.closed, "env": sorted({*hc.env, *hc.pass_env}),   # 只给变量名
+                       "sandbox": h.confinement.scoped("hook", hc.event, {"sandbox": hc.sandbox, "sandbox_network": hc.sandbox_network,
+                                                                         "network_allow": hc.network_allow}).status(),
+                       "files": [str(f) for f in referenced_files(hc.command, h.workspace_root, hc.env)],
+                       "unpinned": unpinned_packages(hc.command, h.workspace_root, hc.env)} for hc in c.hooks],
+            "mcp": [mcp_entry(n, spec) for n, spec in c.mcp_servers.items()],
+            "budget": dict(c.budget.__dict__), "snapshots": c.snapshots, "verify_command": c.verify_command,
+            "tools": len(names), **({"web": web} if (web := _web_settings(h)) is not None else {}),
+        }
+
+    # ------------------------------------------------------------------ 会话
+    @r.get("/sessions")
+    async def sessions(archived: bool = False, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        out = []
+        for s in h.store.list_sessions(limit=200):
+            if bool(s.meta.get("archived")) != archived:
+                continue
+            runs = h.store.list_runs(s.id, limit=1)
+            out.append({"id": s.id, "title": s.title, "updated_at": s.updated_at, "mode": s.meta.get("mode"),
+                        "archived": archived, "last_run": runs[0].to_dict() if runs else None,
+                        "active_run": h.active_run_of(s.id)})
+        return out
+
+    @r.post("/sessions")
+    async def new_session(body: NewSession, h: Harness = Depends(dep)) -> dict[str, Any]:
+        """``capabilities.web`` 在这里定：clamp 到用户配置的上限，之后只能收紧。开工请求（/runs）不带能力，
+        免得每次开工都能放宽。"""
+        want = body.capabilities.web if body.capabilities is not None else None
+        if want is not None and want not in WEB_LEVELS:
+            raise HTTPException(400, f"capabilities.web 只能是 {'、'.join(WEB_LEVELS)}")
+        cap = h.web_capability(want)
+        s = h.create_session(body.title or "新会话", mode=body.mode, capabilities=cap)
+        out = {**s.to_dict(), "meta": {k: v for k, v in s.meta.items() if k not in _BULKY_META}}
+        if cap is not None:
+            out["capabilities"] = {"web": cap["web"], "requested": cap["requested"], "reason": cap["reason"]}
+        elif want not in (None, "off"):   # 没启用联网时照样回答“为什么没开”，其余字段与以前一样
+            out["capabilities"] = {"web": "off", "requested": want, "reason": h.web_ceiling()[1]}
+        return out
+
+    @r.patch("/sessions/{sid}/capabilities")
+    async def patch_capabilities(sid: str, body: Capabilities, h: Harness = Depends(dep)) -> dict[str, Any]:
+        """开工后只能收紧：放宽返回 409。收紧在下一次工具调用时生效（执行层每次都读最新值）。"""
+        _session_or_404(h, sid)
+        if body.web not in WEB_LEVELS:
+            raise HTTPException(400, f"capabilities.web 只能是 {'、'.join(WEB_LEVELS)}")
+        try:
+            cap = h.set_capabilities(sid, body.web)
+        except PermissionError as e:
+            raise HTTPException(409, f"{e}") from None
+        return {"web": cap["web"], "requested": cap.get("requested"), "reason": cap.get("reason", "")}
+
+    @r.get("/sessions/{sid}")
+    async def session_detail(sid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        s = _session_or_404(h, sid)
+        log = h.log(sid)
+        view = log.context()
+        runs = h.store.list_runs(sid, limit=50)
+        return {
+            "session": {**s.to_dict(), "meta": {k: v for k, v in s.meta.items() if k not in _BULKY_META}},
+            "messages": [m.to_dict() for m in log.messages()],
+            # 时间线：当前分支上的条目（消息 + 压缩摘要），UI 按它渲染，压缩点显示为折叠分隔线
+            "timeline": [{"id": e.id, "kind": e.kind, "run_id": e.run_id,
+                          **({"message": e.payload} if e.kind == "message" else {"payload": e.payload})}
+                         for e in log.path()],
+            "context_ids": view.entry_ids,
+            "compaction": view.compaction.payload if view.compaction else None,
+            "runs": [r.to_dict() for r in runs],
+            # 时间线按历史重绘时，值得留下的提示按运行补回（实时提示只在运行进行中出现）
+            "notices": h.store.list_notices([r.id for r in runs], KEPT_NOTICES),
+            "active_run": _run_dict(h, ar) if (ar := h.active_run_of(sid)) else None,
+            "approvals": [_approval_dict(h, a) for a in h.store.list_approvals("pending")],
+        }
+
+    @r.patch("/sessions/{sid}")
+    async def patch_session(sid: str, body: SessionPatch, h: Harness = Depends(dep)) -> dict[str, Any]:
+        """重命名、归档。只改元数据：不刷新 updated_at，会话在列表里的位置不变。"""
+        s = _session_or_404(h, sid)
+        fields: dict[str, Any] = {}
+        if body.title is not None:
+            title = " ".join(body.title.split())[:80]   # 折叠换行与连续空白：标题只占一行
+            if not title:
+                raise HTTPException(400, "标题不能为空")
+            fields["title"] = title
+        if body.archived is not None:
+            if body.archived and h.active_run_of(sid):
+                raise HTTPException(409, "会话正在运行，结束后再归档")
+            fields["meta"] = {**s.meta, "archived": body.archived}
+        h.store.update_session(sid, touch=False, **fields)
+        s = _session_or_404(h, sid)
+        return {"id": s.id, "title": s.title, "archived": bool(s.meta.get("archived"))}
+
+    @r.get("/sessions/{sid}/export")
+    async def export_session(sid: str, injected: bool = False, h: Harness = Depends(dep)) -> Response:
+        """当前分支的对话记录，Markdown 格式（给人读；可回放的轨迹见 /api/runs/{rid}/trajectory）。"""
+        s = _session_or_404(h, sid)
+        name = re.sub(r"[\\/:*?\"<>|\s]+", "-", s.title).strip("-.")[:60] or s.id
+        return Response(session_markdown(h.store, sid, include_injected=injected),
+                        media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}.md"})
+
+    @r.get("/sessions/{sid}/tree")
+    async def session_tree(sid: str, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        _session_or_404(h, sid)
+        return h.log(sid).tree()
+
+    @r.get("/sessions/{sid}/context")
+    async def context_inspector(sid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        """上下文检查器：模型此刻会看到什么、每部分占多少 token、离压缩阈值还有多远。"""
+        s = _session_or_404(h, sid)
+        view = h.log(sid).context()
+        cm = ContextManager(h.config.context, h.model_info)
+        sp = s.meta.get("system_prompt", "")
+        pc = s.meta.get("project_context") or ""   # 不在历史里，但每次请求都带着，水位要算上
+        # 联网工具按会话钉住的名单算，与实际发出的请求一致：没开联网的会话不带它们；开工后收紧只是屏蔽，规格照样发送
+        pinned = set(s.meta.get("tools") or ())
+        specs = [t.spec() for t in h.tools if not t.egress or t.name in pinned]
+        stats = cm.estimate(view.messages, f"{sp}\n\n{pc}" if pc else sp, specs)
+        items = [{"id": m.id, "role": m.role, "kind": m.kind, "tool": m.tool_name, "tokens": message_tokens(m),
+                  "preview": (m.text or ", ".join(c.name for c in m.tool_calls))[:160]} for m in view.messages]
+        if pc:
+            items.insert(0, {"id": "project-context", "role": "user", "kind": "project_context", "tool": None,
+                             "tokens": estimate_tokens(pc), "preview": pc[:160]})
+        return {"stats": stats.to_dict(), "system_tokens": estimate_tokens(sp),
+                "tools_tokens": estimate_tokens(json.dumps(specs, ensure_ascii=False)),
+                "messages_tokens": sum(i["tokens"] for i in items), "items": items,
+                "system_prompt": sp, "compaction": view.compaction.payload if view.compaction else None}
+
+    @r.post("/sessions/{sid}/mode")
+    async def set_mode(sid: str, body: ModeBody, h: Harness = Depends(dep)) -> dict[str, Any]:
+        _session_or_404(h, sid)
+        try:
+            h.set_mode(sid, body.mode)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True, "mode": body.mode}
+
+    @r.post("/sessions/{sid}/runs")
+    async def start(sid: str, body: Prompt, h: Harness = Depends(dep)) -> dict[str, Any]:
+        _session_or_404(h, sid)
+        try:
+            run = await h.start_run(sid, body.prompt)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        return _run_dict(h, run.id)
+
+    @r.post("/sessions/{sid}/branch")
+    async def branch(sid: str, body: BranchBody, h: Harness = Depends(dep)) -> dict[str, Any]:
+        _session_or_404(h, sid)
+        try:
+            h.branch(sid, body.entry_id)
+        except (RuntimeError, KeyError) as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @r.post("/sessions/{sid}/compact")
+    async def compact(sid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        _session_or_404(h, sid)
+        try:
+            res = await h.compact(sid)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": res is not None, "result": res}
+
+    @r.get("/sessions/{sid}/snapshots")
+    async def snapshots(sid: str, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        s = _session_or_404(h, sid)
+        if h.foreign_workspace(s):
+            return []
+        ws = h.workspace(s)
+        return await ws.shadow.log() if ws.shadow else []
+
+    @r.post("/sessions/{sid}/rollback")
+    async def rollback(sid: str, body: RollbackBody, h: Harness = Depends(dep)) -> dict[str, Any]:
+        s = _session_or_404(h, sid)
+        if h.active_run_of(sid):
+            raise HTTPException(409, "会话正在运行，无法回滚")
+        if why := h.foreign_workspace(s):
+            raise HTTPException(409, why)
+        ws = h.workspace(s)
+        if ws.shadow is None:
+            raise HTTPException(400, "未启用快照")
+        if not _SHA.fullmatch(body.sha):   # 原样拼进 git 参数：--output=… 这类选项能在任意位置写文件
+            raise HTTPException(400, "快照编号必须是 7–64 位十六进制 commit sha")
+        try:
+            changed = await ws.shadow.restore(body.sha)
+        except (RuntimeError, ValueError) as e:
+            raise HTTPException(400, f"回滚失败：{e}")
+        return {"ok": True, "changed": changed}
+
+    # ------------------------------------------------------------------ Run
+    @r.get("/runs")
+    async def runs(limit: int = 200, children: bool = False, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        """跨会话的运行列表（运行记录页）。默认不含子代理的 Run——它们在父 Run 的 task 调用里查看。"""
+        titles: dict[str, str] = {}
+        out = []
+        for r in h.store.list_runs(limit=max(1, min(limit, 1000))):
+            if r.parent_run_id and not children:
+                continue
+            if r.session_id not in titles:
+                s = h.store.get_session(r.session_id)
+                titles[r.session_id] = s.title if s else ""
+            d = {k: v for k, v in r.to_dict().items() if k not in ("checkpoint", "config")}
+            d["session_title"] = titles[r.session_id]
+            d["active"] = r.id in h._active
+            out.append(d)
+        return out
+
+    @r.get("/runs/{rid}")
+    async def run_detail(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        d = _run_dict(h, rid)
+        d["steps"] = [st.__dict__ for st in h.store.list_steps(rid)]
+        return d
+
+    @r.post("/runs/{rid}/cancel")
+    async def cancel(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        return {"ok": await h.cancel(rid, reason="用户在 Web UI 点击停止", by="web-user")}
+
+    @r.post("/runs/{rid}/pause")
+    async def pause(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        return {"ok": await h.pause(rid)}
+
+    @r.post("/runs/{rid}/resume")
+    async def resume(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        try:
+            await h.resume(rid)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(409, str(e))
+        return _run_dict(h, rid)
+
+    @r.post("/runs/{rid}/retry")
+    async def retry(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        """失败的 Run 从持久化的历史继续（attempt + 1），而不是从头再来。"""
+        try:
+            await h.retry(rid)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(409, str(e))
+        return _run_dict(h, rid)
+
+    @r.post("/runs/{rid}/steer")
+    async def steer(rid: str, body: Steer, h: Harness = Depends(dep)) -> dict[str, Any]:
+        fn = h.follow_up if body.mode == "follow_up" else h.steer
+        if not fn(rid, body.text):
+            raise HTTPException(409, "Run 未在运行")
+        return {"ok": True}
+
+    @r.get("/runs/{rid}/trajectory")
+    async def trajectory(rid: str, h: Harness = Depends(dep)) -> JSONResponse:
+        if h.store.get_run(rid) is None:
+            raise HTTPException(404, "Run 不存在")
+        return JSONResponse(export_trajectory(h.store, rid), headers={
+            "Content-Disposition": f'attachment; filename="trajectory-{rid}.json"'})
+
+    @r.post("/runs/{rid}/replay")
+    async def replay(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
+        from ..observe.replay import replay_run
+
+        # 页面上的回放只看报告，用完就删临时副本；要检查副本用 CLI 的 flywhl replay
+        rep = await replay_run(h.store, rid, config=h.config, base_tools=h.tools, keep_workspace=False)
+        return rep.to_dict()
+
+    @r.get("/runs/{rid}/events")
+    async def events(rid: str, request: Request, after: int = 0, h: Harness = Depends(dep)) -> StreamingResponse:
+        _run_dict(h, rid)
+        try:
+            last = int(request.headers.get("last-event-id") or after or 0)
+        except ValueError:   # 坏掉的 Last-Event-ID：从头补发，不报 500
+            last = 0
+
+        async def gen():
+            # 有界队列：客户端读得慢时 pump 阻塞，背压传回 EventHub（其队列满了会触发 _LAGGED → 从库补齐）
+            q: asyncio.Queue = asyncio.Queue(256)
+
+            async def pump() -> None:
+                try:
+                    async for ev in h.subscribe(rid, last):
+                        await q.put(ev)
+                except asyncio.CancelledError:
+                    return  # 消费端已经退出（客户端断开）：不再放结束标记——队列满时阻塞的 put 会让任务永远卡住
+                await q.put(None)  # 正常结束：消费端还在读，阻塞式放入即可（背压）
+
+            task = asyncio.create_task(pump())
+            yield "retry: 1500\n\n"
+            try:
+                while True:
+                    try:
+                        ev = await next_or_closing(q, closing, 15)
+                    except asyncio.TimeoutError:
+                        if await request.is_disconnected():
+                            break
+                        yield ": ping\n\n"
+                        continue
+                    if ev is CLOSING:   # 服务在关停：结束这条流，浏览器稍后自动重连
+                        break
+                    if ev is None:
+                        yield "event: stream_end\ndata: {}\n\n"
+                        break
+                    yield f"id: {ev.seq}\nevent: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False, default=str)}\n\n"
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    # ------------------------------------------------------------------ 审批
+    @r.get("/approvals")
+    async def approvals(status: str = "pending", h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        return [_approval_dict(h, a) for a in h.store.list_approvals(status or None)]
+
+    @r.get("/approvals/stats")
+    async def approvals_stats(h: Harness = Depends(dep)) -> dict[str, Any]:
+        """审批疲劳指标：最近 500 条审批记录现算（同类重复批准要逐条生成授权规则，不能无限制地往前翻）。"""
+        return approval_stats(h.store.list_approvals(None, limit=500), lambda a: _grant_key(h, a))
+
+    @r.post("/approvals/{aid}")
+    async def decide(aid: str, body: ApprovalBody, h: Harness = Depends(dep)) -> dict[str, Any]:
+        ok = h.resolve_approval(aid, body.approved, by="web-user", reason=body.reason,
+                                edited_args=body.edited_args, remember=body.remember)
+        if not ok:
+            raise HTTPException(409, "审批已被处理（超时、取消或重复提交）")
+        return {"ok": True}
+
+    return r
+
+
 def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None = None,
-               allowed_hosts: Iterable[str] = ()) -> FastAPI:
-    """``allowed_hosts`` 追加到回环地址之外的可信主机名，不接受 ``"*"``。"""
+               allowed_hosts: Iterable[str] = (), pool: HarnessPool | None = None,
+               terminals: Any = None, terminal_off: str = "没有启用集成终端") -> FastAPI:
+    """``allowed_hosts`` 追加到回环地址之外的可信主机名，不接受 ``"*"``。
+
+    ``terminals`` 是 ``runtime.terminal.TerminalManager``：给了才挂终端接口，``terminal_off`` 是没给时界面上显示的原因。
+    开不开由 ``exposure.terminal_policy`` 决定（命令行负责），这里默认关。
+
+    ``harness`` 是默认项目，接口挂在 ``/api``；其余项目由 ``pool`` 按需打开，接口挂在 ``/api/p/{pid}``。
+    不给 ``pool`` 时只服务默认项目（``/api/p/<默认项目>`` 也能用）：池里没有命令行覆盖项，不能替别的项目套用。"""
     hosts = set(LOOPBACK_HOSTS) | {x.lower() for x in allowed_hosts}
     if "*" in hosts:
         raise ValueError("allowed_hosts 不接受 \"*\"：Host 白名单不能关闭，请写出具体的主机名或 IP")
+    if pool is not None and pool.default is not harness:
+        raise ValueError("pool 的默认项目必须就是 harness")
+    projects = pool or HarnessPool(harness, auto_recover=auto_recover)
+    file_events = FileEvents(projects)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -184,13 +700,31 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
             if recovered:
                 print(f"[flywhl] 已恢复 {len(recovered)} 个中断的运行：{recovered}")
             loop_task = asyncio.create_task(harness.recovery_loop())  # 之后周期性接管心跳过期的 Run
+        projects.start()
         yield
         if loop_task:
             loop_task.cancel()
+        await file_events.aclose()   # 先停变更推送：watcher 不再盯着即将关闭的项目
+        if terminals is not None:
+            await terminals.aclose()   # 终端进程组先 SIGHUP，3 秒后 SIGKILL
+        await projects.aclose()   # 按需打开的项目先关：同样在安全点暂停
         await harness.aclose()  # 活动 Run 在安全点暂停，重启后自动继续
 
     app = FastAPI(title="flywhl-harness", version=__version__, lifespan=lifespan)
+    app.state.projects, app.state.file_events, app.state.terminals = projects, file_events, terminals
+    if terminals is not None:
+        projects.terminal_count = terminals.count
+    closing = asyncio.Event()
+
+    def begin_shutdown() -> None:
+        """服务开始关停（uvicorn 停止接受新连接之前）：让推送流收尾，优雅关停才等得到所有连接断开"""
+        closing.set()
+        file_events.end_streams()
+
+    app.state.begin_shutdown = begin_shutdown
     h = harness
+    # WebSocket 握手不经过下面的 HTTP 中间件：单独校验 Host、Origin 与令牌
+    app.add_middleware(WebSocketGuard, hosts=hosts, token=token, cookie_name=TOKEN_COOKIE)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -234,448 +768,37 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
             return JSONResponse({"detail": f"请求体超过 {MAX_BODY // 1024 // 1024} MB"}, status_code=413)
         return await call_next(request)
 
-    def run_dict(rid: str) -> dict[str, Any]:
-        r = h.store.get_run(rid)
-        if r is None:
-            raise HTTPException(404, f"Run 不存在：{rid}")
-        d = r.to_dict()
-        d["active"] = rid in h._active
-        d["terminal"] = RunStatus(r.status) in TERMINAL
-        h.flush_if_active(rid)
-        d["last_seq"] = h.store.max_event_seq(rid)
-        return d
+    async def default_harness() -> Harness:
+        return h
 
-    def session_or_404(sid: str):
-        s = h.store.get_session(sid)
-        if s is None:
-            raise HTTPException(404, f"会话不存在：{sid}")
-        return s
-
-    def grant_key(a) -> str | None:
-        """一条审批的“本会话始终允许”规则（工具已不在时算不出）。"""
-        if a.tool not in h.tools:
-            return None
-        with contextlib.suppress(Exception):
-            return str(grant_for(h.tools.get(a.tool), a.args))
-        return None
-
-    def approval_dict(a) -> dict[str, Any]:
-        """审批对象 + 审批人做决定需要的上下文：所属会话、变更预览（diff）、命令分析、“始终允许”会添加的规则。
-
-        预览按 **当前** 工作区内容现算：页面刷新、在审批收件箱里处理时，看到的与实时事件里的一致。
-        """
-        d = a.to_dict()
-        s = h.store.get_session(a.session_id)
-        d["session_title"] = s.title if s else None
-        if s is not None and a.tool in h.tools:
-            ws = h.workspace(s)
-            with contextlib.suppress(Exception):
-                d["preview"] = h.tools.get(a.tool).preview(a.args, SimpleNamespace(workspace=ws))
-            if a.tool == "bash":
-                d["analysis"] = analyze(str(a.args.get("command", "")), str(ws.root)).reasons
-        d["grant"] = grant_key(a)
-        d["approved_before"] = h.approvals.fatigue.approved_before(a.session_id, d["grant"]) if d["grant"] else 0
-        return d
-
-    # ------------------------------------------------------------------ 信息
-    @app.get("/api/info")
-    async def info() -> dict[str, Any]:
-        mi = h.model_info
-        return {
-            "version": __version__, "provider": h.provider.name, "model": h.model,
-            "model_info": {"context_window": h.config.context.context_window or mi.context_window,
-                           "max_output": mi.max_output, "input_price": mi.input_price, "output_price": mi.output_price,
-                           "currency": mi.currency},
-            "workspace": str(h.workspace_root), "mode": h.config.permissions.mode,
-            "tools": [{"name": t.name, "description": t.description, "effect": str(t.effect)} for t in h.tools],
-            "budget": h.config.budget.__dict__, "worker_id": h.worker_id,
-            "capabilities": {"web": web_info()},
-        }
-
-    def native_info() -> dict[str, Any] | None:
-        """声明过的模型侧联网（主模型对得上时才有）：给人看的名字、地区、看不看得到搜索、单价、未核实的地方。"""
-        spec = h.native_web
-        if spec is None:
-            return None
-        return {"name": spec.name, "label": spec.label, "region": spec.region, "observable": spec.observable,
-                "citations": spec.citations, "price_per_call": spec.price_per_call, "notes": spec.notes}
-
-    def web_info() -> dict[str, Any]:
-        """建会话前的联网选项：只给能力和后端名字，不给端点、密钥变量名。"""
-        level, why = h.web_ceiling()
-        native = native_info() if level != "off" else None
-        names = [b.name for b in h.web.usable()] if h.web is not None and level != "off" and native is None else []
-        w = h.config.web
-        return {"available": level != "off", "fetch_available": level == "fetch", "backends": names,
-                "default": clamp(w.default, level)[0], "reason": why, "via": "native" if native else "tools",
-                "native": native, "limits": {"searches": w.max_searches_per_run, "fetches": w.max_fetches_per_run}}
-
-    def web_settings() -> dict[str, Any] | None:
-        w = h.config.web
-        if not w.enabled and not h.native_search:
-            return None
-        level, why = h.web_ceiling()
-        backends = [{"name": b.name, "region": WEB_REGIONS.get(b.name, ""), "available": b.missing() is None,
-                     "reason": b.missing() or "", "priced": bool(b.price) or b.name == "searxng"}
-                    for b in (h.web.backends if h.web is not None else [])]
-        return {"enabled": w.enabled, "level": level, "reason": why, "default": w.default, "backends": backends,
-                "fetch_backend": w.fetch_backend, "fetch_scope": w.fetch_scope, "fetch_allow": list(w.fetch_allow),
-                "deny_domains": len(w.deny_domains),
-                "limits": {"max_searches_per_run": w.max_searches_per_run, "max_fetches_per_run": w.max_fetches_per_run,
-                           "max_results": w.max_results, "fetch_chars": w.fetch_chars},
-                "unpriced": h.web.unpriced() if h.web is not None and level != "off" else [],
-                "native_via_extra_body": bool(h.native_search), "native_keys": list(h.native_search),
-                "native": {"configured": w.native, "active": native_info(), "reason": h.native_web_reason},
-                "sandbox_network": h.config.permissions.sandbox_network,
-                "mcp_tools": sum(1 for t in h.tools if t.name.startswith("mcp__"))}
-
-    @app.get("/api/settings")
-    async def settings() -> dict[str, Any]:
-        """「环境与安全」页：当前生效的配置（只读）。改配置走 flywhl.toml 与信任确认，页面不提供写入口——
-        否则拿到控制台的人就能绕过信任机制给 Agent 放权。MCP 只给名字、工具数与注解策略：启动参数里常带密钥。"""
-        c, pc = h.config, h.config.permissions
-        names = [t.name for t in h.tools]
-
-        def mcp_entry(n: str, spec: dict[str, Any]) -> dict[str, Any]:
-            prefix = f"mcp__{n}__"
-            tools = [t for t in h.tools if t.name.startswith(prefix)]
-            argv = mcp_argv(spec)
-            return {"name": n, "transport": "stdio" if spec.get("command") else "http", "tools": len(tools),
-                    "trust_annotations": spec.get("trust_annotations") is True,
-                    "sandbox": h.confinement.scoped("mcp", n, spec).status(),
-                    "read_only": [t.name.removeprefix(prefix) for t in tools if str(t.effect) == "read"],
-                    "ignored_hints": sum(1 for t in tools if getattr(t, "ignored_hints", None)),
-                    # 供应链：引用的文件只给路径，没锁版本的只给包名（URL 里的账号、查询串去掉）——完整的启动参数里常带密钥
-                    "files": [str(f) for f in referenced_files(argv, mcp_base(spec, h.workspace_root), spec.get("env"))],
-                    "unpinned": unpinned_packages(argv, mcp_base(spec, h.workspace_root), spec.get("env"))}
-
-        return {
-            "workspace": str(h.workspace_root),
-            "model": {"provider": h.provider.name, "model": h.model, "fallback": list(c.fallback_models),
-                      "context_window": c.context.context_window or h.model_info.context_window,
-                      "max_output": h.model_info.max_output},
-            "permissions": {"mode": pc.mode, "on_ask": pc.on_ask, "approval_timeout": pc.approval_timeout,
-                            "rules": list(pc.rules), "baseline": len(MANAGED_BASELINE),
-                            "strip_secret_env": pc.strip_secret_env, "require_pinned": pc.require_pinned,
-                            "auto_approve": list(pc.auto_approve)},
-            "sandbox": h.confinement.status(),
-            "access": {"token": bool(token), "hosts": sorted(hosts)},
-            "hooks": [{"event": hc.event, "matcher": hc.matcher, "command": hc.command, "timeout": hc.timeout,
-                       "fail_closed": hc.closed, "env": sorted({*hc.env, *hc.pass_env}),   # 只给变量名
-                       "sandbox": h.confinement.scoped("hook", hc.event, {"sandbox": hc.sandbox, "sandbox_network": hc.sandbox_network,
-                                                                         "network_allow": hc.network_allow}).status(),
-                       "files": [str(f) for f in referenced_files(hc.command, h.workspace_root, hc.env)],
-                       "unpinned": unpinned_packages(hc.command, h.workspace_root, hc.env)} for hc in c.hooks],
-            "mcp": [mcp_entry(n, spec) for n, spec in c.mcp_servers.items()],
-            "budget": dict(c.budget.__dict__), "snapshots": c.snapshots, "verify_command": c.verify_command,
-            "tools": len(names), **({"web": web} if (web := web_settings()) is not None else {}),
-        }
-
-    # ------------------------------------------------------------------ 会话
-    @app.get("/api/sessions")
-    async def sessions(archived: bool = False) -> list[dict[str, Any]]:
-        out = []
-        for s in h.store.list_sessions(limit=200):
-            if bool(s.meta.get("archived")) != archived:
-                continue
-            runs = h.store.list_runs(s.id, limit=1)
-            out.append({"id": s.id, "title": s.title, "updated_at": s.updated_at, "mode": s.meta.get("mode"),
-                        "archived": archived, "last_run": runs[0].to_dict() if runs else None,
-                        "active_run": h.active_run_of(s.id)})
-        return out
-
-    @app.post("/api/sessions")
-    async def new_session(body: NewSession) -> dict[str, Any]:
-        """``capabilities.web`` 在这里定：clamp 到用户配置的上限，之后只能收紧。开工请求（/runs）不带能力，
-        免得每次开工都能放宽。"""
-        want = body.capabilities.web if body.capabilities is not None else None
-        if want is not None and want not in WEB_LEVELS:
-            raise HTTPException(400, f"capabilities.web 只能是 {'、'.join(WEB_LEVELS)}")
-        cap = h.web_capability(want)
-        s = h.create_session(body.title or "新会话", mode=body.mode, capabilities=cap)
-        out = {**s.to_dict(), "meta": {k: v for k, v in s.meta.items() if k not in _BULKY_META}}
-        if cap is not None:
-            out["capabilities"] = {"web": cap["web"], "requested": cap["requested"], "reason": cap["reason"]}
-        elif want not in (None, "off"):   # 没启用联网时照样回答“为什么没开”，其余字段与以前一样
-            out["capabilities"] = {"web": "off", "requested": want, "reason": h.web_ceiling()[1]}
-        return out
-
-    @app.patch("/api/sessions/{sid}/capabilities")
-    async def patch_capabilities(sid: str, body: Capabilities) -> dict[str, Any]:
-        """开工后只能收紧：放宽返回 409。收紧在下一次工具调用时生效（执行层每次都读最新值）。"""
-        session_or_404(sid)
-        if body.web not in WEB_LEVELS:
-            raise HTTPException(400, f"capabilities.web 只能是 {'、'.join(WEB_LEVELS)}")
+    async def project_harness(pid: str) -> Harness:
         try:
-            cap = h.set_capabilities(sid, body.web)
-        except PermissionError as e:
-            raise HTTPException(409, f"{e}") from None
-        return {"web": cap["web"], "requested": cap.get("requested"), "reason": cap.get("reason", "")}
+            return await projects.get(pid)
+        except KeyError:
+            raise HTTPException(404, f"项目不存在：{pid}") from None
+        except PoolFull as e:
+            raise HTTPException(503, str(e)) from None
+        except ValueError as e:   # 目录没了、数据目录冲突、项目配置自相矛盾
+            raise HTTPException(409, str(e)) from None
 
-    @app.get("/api/sessions/{sid}")
-    async def session_detail(sid: str) -> dict[str, Any]:
-        s = session_or_404(sid)
-        log = h.log(sid)
-        view = log.context()
-        runs = h.store.list_runs(sid, limit=50)
-        return {
-            "session": {**s.to_dict(), "meta": {k: v for k, v in s.meta.items() if k not in _BULKY_META}},
-            "messages": [m.to_dict() for m in log.messages()],
-            # 时间线：当前分支上的条目（消息 + 压缩摘要），UI 按它渲染，压缩点显示为折叠分隔线
-            "timeline": [{"id": e.id, "kind": e.kind, "run_id": e.run_id,
-                          **({"message": e.payload} if e.kind == "message" else {"payload": e.payload})}
-                         for e in log.path()],
-            "context_ids": view.entry_ids,
-            "compaction": view.compaction.payload if view.compaction else None,
-            "runs": [r.to_dict() for r in runs],
-            # 时间线按历史重绘时，值得留下的提示按运行补回（实时提示只在运行进行中出现）
-            "notices": h.store.list_notices([r.id for r in runs], KEPT_NOTICES),
-            "active_run": run_dict(ar) if (ar := h.active_run_of(sid)) else None,
-            "approvals": [approval_dict(a) for a in h.store.list_approvals("pending")],
-        }
+    def extra(x: Harness) -> dict[str, Any]:
+        term = {"enabled": True} if terminals is not None else {"enabled": False, "reason": terminal_off}
+        return {"projects": projects_info(projects, x),
+                "capabilities": {"files": {"enabled": True, "watch": file_events.mode}, "terminal": term}}
 
-    @app.patch("/api/sessions/{sid}")
-    async def patch_session(sid: str, body: SessionPatch) -> dict[str, Any]:
-        """重命名、归档。只改元数据：不刷新 updated_at，会话在列表里的位置不变。"""
-        s = session_or_404(sid)
-        fields: dict[str, Any] = {}
-        if body.title is not None:
-            title = " ".join(body.title.split())[:80]   # 折叠换行与连续空白：标题只占一行
-            if not title:
-                raise HTTPException(400, "标题不能为空")
-            fields["title"] = title
-        if body.archived is not None:
-            if body.archived and h.active_run_of(sid):
-                raise HTTPException(409, "会话正在运行，结束后再归档")
-            fields["meta"] = {**s.meta, "archived": body.archived}
-        h.store.update_session(sid, touch=False, **fields)
-        s = session_or_404(sid)
-        return {"id": s.id, "title": s.title, "archived": bool(s.meta.get("archived"))}
+    app.include_router(_api_router(default_harness, token=token, hosts=hosts, info_extra=extra, closing=closing), prefix="/api")
+    app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra, closing=closing),
+                       prefix="/api/p/{pid}")
+    app.include_router(projects_router(projects), prefix="/api")
+    app.include_router(files_router(default_harness), prefix="/api/fs")
+    app.include_router(files_router(project_harness), prefix="/api/p/{pid}/fs")
+    app.include_router(events_router(file_events), prefix="/api")
+    app.include_router(session_files_router(default_harness), prefix="/api")
+    app.include_router(session_files_router(project_harness), prefix="/api/p/{pid}")
+    if terminals is not None:
+        from .routes_terminal import terminal_router
 
-    @app.get("/api/sessions/{sid}/export")
-    async def export_session(sid: str, injected: bool = False) -> Response:
-        """当前分支的对话记录，Markdown 格式（给人读；可回放的轨迹见 /api/runs/{rid}/trajectory）。"""
-        s = session_or_404(sid)
-        name = re.sub(r"[\\/:*?\"<>|\s]+", "-", s.title).strip("-.")[:60] or s.id
-        return Response(session_markdown(h.store, sid, include_injected=injected),
-                        media_type="text/markdown; charset=utf-8",
-                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}.md"})
-
-    @app.get("/api/sessions/{sid}/tree")
-    async def session_tree(sid: str) -> list[dict[str, Any]]:
-        session_or_404(sid)
-        return h.log(sid).tree()
-
-    @app.get("/api/sessions/{sid}/context")
-    async def context_inspector(sid: str) -> dict[str, Any]:
-        """上下文检查器：模型此刻会看到什么、每部分占多少 token、离压缩阈值还有多远。"""
-        s = session_or_404(sid)
-        view = h.log(sid).context()
-        cm = ContextManager(h.config.context, h.model_info)
-        sp = s.meta.get("system_prompt", "")
-        pc = s.meta.get("project_context") or ""   # 不在历史里，但每次请求都带着，水位要算上
-        # 联网工具按会话钉住的名单算，与实际发出的请求一致：没开联网的会话不带它们；开工后收紧只是屏蔽，规格照样发送
-        pinned = set(s.meta.get("tools") or ())
-        specs = [t.spec() for t in h.tools if not t.egress or t.name in pinned]
-        stats = cm.estimate(view.messages, f"{sp}\n\n{pc}" if pc else sp, specs)
-        items = [{"id": m.id, "role": m.role, "kind": m.kind, "tool": m.tool_name, "tokens": message_tokens(m),
-                  "preview": (m.text or ", ".join(c.name for c in m.tool_calls))[:160]} for m in view.messages]
-        if pc:
-            items.insert(0, {"id": "project-context", "role": "user", "kind": "project_context", "tool": None,
-                             "tokens": estimate_tokens(pc), "preview": pc[:160]})
-        return {"stats": stats.to_dict(), "system_tokens": estimate_tokens(sp),
-                "tools_tokens": estimate_tokens(json.dumps(specs, ensure_ascii=False)),
-                "messages_tokens": sum(i["tokens"] for i in items), "items": items,
-                "system_prompt": sp, "compaction": view.compaction.payload if view.compaction else None}
-
-    @app.post("/api/sessions/{sid}/mode")
-    async def set_mode(sid: str, body: ModeBody) -> dict[str, Any]:
-        session_or_404(sid)
-        try:
-            h.set_mode(sid, body.mode)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        return {"ok": True, "mode": body.mode}
-
-    @app.post("/api/sessions/{sid}/runs")
-    async def start(sid: str, body: Prompt) -> dict[str, Any]:
-        session_or_404(sid)
-        try:
-            run = await h.start_run(sid, body.prompt)
-        except RuntimeError as e:
-            raise HTTPException(409, str(e))
-        return run_dict(run.id)
-
-    @app.post("/api/sessions/{sid}/branch")
-    async def branch(sid: str, body: BranchBody) -> dict[str, Any]:
-        session_or_404(sid)
-        try:
-            h.branch(sid, body.entry_id)
-        except (RuntimeError, KeyError) as e:
-            raise HTTPException(409, str(e))
-        return {"ok": True}
-
-    @app.post("/api/sessions/{sid}/compact")
-    async def compact(sid: str) -> dict[str, Any]:
-        session_or_404(sid)
-        try:
-            res = await h.compact(sid)
-        except RuntimeError as e:
-            raise HTTPException(409, str(e))
-        return {"ok": res is not None, "result": res}
-
-    @app.get("/api/sessions/{sid}/snapshots")
-    async def snapshots(sid: str) -> list[dict[str, Any]]:
-        ws = h.workspace(session_or_404(sid))
-        return await ws.shadow.log() if ws.shadow else []
-
-    @app.post("/api/sessions/{sid}/rollback")
-    async def rollback(sid: str, body: RollbackBody) -> dict[str, Any]:
-        s = session_or_404(sid)
-        if h.active_run_of(sid):
-            raise HTTPException(409, "会话正在运行，无法回滚")
-        ws = h.workspace(s)
-        if ws.shadow is None:
-            raise HTTPException(400, "未启用快照")
-        if not _SHA.fullmatch(body.sha):   # 原样拼进 git 参数：--output=… 这类选项能在任意位置写文件
-            raise HTTPException(400, "快照编号必须是 7–64 位十六进制 commit sha")
-        try:
-            changed = await ws.shadow.restore(body.sha)
-        except (RuntimeError, ValueError) as e:
-            raise HTTPException(400, f"回滚失败：{e}")
-        return {"ok": True, "changed": changed}
-
-    # ------------------------------------------------------------------ Run
-    @app.get("/api/runs")
-    async def runs(limit: int = 200, children: bool = False) -> list[dict[str, Any]]:
-        """跨会话的运行列表（运行记录页）。默认不含子代理的 Run——它们在父 Run 的 task 调用里查看。"""
-        titles: dict[str, str] = {}
-        out = []
-        for r in h.store.list_runs(limit=max(1, min(limit, 1000))):
-            if r.parent_run_id and not children:
-                continue
-            if r.session_id not in titles:
-                s = h.store.get_session(r.session_id)
-                titles[r.session_id] = s.title if s else ""
-            d = {k: v for k, v in r.to_dict().items() if k not in ("checkpoint", "config")}
-            d["session_title"] = titles[r.session_id]
-            d["active"] = r.id in h._active
-            out.append(d)
-        return out
-
-    @app.get("/api/runs/{rid}")
-    async def run_detail(rid: str) -> dict[str, Any]:
-        d = run_dict(rid)
-        d["steps"] = [st.__dict__ for st in h.store.list_steps(rid)]
-        return d
-
-    @app.post("/api/runs/{rid}/cancel")
-    async def cancel(rid: str) -> dict[str, Any]:
-        return {"ok": await h.cancel(rid, reason="用户在 Web UI 点击停止", by="web-user")}
-
-    @app.post("/api/runs/{rid}/pause")
-    async def pause(rid: str) -> dict[str, Any]:
-        return {"ok": await h.pause(rid)}
-
-    @app.post("/api/runs/{rid}/resume")
-    async def resume(rid: str) -> dict[str, Any]:
-        try:
-            await h.resume(rid)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(409, str(e))
-        return run_dict(rid)
-
-    @app.post("/api/runs/{rid}/retry")
-    async def retry(rid: str) -> dict[str, Any]:
-        """失败的 Run 从持久化的历史继续（attempt + 1），而不是从头再来。"""
-        try:
-            await h.retry(rid)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(409, str(e))
-        return run_dict(rid)
-
-    @app.post("/api/runs/{rid}/steer")
-    async def steer(rid: str, body: Steer) -> dict[str, Any]:
-        fn = h.follow_up if body.mode == "follow_up" else h.steer
-        if not fn(rid, body.text):
-            raise HTTPException(409, "Run 未在运行")
-        return {"ok": True}
-
-    @app.get("/api/runs/{rid}/trajectory")
-    async def trajectory(rid: str) -> JSONResponse:
-        if h.store.get_run(rid) is None:
-            raise HTTPException(404, "Run 不存在")
-        return JSONResponse(export_trajectory(h.store, rid), headers={
-            "Content-Disposition": f'attachment; filename="trajectory-{rid}.json"'})
-
-    @app.post("/api/runs/{rid}/replay")
-    async def replay(rid: str) -> dict[str, Any]:
-        from ..observe.replay import replay_run
-
-        # 页面上的回放只看报告，用完就删临时副本；要检查副本用 CLI 的 flywhl replay
-        rep = await replay_run(h.store, rid, config=h.config, base_tools=h.tools, keep_workspace=False)
-        return rep.to_dict()
-
-    @app.get("/api/runs/{rid}/events")
-    async def events(rid: str, request: Request, after: int = 0) -> StreamingResponse:
-        run_dict(rid)
-        try:
-            last = int(request.headers.get("last-event-id") or after or 0)
-        except ValueError:   # 坏掉的 Last-Event-ID：从头补发，不报 500
-            last = 0
-
-        async def gen():
-            # 有界队列：客户端读得慢时 pump 阻塞，背压传回 EventHub（其队列满了会触发 _LAGGED → 从库补齐）
-            q: asyncio.Queue = asyncio.Queue(256)
-
-            async def pump() -> None:
-                try:
-                    async for ev in h.subscribe(rid, last):
-                        await q.put(ev)
-                except asyncio.CancelledError:
-                    return  # 消费端已经退出（客户端断开）：不再放结束标记——队列满时阻塞的 put 会让任务永远卡住
-                await q.put(None)  # 正常结束：消费端还在读，阻塞式放入即可（背压）
-
-            task = asyncio.create_task(pump())
-            yield "retry: 1500\n\n"
-            try:
-                while True:
-                    try:
-                        ev = await asyncio.wait_for(q.get(), 15)
-                    except asyncio.TimeoutError:
-                        if await request.is_disconnected():
-                            break
-                        yield ": ping\n\n"
-                        continue
-                    if ev is None:
-                        yield "event: stream_end\ndata: {}\n\n"
-                        break
-                    yield f"id: {ev.seq}\nevent: {ev.type}\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False, default=str)}\n\n"
-            finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-
-        return StreamingResponse(gen(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-    # ------------------------------------------------------------------ 审批
-    @app.get("/api/approvals")
-    async def approvals(status: str = "pending") -> list[dict[str, Any]]:
-        return [approval_dict(a) for a in h.store.list_approvals(status or None)]
-
-    @app.get("/api/approvals/stats")
-    async def approvals_stats() -> dict[str, Any]:
-        """审批疲劳指标：最近 500 条审批记录现算（同类重复批准要逐条生成授权规则，不能无限制地往前翻）。"""
-        return approval_stats(h.store.list_approvals(None, limit=500), grant_key)
-
-    @app.post("/api/approvals/{aid}")
-    async def decide(aid: str, body: ApprovalBody) -> dict[str, Any]:
-        ok = h.resolve_approval(aid, body.approved, by="web-user", reason=body.reason,
-                                edited_args=body.edited_args, remember=body.remember)
-        if not ok:
-            raise HTTPException(409, "审批已被处理（超时、取消或重复提交）")
-        return {"ok": True}
+        app.include_router(terminal_router(project_harness, terminals), prefix="/api/p/{pid}")
 
     # ------------------------------------------------------------------ 静态资源
     @app.get("/")

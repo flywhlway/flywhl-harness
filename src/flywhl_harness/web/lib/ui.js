@@ -82,8 +82,12 @@ function trapFocus(root, e) {
  * 通用对话框。返回 Promise：确认时 resolve(onConfirm 的返回值 ?? true)，取消时 resolve(null)。
  * onConfirm 抛错时对话框保持打开，并在底部显示错误（例如表单校验失败）。
  */
+// 打开着的对话框，后开的在最后。键盘监听都挂在 document 的捕获阶段、按注册顺序触发，
+// 不看层级的话，叠在上面的确认框按 Esc 会先把底下那个关掉，Tab 的焦点陷阱也会互相抢
+const openDialogs = [];
+
 export function dialog({ title, desc = "", tone = "", iconName = "info", body = null, confirmText = "确定", cancelText = "取消",
-  danger = false, wide = false, onConfirm = null, hideCancel = false }) {
+  danger = false, wide = false, onConfirm = null, hideCancel = false, extra = [] }) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
     const id = "dlg-" + Math.random().toString(36).slice(2, 8);
@@ -98,6 +102,12 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
     const foot = h("div", { class: "dialog-foot" });
     const cancel = h("button", { class: "btn", type: "button" }, cancelText);
     const ok = h("button", { class: `btn ${danger ? "danger" : "primary"}`, type: "button" }, confirmText);
+    // extra：确认 / 取消之外的按钮（例如关闭未保存的文件时的“不保存”），点了直接以它的 value 关闭
+    for (const x of extra) {
+      const b = h("button", { class: `btn${x.danger ? " danger-outline" : ""}`, type: "button" }, x.label);
+      b.onclick = () => close(x.value);
+      foot.append(b);
+    }
     if (!hideCancel) foot.append(cancel);
     foot.append(ok);
     box.append(bodyEl, foot);
@@ -106,6 +116,7 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
 
     const close = (val) => {
       document.removeEventListener("keydown", onKey, true);
+      openDialogs.splice(openDialogs.indexOf(backdrop), 1);
       backdrop.remove();
       if (prev && prev.focus) prev.focus();
       resolve(val);
@@ -122,10 +133,13 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
       }
     };
     const onKey = (e) => {
+      if (openDialogs.at(-1) !== backdrop) return;   // 只有最上层的对话框响应键盘
+      if (e.key === "Escape" && openMenuState) return;   // 对话框里弹出的菜单在更上层：Esc 先关菜单
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(null); }
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); confirm(); }
       else trapFocus(box, e);
     };
+    openDialogs.push(backdrop);
     document.addEventListener("keydown", onKey, true);
     cancel.onclick = () => close(null);
     ok.onclick = confirm;
@@ -136,6 +150,11 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
 }
 
 export const confirmDialog = (opts) => dialog({ iconName: opts.danger ? "alert" : "info", tone: opts.danger ? "danger" : "", ...opts });
+
+/** 关闭或离开未保存的文件：resolve("save" | "discard" | null（取消）) */
+export const unsavedDialog = ({ title, desc, saveText = "保存", discardText = "不保存" }) =>
+  dialog({ title, desc, iconName: "alert", tone: "warning", confirmText: saveText, onConfirm: () => "save",
+    extra: [{ label: discardText, value: "discard", danger: true }] });
 
 /** validate(value) 返回非空字符串时，对话框保持打开并显示这段错误 */
 export function promptDialog({ title, desc, label, placeholder = "", value = "", multiline = true, confirmText = "确定", danger = false, help = "", validate = null }) {
@@ -173,7 +192,7 @@ export function closeMenu() {
 }
 
 /**
- * items: { label, desc?, icon?, checked?, danger?, onSelect } | "sep" | { head: "分组名" }
+ * items: { label, desc?, kbd?（快捷键提示，靠右）, icon?, checked?, danger?, disabled?, onSelect } | "sep" | { head: "分组名" }
  * 键盘：↑↓ 移动、Enter 选择、Esc 关闭；关闭后焦点回到触发按钮。
  */
 export function openMenu(anchor, items, { align = "end", label = "" } = {}) {
@@ -184,7 +203,7 @@ export function openMenu(anchor, items, { align = "end", label = "" } = {}) {
     if (it === "sep") { pop.append(h("div", { class: "menu-sep", role: "separator" })); continue; }
     if (it.head) { pop.append(h("div", { class: "menu-head" }, it.head)); continue; }
     const b = h("button", { class: `menu-item${it.danger ? " danger" : ""}`, role: it.checked != null ? "menuitemradio" : "menuitem", "aria-checked": it.checked != null ? String(!!it.checked) : null, type: "button", disabled: !!it.disabled });
-    b.innerHTML = `<span>${it.icon ? icon(it.icon) : ""}</span><span class="lbl">${esc(it.label)}</span><span class="check-mark">${it.checked ? icon("check") : ""}</span>${it.desc ? `<span class="desc">${esc(it.desc)}</span>` : ""}`;
+    b.innerHTML = `<span>${it.icon ? icon(it.icon) : ""}</span><span class="lbl">${esc(it.label)}</span><span class="check-mark">${it.checked ? icon("check") : it.kbd ? `<span class="menu-kbd">${esc(it.kbd)}</span>` : ""}</span>${it.desc ? `<span class="desc">${esc(it.desc)}</span>` : ""}`;
     b.onclick = () => { closeMenu(); anchor.focus(); it.onSelect?.(); };
     pop.append(b);
   }

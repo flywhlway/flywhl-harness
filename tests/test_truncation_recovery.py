@@ -122,7 +122,9 @@ async def test_a_session_poisoned_by_the_old_code_recovers_on_retry(ws):
     body = fake.bodies[0]
     assert not _invalid_assistants(body)
     assert body["messages"][2]["reasoning_content"] == "先列目录"   # 带工具调用的那条照常回传思考
-    assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+    # 只有思考和出错的两条不发，截断提醒于是紧跟工具结果，按 openai_compat 的约定并进那条工具结果
+    assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool", "user"]
+    assert body["messages"][3]["content"].startswith("a.txt") and "截断了" in body["messages"][3]["content"]
 
 
 async def test_the_retry_button_skips_the_thinking_only_message_too(ws):

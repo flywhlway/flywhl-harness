@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from typing import Any, Iterable
 
 TIMEOUT = 30.0                    # 单次搜索的上限：超过多半是灾难性回溯，或者搜索范围太大
@@ -44,6 +45,23 @@ async def grep_text(pattern: str, text: str, *, flags: int = 0, cap: int = 50, t
     """在一段文本里逐行搜索。返回 ``{"hits": [[行号, 行], ...], "total": 匹配总数}``（hits 最多 cap 条）。"""
     return await _run({"op": "text", "pattern": pattern, "flags": flags, "text": text, "cap": cap,
                        "line_chars": LINE_CHARS}, timeout)
+
+
+def _fold(s: str) -> str:
+    """同 ``policy.sensitive.fold``（这个文件要能脱离包单独运行，不能 import）：APFS 把 ``ſ`` 当 ``s``，只 lower 不够。"""
+    return s.lower() if s.isascii() else unicodedata.normalize("NFC", unicodedata.normalize("NFD", s).casefold())
+
+
+async def grep_paths(pattern: str, flags: int, root: str, paths: list[str], *, cap: int, withhold: Iterable[str],
+                     hidden: Iterable[str] = (), timeout: float | None = None) -> dict:
+    """在 root 下逐个搜索给定的相对路径（控制台的全局搜索：候选文件由调用方按忽略规则和敏感档筛好）。
+    返回 ``{"hits": [[路径, 行号, 片段, 片段起点列, [[起, 止], ...]], ...], "scanned": 扫描文件数, "capped": 是否到了上限}``，
+    起止是匹配在片段里的位置，供界面高亮（Python 与 JS 的正则语法不同，不能让前端自己再匹配一遍）。
+    候选（含路径中间的软链接目录）要指向 root 之内、真实路径不落在 ``withhold`` 清单里、相对 root 的各段也不是 ``hidden``
+    里的目录名（harness 数据目录）才读：链接可能指向项目外、凭证位置或 ``.flywhl/``。"""
+    return await _run({"op": "paths", "pattern": pattern, "flags": flags, "root": os.path.realpath(root), "paths": paths,
+                       "cap": cap, "withhold": list(withhold), "hidden": [_fold(h) for h in hidden],
+                       "max_bytes": MAX_FILE_BYTES, "line_chars": LINE_CHARS}, timeout)
 
 
 async def _run(request: dict[str, Any], timeout: float | None) -> dict:
@@ -85,7 +103,7 @@ def _search_files(req: dict, rx: re.Pattern) -> dict:
         if glob and not fnmatch.fnmatch(os.path.basename(path), glob):
             continue
         if check:
-            real = os.path.realpath(path).lower()
+            real = _fold(os.path.realpath(path))
             if any(fnmatch.fnmatchcase(real, g) for g in req["withhold"]):
                 withheld += 1
                 continue
@@ -105,6 +123,39 @@ def _search_files(req: dict, rx: re.Pattern) -> dict:
     return {"hits": hits, "scanned": scanned, "withheld": withheld}
 
 
+def _search_paths(req: dict, rx: re.Pattern) -> dict:
+    hits: list[list] = []
+    scanned = 0
+    cap, limit, width = req["cap"], req["max_bytes"], req["line_chars"]
+    root, hidden = req["root"], set(req.get("hidden", ()))
+    for rel in req["paths"]:
+        full = os.path.join(root, rel)
+        real = os.path.realpath(full)   # 每个候选都按真实路径核对：软链接（包括路径中间的软链接目录）可能指向项目外
+        if real != full and (not real.startswith(root + os.sep)
+                             or any(fnmatch.fnmatchcase(_fold(real), g) for g in req["withhold"])
+                             or any(_fold(seg) in hidden for seg in real[len(root) + 1:].split(os.sep))):
+            continue
+        try:
+            with open(real, "rb") as f:
+                data = f.read(limit + 1)
+        except OSError:
+            continue
+        if len(data) > limit or b"\x00" in data[:8192]:
+            continue
+        scanned += 1
+        for i, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+            spans = [m.span() for _, m in zip(range(20), rx.finditer(line)) if m.end() > m.start()]
+            if not spans:
+                continue
+            start = max(0, spans[0][0] - width // 3) if spans[0][1] > width else 0   # 匹配落在长行后部：片段从匹配前一点开始
+            piece = line[start:start + width]
+            hits.append([rel, i, piece, start, [[a - start, min(b, start + width) - start] for a, b in spans
+                                                if a < start + width]])
+            if len(hits) >= cap:
+                return {"hits": hits, "scanned": scanned, "capped": True}
+    return {"hits": hits, "scanned": scanned, "capped": False}
+
+
 def _search_text(req: dict, rx: re.Pattern) -> dict:
     hits: list[list] = []
     total = 0
@@ -119,7 +170,8 @@ def _search_text(req: dict, rx: re.Pattern) -> dict:
 def _main() -> None:
     req = json.loads(sys.stdin.buffer.read())
     rx = re.compile(req["pattern"], req["flags"])
-    result = _search_files(req, rx) if req["op"] == "files" else _search_text(req, rx)
+    op = req["op"]
+    result = _search_files(req, rx) if op == "files" else _search_paths(req, rx) if op == "paths" else _search_text(req, rx)
     sys.stdout.write(json.dumps(result, ensure_ascii=False))
 
 

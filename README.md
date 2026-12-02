@@ -51,7 +51,8 @@ flywhl serve -w agent-demo       # 打开终端打印的带令牌链接
 
 控制台包含：会话工作区（流式对话、工具调用卡片、带 diff 预览与可编辑参数的审批卡片、暂停 / 停止 / 继续 / 重试、插话与排队）、
 检查器（运行概览与状态流转、上下文水位、事件流与断线续传演示、会话分支与快照回滚）、跨会话的运行记录、审批收件箱、工具目录、
-会话重命名 / 归档 / 导出 Markdown、「环境与安全」页，以及命令面板（`⌘K` / `Ctrl+K`）。不依赖任何外部字体或 CDN，离线可用；明暗主题、键盘操作与屏幕阅读器均已适配。
+会话重命名 / 归档 / 导出 Markdown、「环境与安全」页、命令面板（`⌘K` / `Ctrl+K`），以及工作台：多项目切换、文件树、编辑器（冲突三方合并、快照对比）、
+集成终端，和右侧会话面板联动（`@` 引用文件、选区发到会话、代理改过的文件实时标出）。不依赖任何外部字体或 CDN，离线可用；明暗主题、键盘操作与屏幕阅读器均已适配。
 
 接入真实模型（默认 `deepseek:deepseek-flash`）：
 
@@ -64,6 +65,7 @@ flywhl chat --model kimi:kimi-k2.6   # 其它写法：dashscope:qwen3.8-flash、
 ```
 
 Anthropic 官方 SDK 是可选依赖：`pipx install 'flywhl-harness[anthropic]'`，之后用 `--model anthropic:claude-opus-5-5`。
+工作台的集成终端和递归文件监听也是可选依赖：`pipx install 'flywhl-harness[ide]'`。终端是你自己的 shell，不在沙箱里，默认只在回环地址上开，`--expose` 时要另加 `--terminal`，见[快速上手](docs/guide/quickstart.md)。
 
 网络默认只放行白名单，模型要装包时把主机加进去，比如 `--net-allow pypi.org --net-allow files.pythonhosted.org`。
 升级前看 [CHANGELOG](CHANGELOG.md) 的“行为变化”。
