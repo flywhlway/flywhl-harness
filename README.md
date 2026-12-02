@@ -170,21 +170,22 @@ CI（`.github/workflows/tests.yml`）在 Ubuntu × Python 3.11 / 3.12 / 3.13 与
 读不到真实家目录，原因见[事故复盘](docs/quality-audit/incident-2026-10-31.md)。
 要看覆盖率：`FLYWHL_COVERAGE=1 .venv/bin/python -m pytest -q`，再运行 `.venv/bin/python -m coverage report`。
 
-2026-11-18 的复现结果（0.3.0 的[发布门禁](docs/quality-audit/evidence/release-gate-0.3.0.md)）：
+2026-12-02 的复现结果（0.4.0 的[发布门禁](docs/quality-audit/evidence/release-gate-0.4.0.md)）：
 
 | 环境 | 离线用例 | 系统沙箱用例 |
 |---|---|---|
-| macOS，Python 3.11～3.13 | 各 2231 项通过，1 项跳过 | 各 37 项通过，7 项跳过 |
-| 一次性 Linux 容器，Python 3.11～3.13 | 各 2228 项通过，4 项跳过 | 各 32 项通过，12 项跳过 |
+| GitHub 的 macOS 运行器，Python 3.12 | 2920 项通过，1 项跳过 | 41 项通过，7 项跳过 |
+| 一次性 Linux 容器，Python 3.11～3.13 | 各 2907 项通过，14 项跳过 | 各 36 项通过，12 项跳过 |
 
 干净安装验收（`scripts/sandbox_acceptance.py`：装 wheel、不写配置）在这两个环境都是 23 项通过。
 
 ## 真实模型测试
 
-离线测试用脚本化模型验证 harness 的逻辑；协议细节与模型行为只有真实模型能回答。`tests/live/` 覆盖 38 个真实场景：
+离线测试用脚本化模型验证 harness 的逻辑；协议细节与模型行为只有真实模型能回答。`tests/live/` 覆盖 46 个真实场景：
 接入层（思考开关、前缀缓存、截断、错误分类、降级链与项目配置的降级链、多供应商、Anthropic 协议）、Agent 机制（多步工具、并行调用、审批与拒绝理由、
 Stop 验收、计划、规划模式、子代理契约、上下文压缩、预算收尾、提示注入、大结果句柄、跨供应商续聊）、运行时（流式中途取消、插话、
-暂停恢复、kill -9 接管、真实轨迹回放、Web API 端到端）、联网（DeepSeek 搜索与读取、本机直连读取、博查、带来源回答时效性问题）。默认不运行：
+暂停恢复、kill -9 接管、真实轨迹回放、Web API 端到端）、联网（DeepSeek 搜索与读取、本机直连读取、博查、带来源回答时效性问题）、技能与插件（模型自己加载并照做、`/名字` 带参数调用与回放、
+预授权到下一条人的输入为止、不可信项目的技能不能预授权、会话中途新增技能、插件技能与 hook、插件的 MCP 工具、控制台接口新建并运行技能）。默认不运行：
 
 ```bash
 .venv/bin/python -m pytest -m live tests/live                       # 读取 .env，没有密钥的用例自动跳过

@@ -1,5 +1,5 @@
 {
-  "整体": 89.95,
+  "整体": 90.1,
   "src/flywhl_harness/policy/permissions.py": 100.0,
   "src/flywhl_harness/policy/approvals.py": 100.0,
   "src/flywhl_harness/policy/hooks.py": 100.0,
@@ -7,9 +7,9 @@
   "src/flywhl_harness/tools/egress.py": 99.62,
   "src/flywhl_harness/tools/confine.py": 100.0,
   "src/flywhl_harness/tools/shell.py": 97.74,
-  "src/flywhl_harness/tools/fs.py": 99.4,
+  "src/flywhl_harness/tools/fs.py": 99.48,
   "src/flywhl_harness/agent/executor.py": 99.47,
-  "src/flywhl_harness/runtime/manager.py": 99.29,
+  "src/flywhl_harness/runtime/manager.py": 99.35,
   "src/flywhl_harness/net/client.py": 96.58,
   "src/flywhl_harness/net/exfil.py": 96.77,
   "src/flywhl_harness/tools/web.py": 90.64,
