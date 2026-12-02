@@ -6,6 +6,8 @@
   这只是给界面的提示（“agent 刚改了这个文件”），不参与任何权限判断。
 - **订阅**：客户端（一个浏览器页面）先连 ``GET /api/events?client=<cid>``，再 ``POST /api/events/{cid}/subscribe``
   报上每个项目展开的目录和打开的文件（整份替换）。只推送订阅范围内的变更：目录的直接子项、订阅的文件本身。
+- **订阅生效才应答**：订阅请求要等到“从现在起的改动一定会被发现”才返回——监听模式等监听建好，轮询模式等下一轮扫描
+  记下基线。客户端先读内容、后订阅，两者之间磁盘上的改动没有事件；应答之后它把新订阅的目录和文件再核对一遍，就不会漏。
 - **生命周期**：断线后订阅保留一段宽限期（刷新页面、网络抖动重连时不用重新订阅），过期就清掉；没有任何订阅的项目，
   它的 watcher 立刻停掉。所以反复订阅、断线重连都不会让 watcher 和任务越积越多（有测试）。
 - **不推送的东西**：``.git/`` 内部、harness 自己的数据（``.flywhl/`` 里除了 config.toml 和 skills/）、原子写的临时文件。
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
 CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 MAX_DIRS, MAX_FILES = 2000, 500
 QUEUE_SIZE = 512
+READY_MS = 250   # 监听模式下没有改动时多久返回一次：第一次返回就说明监听已经建好
 _CLOSE = object()
 _IGNORE_FILES = (".gitignore", ".git/info/exclude")
 
@@ -72,6 +75,12 @@ class ProjectWatcher:
         self.fallback_reason: str | None = None if watchfiles is not None or force_poll else "没有安装 watchfiles"
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._ready = asyncio.Event()   # 监听已经建好，或者已经改走轮询
+        self._kick = asyncio.Event()    # 轮询：有人要求马上扫一轮
+        self._tick = asyncio.Event()    # 轮询：每扫完一轮就 set，再换一个新的
+        self._force_dirs = False        # 轮询：下一轮不管间隔，目录也扫
+        self._seq = 0                   # 轮询：已经开始的轮数
+        self._scanned = 0               # 轮询：已经扫完的轮数
 
     def start(self) -> None:
         if self._task is None:
@@ -87,6 +96,29 @@ class ProjectWatcher:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
+
+    async def settle(self, timeout: float = 3.0) -> bool:
+        """等到“从现在起的改动一定会被发现”。超时或者 watcher 没在运行时返回 False。
+
+        监听模式等监听建好；轮询模式等一轮在此之后开始的扫描结束——它读到的订阅范围至少是此刻的，
+        新加进来的目录和文件在这一轮记下基线，之后的改动才比得出来。"""
+        if not self.running:
+            return False
+
+        # 用 asyncio.timeout 而不是 wait_for：Python 3.11 的 wait_for 会给被等的协程另起一个任务
+        try:
+            async with asyncio.timeout(timeout):
+                if self.mode == "watchfiles":
+                    await self._ready.wait()   # 监听起不来时也会被叫醒，那时 mode 已经是 poll
+                if self.mode == "poll":
+                    target = self._seq + 1
+                    self._force_dirs = True
+                    self._kick.set()
+                    while self._scanned < target:
+                        await self._tick.wait()
+        except TimeoutError:
+            return False
+        return True
 
     def _rel(self, path: str) -> str | None:
         try:
@@ -104,6 +136,7 @@ class ProjectWatcher:
                 raise
             except Exception as e:   # inotify watch 用完、FSEvents 起不来：降级，不让推送整个失效
                 self.mode, self.fallback_reason = "poll", f"监听失败，改为轮询：{e}"
+        self._ready.set()   # 叫醒在等监听建好的人：他们看到 mode 是 poll，会改等下一轮扫描
         await self._poll()
 
     async def _native(self) -> None:
@@ -114,8 +147,12 @@ class ProjectWatcher:
             rel = self._rel(path)
             return rel is not None and not _skip(rel)
 
+        # yield_on_timeout：没有改动时每 READY_MS 也返回一次（空的）。监听在第一次等待之前就建好了，
+        # 所以第一次返回（不管空不空）之后的改动一定收得到
         async for batch in watchfiles.awatch(self.root, stop_event=self._stop, debounce=self.debounce_ms, step=50,
-                                             watch_filter=keep, ignore_permission_denied=True, recursive=True):
+                                             watch_filter=keep, ignore_permission_denied=True, recursive=True,
+                                             rust_timeout=READY_MS, yield_on_timeout=True):
+            self._ready.set()
             out = []
             for change, path in batch:
                 rel = self._rel(path)
@@ -172,16 +209,27 @@ class ProjectWatcher:
         file_state: dict[str, tuple | None] = {}
         last_dirs = 0.0
         while not self._stop.is_set():
+            # 从这里到 to_thread 之间没有 await：settle() 看到的轮数和这一轮读到的订阅范围对得上
+            self._kick.clear()
+            self._seq += 1
+            seq = self._seq
             dirs, files = self.targets()
             now = time.monotonic()
-            scan_dirs = now - last_dirs >= self.dir_interval
+            scan_dirs = self._force_dirs or now - last_dirs >= self.dir_interval
+            self._force_dirs = False
             if scan_dirs:
                 last_dirs = now
             changes = await asyncio.to_thread(self._scan, set(dirs), set(files), dir_state, file_state, scan_dirs)
             if changes:
                 self.emit(list(dict.fromkeys(changes)))   # 目录扫描和文件 stat 可能报同一条：去重
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), min(self.file_interval, self.dir_interval))
+            self._scanned = seq
+            tick, self._tick = self._tick, asyncio.Event()
+            tick.set()
+            # 到点或者有人要求马上扫，就进下一轮；停止靠 stop() 取消这个任务。
+            # 不用 wait_for：它在 Python 3.11 上会另起一个任务，空闲的 watcher 就不止一个任务了
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(min(self.file_interval, self.dir_interval)):
+                    await self._kick.wait()
 
 
 @dataclass
@@ -206,9 +254,10 @@ class FileEvents:
     """SSE 客户端与项目 watcher 的登记处。一个应用一个。"""
 
     def __init__(self, pool: HarnessPool, *, grace: float = 30.0, force_poll: bool = False,
-                 clock: Callable[[], float] = time.monotonic, **watcher_opts: Any):
+                 clock: Callable[[], float] = time.monotonic, settle_timeout: float = 3.0, **watcher_opts: Any):
         self.pool = pool
         self.grace = grace
+        self.settle_timeout = settle_timeout
         self.force_poll = force_poll
         self.clock = clock
         self.watcher_opts = watcher_opts
@@ -262,8 +311,11 @@ class FileEvents:
             c.subs.pop(pid, None)
         await self._sync()
         w = self.watchers.get(pid)
+        # 订阅已经登记，再等监听对它生效：应答之后客户端会把新订阅的目录和文件核对一遍，
+        # 这样“读内容”到“订阅生效”之间的改动不会漏。ready 为 False 时客户端照样核对，只是不保证没有空窗
+        ready = await w.settle(self.settle_timeout) if w is not None and (d or f) else True
         return {"pid": pid, "dirs": len(d), "files": len(f), "mode": w.mode if w else self.mode,
-                "fallback_reason": w.fallback_reason if w else None}
+                "fallback_reason": w.fallback_reason if w else None, "ready": ready}
 
     def _ensure_reaper(self) -> None:
         if self._reaper is None or self._reaper.done():

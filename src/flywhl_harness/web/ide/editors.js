@@ -13,6 +13,7 @@ import { hasDraft } from "./drafts.js";
 import { paths } from "./fsapi.js";
 import { createViewer, snapTime } from "./preview.js";
 import { watch } from "./events.js";
+import { added, diskChange } from "./watchack.js";
 
 const LIVE = 8;
 let tabSeq = 0;
@@ -25,6 +26,7 @@ export class EditorArea {
     this.active = 0;
     this.closed = [];       // 最近关闭的，⌘⇧T 用
     this.listeners = new Set();
+    this.watched = new Set();   // 已经报给服务端的文件：新加进来的要在订阅生效后核对一遍
     this.addGroup();
     this.unDocs = wb.docs.onState((doc, type) => this.onDocState(doc, type));
     // 有未保存的修改时离开页面先提醒（≤1MB 的非敏感草稿刷新后还能恢复，但更大的、敏感文件的不能）
@@ -100,7 +102,30 @@ export class EditorArea {
   emit() {
     for (const fn of this.listeners) fn(this.activePath());
     this.persist();
-    watch(this.wb.pid, "tabs", { files: this.allPaths().slice(0, 500) });
+    const files = this.allPaths().slice(0, 500);
+    const fresh = added(this.watched, files);
+    this.watched = new Set(files);
+    watch(this.wb.pid, "tabs", { files }).then(() => this.recheck(fresh));
+  }
+
+  /**
+   * 文件是先读出来、后订阅的：两者之间磁盘上的改动没有事件。订阅生效后拿磁盘上现在的 stat 和打开时的比，
+   * 对不上就按一次外部变更处理（干净的缓冲区静默重载，有未保存修改的出冲突条）。
+   */
+  recheck(list) {
+    const want = new Set(list);
+    for (const g of this.groups) for (const t of g.tabs) {
+      const v = t.viewer;
+      if (!want.has(t.path) || !v || t.diff || t.deleted) continue;
+      Promise.resolve(v.ready).catch(() => {}).then(async () => {
+        if (t.viewer !== v || !v.stat) return;   // 标签关了、查看器换了，或者第一次加载就没读到（敏感文件、已经不存在）
+        let now = null;
+        try { now = await this.wb.fs.stat(t.path, v.reveal); } catch (e) { if (e.status !== 404) return; }
+        if (t.viewer !== v) return;
+        const change = diskChange(t.path, v.stat, now);
+        if (change) this.onFsEvent({ type: "fs", pid: this.wb.pid, changes: [change] });
+      });
+    }
   }
 
   allPaths() { return [...new Set(this.groups.flatMap((g) => g.tabs.map((t) => t.path)))]; }
