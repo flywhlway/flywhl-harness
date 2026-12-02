@@ -77,6 +77,8 @@ const P = {
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
   box: '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>',
   hook: '<path d="M8 3.5v9a4.5 4.5 0 0 0 9 0V10"/><path d="m14.5 12.5 2.5-2.5 2.5 2.5"/><circle cx="8" cy="3.5" r=".6"/>',
+  sliders: '<path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/>',
+  key: '<circle cx="8" cy="15.5" r="4"/><path d="m11 12.5 9-9M16.5 7l2.5 2.5M14 9.5l2 2"/>',
   coins: '<circle cx="9" cy="9" r="5.5"/><path d="M18.1 10.4a5.5 5.5 0 1 1-7.7 7.7"/><path d="M9 7v4M7.5 9h3"/>',
 };
 

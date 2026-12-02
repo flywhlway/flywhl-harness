@@ -269,6 +269,7 @@ args = ["examples/mcp_echo_server.py"]
 
 加载顺序：默认值 → 用户配置 `~/.flywhl/config.toml` → `flywhl.toml` → 环境变量（`FLYWHL_PROVIDER`、`FLYWHL_MODEL`、`FLYWHL_BASE_URL`、
 `FLYWHL_PERMISSION_MODE`……）→ 命令行参数。完整字段见 `src/flywhl_harness/config.py`，带注释的示例见仓库根目录的 `flywhl.toml.example`。
+用 `flywhl serve` 时，也可以在控制台的「配置」页改用户配置、保存密钥，保存后立即生效。
 
 联网工具 `web_search`、`web_fetch` 默认关闭。在用户配置里写 `[web] enabled = true` 后，每个会话开工前选“关闭 / 仅搜索 / 搜索并读取”；
 项目配置里的 `[web]` 只能收紧，详见 [06 工具](/core/tools)。

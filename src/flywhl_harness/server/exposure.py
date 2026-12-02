@@ -86,6 +86,19 @@ def terminal_policy(*, expose: bool, no_token: bool, terminal: bool, available: 
     return TerminalPolicy(True)
 
 
+def config_policy(*, expose: bool, no_token: bool, terminal: bool) -> str:
+    """配置界面能改到什么程度，与终端的开关矩阵一致：hook、MCP、关沙箱等于在宿主机上执行任意命令，与终端同一级权限。
+
+    - 没有访问令牌（``--no-token``）：只读；
+    - 对外监听而没有开终端（``--expose`` 不带 ``--terminal``）：放宽的设置不能改，其余照常；
+    - 其余（回环地址加令牌，或者已经对外开了终端）：全部能改，放宽的设置要逐条确认。"""
+    if no_token:
+        return "readonly"
+    if expose and not terminal:
+        return "safe"
+    return "full"
+
+
 def terminal_available() -> bool:
     """平台有伪终端、uvicorn 有可用的 WebSocket 实现。"""
     import importlib.util

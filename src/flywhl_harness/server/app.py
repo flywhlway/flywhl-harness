@@ -48,7 +48,8 @@ from .. import __version__
 from .._utils import estimate_tokens
 from ..agent.compaction import message_tokens
 from ..agent.context import ContextManager
-from ..config import WEB_LEVELS
+from ..config import WEB_LEVELS, flywhl_home
+from ..config_edit import redact_text
 from ..observe.export import session_markdown
 from ..observe.trace import export_trajectory
 from ..policy.bash_analyzer import analyze
@@ -58,6 +59,7 @@ from ..policy.supply_chain import mcp_argv, mcp_base, referenced_files, unpinned
 from ..runtime.capabilities import clamp
 from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
+from .routes_config import config_router
 from .routes_files import events_router, files_router, session_files_router
 from .routes_projects import projects_info, projects_router
 from .ws_guard import WebSocketGuard
@@ -314,8 +316,8 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
 
     @r.get("/settings")
     async def settings(h: Harness = Depends(dep)) -> dict[str, Any]:
-        """「环境与安全」页：当前生效的配置（只读）。改配置走 flywhl.toml 与信任确认，页面不提供写入口——
-        否则拿到控制台的人就能绕过信任机制给 Agent 放权。MCP 只给名字、工具数与注解策略：启动参数里常带密钥。"""
+        """「环境与安全」页：当前生效的配置（只读汇总）。修改走配置页（``routes_config``）：只写用户配置，放宽的设置要逐条确认，
+        对外监听时按暴露面限制；项目配置仍然只能经信任确认生效。MCP 只给名字、工具数与注解策略：启动参数里常带密钥。"""
         c, pc = h.config, h.config.permissions
         names = [t.name for t in h.tools]
 
@@ -345,15 +347,15 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
                             "strip_secret_env": pc.strip_secret_env, "require_pinned": pc.require_pinned,
                             "auto_approve": list(pc.auto_approve)},
             "sandbox": h.confinement.status(),
-            "access": {"token": bool(token), "hosts": sorted(hosts)},
-            "hooks": [{"event": hc.event, "matcher": hc.matcher, "command": hc.command, "timeout": hc.timeout,
+            "access": {"token": bool(token), "hosts": sorted(hosts), "token_path": str(flywhl_home() / "server_token")},
+            "hooks": [{"event": hc.event, "matcher": hc.matcher, "command": redact_text(hc.command), "timeout": hc.timeout,
                        "fail_closed": hc.closed, "env": sorted({*hc.env, *hc.pass_env}),   # 只给变量名
                        "sandbox": h.confinement.scoped("hook", hc.event, {"sandbox": hc.sandbox, "sandbox_network": hc.sandbox_network,
                                                                          "network_allow": hc.network_allow}).status(),
                        "files": [str(f) for f in referenced_files(hc.command, h.workspace_root, hc.env)],
                        "unpinned": unpinned_packages(hc.command, h.workspace_root, hc.env)} for hc in c.hooks],
             "mcp": [mcp_entry(n, spec) for n, spec in c.mcp_servers.items()],
-            "budget": dict(c.budget.__dict__), "snapshots": c.snapshots, "verify_command": c.verify_command,
+            "budget": dict(c.budget.__dict__), "snapshots": c.snapshots, "verify_command": redact_text(c.verify_command or "") or None,
             "tools": len(names), **({"web": web} if (web := _web_settings(h)) is not None else {}),
         }
 
@@ -675,11 +677,14 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
 
 def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None = None,
                allowed_hosts: Iterable[str] = (), pool: HarnessPool | None = None,
-               terminals: Any = None, terminal_off: str = "没有启用集成终端") -> FastAPI:
+               terminals: Any = None, terminal_off: str = "没有启用集成终端", config_policy: str = "full") -> FastAPI:
     """``allowed_hosts`` 追加到回环地址之外的可信主机名，不接受 ``"*"``。
 
     ``terminals`` 是 ``runtime.terminal.TerminalManager``：给了才挂终端接口，``terminal_off`` 是没给时界面上显示的原因。
-    开不开由 ``exposure.terminal_policy`` 决定（命令行负责），这里默认关。
+    开不开由 ``exposure.terminal_policy`` 决定（命令行负责），这里默认关。``config_policy`` 是配置界面能改到什么程度
+    （full / safe / readonly，见 ``routes_config``），同样由命令行按暴露面算出。
+
+    默认项目的 Harness 会被配置热更新换掉：请求一律经 ``projects.default`` 取当前的那个，不要留着 ``harness`` 的引用。
 
     ``harness`` 是默认项目，接口挂在 ``/api``；其余项目由 ``pool`` 按需打开，接口挂在 ``/api/p/{pid}``。
     不给 ``pool`` 时只服务默认项目（``/api/p/<默认项目>`` 也能用）：池里没有命令行覆盖项，不能替别的项目套用。"""
@@ -693,22 +698,17 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        await harness.start()
-        loop_task = None
-        if auto_recover:
-            recovered = await harness.recover(auto_resume=True)
-            if recovered:
-                print(f"[flywhl] 已恢复 {len(recovered)} 个中断的运行：{recovered}")
-            loop_task = asyncio.create_task(harness.recovery_loop())  # 之后周期性接管心跳过期的 Run
+        recovered = await projects.start_default(auto_recover=auto_recover)
+        if recovered:
+            print(f"[flywhl] 已恢复 {len(recovered)} 个中断的运行：{recovered}")
         projects.start()
+        projects.start_watch()   # 用户配置、密钥文件被外部修改时热更新
         yield
-        if loop_task:
-            loop_task.cancel()
         await file_events.aclose()   # 先停变更推送：watcher 不再盯着即将关闭的项目
         if terminals is not None:
             await terminals.aclose()   # 终端进程组先 SIGHUP，3 秒后 SIGKILL
         await projects.aclose()   # 按需打开的项目先关：同样在安全点暂停
-        await harness.aclose()  # 活动 Run 在安全点暂停，重启后自动继续
+        await projects.close_default()  # 活动 Run 在安全点暂停，重启后自动继续
 
     app = FastAPI(title="flywhl-harness", version=__version__, lifespan=lifespan)
     app.state.projects, app.state.file_events, app.state.terminals = projects, file_events, terminals
@@ -722,7 +722,6 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
         file_events.end_streams()
 
     app.state.begin_shutdown = begin_shutdown
-    h = harness
     # WebSocket 握手不经过下面的 HTTP 中间件：单独校验 Host、Origin 与令牌
     app.add_middleware(WebSocketGuard, hosts=hosts, token=token, cookie_name=TOKEN_COOKIE)
 
@@ -769,7 +768,7 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
         return await call_next(request)
 
     async def default_harness() -> Harness:
-        return h
+        return projects.default
 
     async def project_harness(pid: str) -> Harness:
         try:
@@ -790,6 +789,7 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     app.include_router(_api_router(project_harness, token=token, hosts=hosts, info_extra=extra, closing=closing),
                        prefix="/api/p/{pid}")
     app.include_router(projects_router(projects), prefix="/api")
+    app.include_router(config_router(projects, policy=config_policy), prefix="/api")
     app.include_router(files_router(default_harness), prefix="/api/fs")
     app.include_router(files_router(project_harness), prefix="/api/p/{pid}/fs")
     app.include_router(events_router(file_events), prefix="/api")

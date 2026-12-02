@@ -111,9 +111,15 @@ def projects_router(pool: HarnessPool) -> APIRouter:
             if body.digest != req.digest:
                 raise HTTPException(409, "digest 与启动时加载的配置不一致：请刷新后重新查看")
             record_trust(req)
-            pool.default_config_trust = None
+            if pool.default_loader is None:   # 没有加载参数：重建不了，重启后生效
+                pool.default_config_trust = None
+                pool.emit(pid, "trust-config")
+                return {**pool.describe(p), "restart_required": True}
+            st = await pool.apply(pid)   # 有运行时记成待应用，结束后自动重建
             pool.emit(pid, "trust-config")
-            return {**pool.describe(p), "restart_required": True}
+            if st.state == "failed":
+                raise HTTPException(409, f"已记下信任，但按新配置重建失败：{st.error}")
+            return {**pool.describe(p), "restart_required": False, "apply": st.to_dict()}
         h = pool.opened(pid)
         if h is not None and pool.busy(h):
             raise HTTPException(409, "项目里有正在运行的任务，结束后再确认")

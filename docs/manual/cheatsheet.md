@@ -27,6 +27,7 @@
 | `~/.flywhl/config.toml` | 用户配置，视为可信 |
 | `~/.flywhl/trusted.json` | 已信任的配置文件（路径 + SHA-256）和工作区（仓库根） |
 | `~/.flywhl/server_token` | Web 访问令牌（0600） |
+| `~/.flywhl/secrets.toml` | 在控制台「配置」页保存的密钥（0600），按环境变量名取值，环境变量优先 |
 | `<工作区>/.flywhl/` | 会话库、审批记录、影子 git 快照 |
 | `.env` | 各家密钥（含 `BOCHA_API_KEY`）与 `LLM_PRIMARY_MODEL`、`LLM_FALLBACK_MODEL` |
 

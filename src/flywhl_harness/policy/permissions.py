@@ -67,7 +67,7 @@ from typing import Any, Iterable
 
 from ..tools.base import Effect, Tool
 from .bash_analyzer import _ASSIGN, INTERPRETERS, RESERVED, SHELLS, WRAPPERS, analyze
-from .sensitive import CREDENTIAL_GLOBS, SECRET_HINT_GLOBS
+from .sensitive import CREDENTIAL_GLOBS, SECRET_HINT_GLOBS, flywhl_credentials
 
 
 class Decision(StrEnum):
@@ -190,7 +190,9 @@ class PermissionPolicy:
         self.workspace = workspace
         self.baseline = baseline
         parsed = [r if isinstance(r, Rule) else Rule.parse(r) for r in rules]
-        self.rules: list[Rule] = ([Rule.parse(r, "managed") for r in MANAGED_BASELINE] if baseline else []) + parsed
+        # FLYWHL_HOME 在别处时，令牌与密钥文件不在 */.flywhl/ 下：按实际目录补上同样的拒绝
+        home = [f"deny:{t}({g})" for g in flywhl_credentials() for t in _CONTENT_TOOLS]
+        self.rules: list[Rule] = ([Rule.parse(r, "managed") for r in (*MANAGED_BASELINE, *home)] if baseline else []) + parsed
         self.auto_rules = [r if isinstance(r, Rule) else auto_approve_rule(r) for r in auto_approve]
         self.outside_rules = list(approve_outside)
 

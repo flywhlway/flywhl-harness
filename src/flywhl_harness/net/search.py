@@ -21,7 +21,6 @@ no_content     读取服务取不到正文（404）       不重试
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -247,7 +246,11 @@ class WebService:
         from .backends import make_backend, make_fetcher
 
         self.cfg = cfg
-        self.env = os.environ if env is None else env
+        if env is None:   # 环境变量优先，其次是控制台里保存的密钥；不改 os.environ
+            from ..keystore import SecretEnv
+
+            env = SecretEnv()
+        self.env = env
         self.backends = backends if backends is not None else [make_backend(n, cfg, self.env) for n in cfg.backends]
         self.fetcher = fetcher if fetcher is not None else make_fetcher(cfg, self.env)
         self._client = client

@@ -213,7 +213,7 @@ args = ["examples/mcp_echo_server.py"]
 
 The workspace needs trusting once too: the terminal asks on the first run in a repository, `--trust` records it, and `--json` or piped runs neither ask nor trust. In an untrusted workspace, what the agent reads counts as untrusted content and later writes need a person, so a CI run on your own code should pass `--trust`.
 
-Load order: defaults, then the user config `~/.flywhl/config.toml`, then `flywhl.toml`, then environment variables (`FLYWHL_PROVIDER`, `FLYWHL_MODEL`, `FLYWHL_BASE_URL`, `FLYWHL_PERMISSION_MODE`, and others), then command-line arguments. The full field list is in `config.py`, and `flywhl.toml.example` at the repository root is a commented example.
+Load order: defaults, then the user config `~/.flywhl/config.toml`, then `flywhl.toml`, then environment variables (`FLYWHL_PROVIDER`, `FLYWHL_MODEL`, `FLYWHL_BASE_URL`, `FLYWHL_PERMISSION_MODE`, and others), then command-line arguments. The full field list is in `config.py`, and `flywhl.toml.example` at the repository root is a commented example. With `flywhl serve` you can also edit the user config and store API keys on the console's Config page; changes apply without a restart.
 
 The web tools `web_search` and `web_fetch` are off by default. After `[web] enabled = true` in the user config, each session picks off, search, or search and fetch before it starts. A project config can only tighten `[web]`. See [06 Tools](/en/core/tools).
 

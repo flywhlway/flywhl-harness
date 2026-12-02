@@ -223,6 +223,11 @@ def check_durability(value: Any) -> str:
     return value
 
 
+# 与 policy.hooks.HookEvent 一致（测试核对）；配置层不依赖策略层
+HOOK_EVENTS = ("session_start", "user_prompt_submit", "pre_tool_use", "post_tool_use", "stop", "subagent_stop",
+               "pre_compact", "run_end")
+
+
 @dataclass
 class HookConfig:
     """进程外命令 hook（协议与 Claude Code 兼容：stdin JSON，exit 2 阻断）。"""
@@ -243,6 +248,11 @@ class HookConfig:
     network_allow: list[str] | None = None
 
     def __post_init__(self) -> None:
+        # 事件名拼错的 hook 永远不会触发：守卫型 hook 等于没装，用户却以为装了。所以拼错直接报错
+        if self.event not in HOOK_EVENTS:
+            raise ValueError(f"hooks.event 只能是 {'、'.join(HOOK_EVENTS)}，实际是 {self.event!r}")
+        if not isinstance(self.command, str) or not self.command.strip():
+            raise ValueError("hooks.command 必须是非空字符串")
         _check_env("hooks.env", self.env)
         _check_str_list("hooks.pass_env", self.pass_env)
         _check_entry_sandbox("hooks", self.__dict__)
@@ -306,7 +316,8 @@ class HarnessConfig:
     # ------------------------------------------------------------------ 加载
     @classmethod
     def load(cls, path: str | Path | None = None, *, trust: Callable[[TrustRequest], bool] | None = None,
-             project_root: str | Path | None = None, **overrides: Any) -> "HarnessConfig":
+             project_root: str | Path | None = None, user_data: dict[str, Any] | None = None,
+             trace: dict[str, Any] | None = None, **overrides: Any) -> "HarnessConfig":
         """加载顺序（后者覆盖前者）：默认值 → 用户配置 → 项目配置 → 环境变量 → 显式参数。
 
         - 用户配置 ``~/.flywhl/config.toml``（目录见 ``flywhl_home()``）与 ``path`` 显式指定的文件视为可信；
@@ -317,14 +328,21 @@ class HarnessConfig:
           显式路径算可信，会跳过过滤），工作区也定为这个目录（显式给了 ``workspace`` 的除外）。不能与 ``path`` 同时给；
         - 两层文件里的 ``hooks`` 与 ``permissions.rules`` 是追加而不是替换：项目配置删不掉用户配置里的守卫 hook 与 deny 规则；
         - 显式参数只给了 ``provider``（不是 auto）时，前几层的模型若自带别家供应商（``deepseek:…``、只写供应商名、
-          演示模型名）就丢掉，改用该供应商的默认模型；不带供应商的模型名照常保留。
+          演示模型名）就丢掉，改用该供应商的默认模型；不带供应商的模型名照常保留；
+        - ``user_data`` 代替用户配置文件的内容（控制台保存前的试加载）；
+        - ``trace`` 给了就填上各层实际叠加的内容：``user``、``project``（过滤之后的）、``project_path``、
+          ``env``（{字段: 环境变量名}）、``explicit``，控制台据此标出每一项的来源。
         """
         if path and project_root is not None:
             raise ValueError("path 与 project_root 只能给一个：path 指定的文件按可信加载，project_root 下找到的要过滤")
         cfg = cls()
+        trace = trace if trace is not None else {}
         user_file = (flywhl_home() / "config.toml").resolve()
-        if user_file.is_file():
-            _merge(cfg, tomllib.loads(user_file.read_text(encoding="utf-8")), layer=True)
+        if user_data is None and user_file.is_file():
+            user_data = tomllib.loads(user_file.read_text(encoding="utf-8"))
+        if user_data:
+            _merge(cfg, user_data, layer=True)
+        trace["user"] = user_data or {}
         explicit = {k: v for k, v in overrides.items() if v is not None}
         base = Path(project_root).expanduser().resolve() if project_root is not None else Path()
         if project_root is not None:
@@ -339,6 +357,7 @@ class HarnessConfig:
                 data = _trusted_part(project.resolve(), raw, data, trust, _run_dir(cfg, data, explicit),
                                      cfg.permissions.auto_approve)
             _merge(cfg, data, layer=True)
+            trace["project"], trace["project_path"] = data, str(project.resolve())
         env_map = {
             "FLYWHL_PROVIDER": "provider",
             "FLYWHL_MODEL": "model",
@@ -349,23 +368,30 @@ class HarnessConfig:
             "FLYWHL_REASONING_EFFORT": "reasoning_effort",
             "FLYWHL_API_KEY_ENV": "api_key_env",
         }
+        from_env: dict[str, str] = {}
         for env, attr in env_map.items():
             if os.environ.get(env):
                 setattr(cfg, attr, os.environ[env])
+                from_env[attr] = env
         # 也接受 LLM_PRIMARY_MODEL / LLM_FALLBACK_MODEL（<provider>:<model> 写法的通用约定），FLYWHL_* 优先
         if not os.environ.get("FLYWHL_MODEL") and os.environ.get("LLM_PRIMARY_MODEL"):
             cfg.model = os.environ["LLM_PRIMARY_MODEL"]
+            from_env["model"] = "LLM_PRIMARY_MODEL"
         fallbacks = os.environ.get("FLYWHL_FALLBACK_MODELS") or os.environ.get("LLM_FALLBACK_MODEL")
         if fallbacks:
             cfg.fallback_models = [m.strip() for m in fallbacks.split(",") if m.strip()]
+            from_env["fallback_models"] = "FLYWHL_FALLBACK_MODELS" if os.environ.get("FLYWHL_FALLBACK_MODELS") else "LLM_FALLBACK_MODEL"
         if os.environ.get("FLYWHL_PERMISSION_MODE"):
             cfg.permissions.mode = os.environ["FLYWHL_PERMISSION_MODE"]
+            from_env["permissions.mode"] = "FLYWHL_PERMISSION_MODE"
+        trace["env"], trace["explicit"] = from_env, dict(explicit)
         if explicit.get("provider", "auto") != "auto" and "model" not in explicit:
             from .llm.profiles import pinned_provider   # 延迟导入：llm 包反过来依赖本模块
 
             # resolve 让模型自带的供应商优先于 provider：下层留下的 deepseek:… 会把显式的 provider=mock 改走
             if pinned_provider(cfg.model) not in (None, explicit["provider"]):
                 cfg.model = None
+                trace["env"].pop("model", None)
         _merge(cfg, explicit)
         check_web(cfg.web)
         return cfg
