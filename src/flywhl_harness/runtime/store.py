@@ -26,6 +26,7 @@ Event     细粒度事件流（带 seq）                        流式展示、
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -132,6 +133,10 @@ CREATE TABLE IF NOT EXISTS blobs(
   created_at REAL,
   expires_at REAL,
   PRIMARY KEY(scope, ref)
+);
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 """
 
@@ -282,7 +287,12 @@ class Store:
     def __init__(self, path: str | Path = ":memory:", *, durability: str = "full"):
         self.db_path = str(path)
         self.durability = check_durability(durability)
+        # 打开之前的 ctime：判断没有来源记录的库是不是旧版本建的（runtime/origin.py）。收紧权限、写库都会改它，所以先取
+        self.opened_ctime: float | None = None
         if self.db_path != ":memory:":
+            with contextlib.suppress(OSError):
+                st = os.stat(self.db_path)
+                self.opened_ctime = st.st_ctime if st.st_size else None
             Path(self.db_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _owner_only(Path(self.db_path))
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
@@ -294,8 +304,13 @@ class Store:
             for pragma in _DURABILITY_PRAGMAS[durability]:
                 self._conn.execute(f"PRAGMA {pragma}")
             self._conn.execute("PRAGMA foreign_keys=ON")
+            fresh = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone() is None
             self._conn.executescript(SCHEMA)
         self.blobs = BlobStore(self)
+        if fresh and self.db_path != ":memory:":
+            from .origin import stamp   # 延迟导入：origin 依赖 config 的用户目录
+
+            stamp(self)   # 本机新建的库：记下来源，之后被提交进仓库、拷到别处都认得出
 
     # ------------------------------------------------------------------ 事务
     @contextmanager
@@ -328,6 +343,16 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    # ================================================================== meta（库级的键值，例如来源记录）
+    def get_meta(self, key: str) -> Any:
+        rows = self._q("SELECT value FROM meta WHERE key=?", (key,))
+        return rows[0]["value"] if rows else None
+
+    def set_meta(self, key: str, value: str, *, replace: bool = True) -> bool:
+        """``replace=False`` 时已有的值不动，返回是否写入了。"""
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        return self._x(f"{verb} INTO meta(key, value) VALUES(?, ?)", (key, value)) > 0
 
     # ================================================================== sessions
     def create_session(

@@ -382,7 +382,7 @@ class ToolExecutor:
     def _evaluate(self, tool: Tool, args: dict[str, Any], publish: Any = None) -> PermissionResult:
         """权限判定，再叠加联网工具自己的范围与外传检查（只收紧：deny 直接拒绝，ask 把放行改成要确认）。"""
         rc = self.rc
-        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=rc.grants)
+        perm = rc.permissions.evaluate(tool, args, tainted=rc.tainted, grants=rc.grants, session=rc.session_id)
         pre = getattr(tool, "precheck", None) if tool.egress else None
         if pre is None or perm.decision == Decision.DENY:
             return perm

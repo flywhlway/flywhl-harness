@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -51,12 +52,21 @@ from ..tools.confine import Confinement
 from ..tools.registry import ToolRegistry
 from ..types import unpaired_tool_calls
 from .capabilities import clamp, current_web, session_native, session_web
+from .origin import DataWarning, check_data_dir
 from .session import SessionLog
 from .state import ACTIVE, IllegalTransition, RunStateMachine, RunStatus, TERMINAL, TransitionConflict
 from .store import RunRecord, SessionRecord, Store
 from .workspace import Workspace
 
 log = logging.getLogger(__name__)
+
+DATA_CHECK_TTL = 30.0   # 数据目录来源核对（git ls-files、来源记录）的结果复用多久
+_RUN_HERE = "不在这里开跑：要在那个目录里工作，把它添加为项目（或用 flywhl serve -w 指向它）后新建会话"
+
+
+class ForeignWorkspace(RuntimeError):
+    """会话库在工作区里，会话记录的工作区却在项目外：不在这里开跑、续跑或回放（判定见 ``Harness.foreign_workspace``）。"""
+
 
 _CLOSED = object()   # 枢纽关闭：Run 结束
 _LAGGED = object()   # 订阅者太慢被踢下线：需要从数据库补齐后重新订阅
@@ -173,8 +183,9 @@ class Harness:
         self, config: HarnessConfig | None = None, *, provider: Provider | None = None, model: str | None = None,
         tools: ToolRegistry | None = None, store: Store | None = None, hooks: HookBus | None = None,
         approval_resolver: Resolver | None = None, worker_id: str | None = None,
-        approve_outside: Iterable[str] = (),
+        approve_outside: Iterable[str] = (), memory_store: Any = None,
     ):
+        """``memory_store`` 给定时用它，不按配置打开用户的记忆目录（回放用：不碰用户真实的长期记忆）。"""
         self.config = config or HarnessConfig.load()
         self.approve_outside = [outside_rule(p) for p in approve_outside]   # 不进配置：配置文件写不了，见 cmd_run
         self.workspace_root = Path(self.config.workspace).expanduser().resolve()
@@ -186,6 +197,12 @@ class Harness:
         self.model = model or self.config.model or "flywhl-demo"
         self.model_info = provider.model_info(self.model)
         self.tools = tools if tools is not None else default_tools(self.config, self.data_dir)
+        # 长期记忆：存储在用户目录（见 memory/store.py）。工具排在最后：没开记忆的会话，工具名单与以前逐项相同
+        self.memory, self.memory_problem = self._open_memory(memory_store)
+        if tools is None and self.memory is not None:
+            from ..memory.tool import MemoryTool
+
+            self.tools.register(MemoryTool(self.config, self.memory))
         # 联网服务：注册了联网工具就用工具身上那一份（熔断、缓存只能有一份）；启用了但没有可用后端时也建一份，
         # 只用来说明“为什么不可用”
         self.web = next((t.service for t in self.tools if t.egress and getattr(t, "service", None) is not None), None)
@@ -221,9 +238,97 @@ class Harness:
         # 配置热更新时被新 Harness 替换：之后不再接受新的运行。拿着旧引用的请求不能在关掉的对象上起运行
         self.retired: str | None = None
         self.config_sig = ""   # 池算的“生效配置 + 密钥”摘要：没变就不重建
+        self._data_checked: tuple[float, DataWarning | None] | None = None
+        # 恢复时没有自动继续的 Run（工作区在项目外），空字符串代表“数据目录可疑、都不自动继续”：各记一次日志
+        self._held: set[str] = set()
 
     class Retired(RuntimeError):
         """这个 Harness 已被热更新替换。"""
+
+    def _open_memory(self, given: Any = None) -> tuple[Any, str | None]:
+        """(记忆存储, 不可用的原因)。
+
+        - 配置里写的目录要先建好、不在临时目录（``check_root``）：写错路径时不悄悄新建一个空目录；
+        - 落在项目目录里时停用：bash 沙箱能写工作区，就能绕过 memory 工具的校验改写记忆；
+        - 不在 ``FLYWHL_HOME`` 下时登记为受保护位置：文件工具、沙箱里的 bash 都读写不了（默认位置已在清单里）。"""
+        m = self.config.memory
+        if not m.enabled:
+            return None, "配置里关闭了长期记忆"
+        if given is not None:
+            return given, None
+        from ..memory.store import MemoryError, MemoryStore, check_root, memory_root
+        from ..policy.sensitive import protect
+
+        try:
+            root = check_root(m.dir) if m.dir else memory_root()
+        except MemoryError as e:
+            return None, str(e)
+        real = Path(os.path.realpath(root))
+        if real == self.workspace_root or real.is_relative_to(self.workspace_root):
+            return None, (f"记忆目录 {root} 在项目目录 {self.workspace_root} 里：bash 能直接改写它，绕过 memory 工具的校验。"
+                          "已停用长期记忆，请在配置里把 memory.dir 改到项目之外")
+        if m.dir:
+            protect(str(root), f"{root}/*", str(real), f"{real}/*")
+        return MemoryStore(root, self.workspace_root), None
+
+    def _memory_for_run(self, s: SessionRecord, path: list[Any]) -> dict[str, Any] | None:
+        """这次运行用的记忆：``{"digest", "update"?, 统计…}``，存进运行记录。正文在记忆目录的 ``.snapshots/`` 里，
+        不进会话库（会话库默认在工作区的 .flywhl/ 下，用户范围的记忆不该在每个项目里各留一份）。
+
+        快照按会话冻结（见 ``memory/context.py``）：会话元数据 ``memory`` 记着摘要、拍下时每条的版本、用户指令的版本、
+        拍下时最近一次压缩的条目 ID。没有任何记忆时返回 None：这样的运行与没有这个功能时一模一样。"""
+        cfg = self.config.memory
+        if not cfg.enabled:
+            return None
+        if self.memory is None:
+            return {"error": self.memory_problem} if self.memory_problem else None
+        from ..memory.context import changes, instructions_version, render_update
+        from ..memory.store import MemoryError
+
+        store = self.memory
+        if (ro := store.read_only) is not None:
+            return {"error": ro}
+        meta = dict(s.meta.get("memory") or {})
+        comp = next((e.id for e in reversed(path) if e.kind == "compaction"), None)
+        untrusted = not self.workspace_trusted(s.workspace)
+        try:
+            if not meta and path:
+                # 升级前就有历史的会话：不在中途往前缀里加东西（打碎缓存），等它下一次压缩再带上记忆
+                self._save_memory_meta(s, {"legacy": True, "compaction": comp})
+                return None
+            if meta.get("legacy") and meta.get("compaction") == comp:
+                return None
+            stale = (not meta or meta.get("legacy") or meta.get("compaction") != comp
+                     or meta.get("untrusted") != untrusted
+                     or meta.get("instructions") != instructions_version(store, cfg.user_instructions)
+                     or (meta.get("digest") and store.get_snapshot(meta["digest"]) is None))
+            ch = None if stale else changes(store, meta.get("seen") or {}, session=s.id, untrusted=untrusted)
+            if stale or ch.removed:   # 删掉的记忆不能还留在上下文里：重拍
+                return self._rebuild_memory(s, comp, untrusted)
+            rec: dict[str, Any] = {"digest": meta.get("digest", ""), **(meta.get("stats") or {})}
+            if ch.changed:
+                rec["update"] = store.put_snapshot(render_update(ch.changed))
+                rec["updates"] = len(ch.changed)
+            if ch.seen != meta.get("seen"):
+                self._save_memory_meta(s, {**meta, "seen": ch.seen})
+            return rec if rec["digest"] or rec.get("update") else None
+        except (OSError, MemoryError) as e:   # 记忆目录读不了（权限、磁盘）：这次运行不带记忆，不让它起不来
+            return {"error": f"读取长期记忆失败：{e}"}
+
+    def _rebuild_memory(self, s: SessionRecord, comp: str | None, untrusted: bool) -> dict[str, Any] | None:
+        from ..memory.context import build
+
+        cfg = self.config.memory
+        window = ContextManager(self.config.context, self.model_info).window
+        snap = build(self.memory, window=window, instructions=cfg.user_instructions, untrusted=untrusted)
+        digest = self.memory.put_snapshot(snap.text) if snap.text else ""
+        self._save_memory_meta(s, {"digest": digest, "seen": snap.seen, "instructions": snap.instructions,
+                                   "untrusted": untrusted, "compaction": comp, "stats": snap.stats})
+        return {"digest": digest, **snap.stats} if digest else None
+
+    def _save_memory_meta(self, s: SessionRecord, meta: dict[str, Any]) -> None:
+        s.meta["memory"] = meta   # 同一个对象之后还会被别处整体写回（_note_model_switch），先改它
+        self.store.update_session(s.id, meta=s.meta)
 
     def _check_live(self) -> None:
         if self.retired:
@@ -354,18 +459,44 @@ class Harness:
     def workspace(self, session: SessionRecord) -> Workspace:
         return self.workspace_at(session.workspace)
 
-    def foreign_workspace(self, session: SessionRecord) -> str | None:
-        """会话记录的工作区不在本项目里时返回原因（给控制台的快照、回滚接口用）。
+    def data_in_workspace(self) -> bool:
+        """数据目录（会话库所在处）落在工作区里。字面路径或解析后的路径有一个在就算：仓库可以提交一个指向别处的
+        ``.flywhl`` 软链接，那份会话库照样是仓库指定的。"""
+        root = self.workspace_root
+        return any(p == root or root in p.parents for p in (Path(os.path.abspath(self.data_dir)), self.data_dir.resolve()))
 
-        会话库放在工作区里（默认的 ``.flywhl/harness.db``）时，它可能是随仓库一起提交进来的，里面的会话可以写任意路径，
-        回滚就会在那里覆盖、删除文件。这种情况只认工作区根和它下面的目录；会话库在工作区之外（共用数据目录）时不限制。"""
-        root, data = self.workspace_root, self.data_dir.resolve()
-        if data != root and root not in data.parents:
+    def foreign_workspace(self, session: SessionRecord, doing: str = "不对它做快照操作") -> str | None:
+        """会话记录的工作区不在本项目里时返回原因（控制台的快照、回滚接口，以及开跑、续跑、回放都用它）。
+
+        会话库放在工作区里（默认的 ``.flywhl/harness.db``）时，它可能是随仓库一起提交进来的，里面的会话可以写任意路径：
+        回滚会在那里覆盖、删除文件，开跑时 agent 的工作区就是那个路径。这种情况只认工作区根和它下面的目录；
+        会话库在工作区之外（共用数据目录）时不限制。``doing`` 接在原因后面，说明这次拒绝了什么。"""
+        if not self.data_in_workspace():
             return None
+        root = self.workspace_root
         ws = Path(session.workspace).expanduser().resolve()
         if ws == root or root in ws.parents:
             return None
-        return f"这个会话记录的工作区 {ws} 不在本项目里（会话库可能是随仓库带进来的），不对它做快照操作"
+        return f"这个会话记录的工作区 {ws} 不在本项目里（会话库可能是随仓库带进来的），{doing}"
+
+    def refuse_foreign(self, session: SessionRecord, doing: str = _RUN_HERE) -> None:
+        """会话记录的工作区不在本项目里时抛 ``ForeignWorkspace``：开跑、续跑、回放之前调用。"""
+        if why := self.foreign_workspace(session, doing):
+            raise ForeignWorkspace(why)
+
+    def data_warning(self, *, refresh: bool = False) -> DataWarning | None:
+        """数据目录看起来是随仓库带进来的（被 git 跟踪、会话库不是本机建的，见 ``runtime/origin.py``）时返回说明。
+
+        结果复用 ``DATA_CHECK_TTL`` 秒。第一次核对时顺带认下旧版本建的库（补写本机的来源记录）。核对本身出错不挡运行。"""
+        t = time.monotonic()
+        if refresh or self._data_checked is None or t - self._data_checked[0] > DATA_CHECK_TTL:
+            try:
+                w = check_data_dir(self.workspace_root, self.data_dir, store=self.store)
+            except Exception as e:  # noqa: BLE001
+                log.warning("核对数据目录 %s 的来源失败：%s", self.data_dir, e)
+                w = None
+            self._data_checked = (t, w)
+        return self._data_checked[1]
 
     def workspace_at(self, path: str | Path) -> Workspace:
         """按路径取缓存里的 Workspace。控制台的文件服务也走这里：和 agent 用同一个实例，才共用影子仓库的锁，快照不会互相踩。"""
@@ -392,20 +523,28 @@ class Harness:
     def active_run_of(self, session_id: str) -> str | None:
         return next((rid for rid, a in self._active.items() if a.session_id == session_id), None)
 
-    async def start_run(self, session_id: str, prompt: str) -> RunRecord:
+    async def start_run(self, session_id: str, prompt: str, *, memory: dict[str, Any] | None = None) -> RunRecord:
+        """``memory`` 是要用的记忆（回放用录制时的那份，可以带 ``text`` / ``update_text``）；不给时按会话的快照算。"""
         self._check_live()
         s = self._session(session_id)
+        self.refuse_foreign(s)   # 先于建 Run：拒绝时不留下排队的孤儿记录
         if (busy := self.active_run_of(session_id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}：请用 steer / follow_up 追加输入，或等待其结束")
         warnings: list[str] = []
-        if not self.store.path(session_id) and self.hooks.has(HookEvent.SESSION_START):
+        path = self.store.path(session_id)
+        if not path and self.hooks.has(HookEvent.SESSION_START):
             out = await self.hooks.run(HookEvent.SESSION_START, HookInput(
                 event=HookEvent.SESSION_START, run_id="", session_id=session_id, cwd=s.workspace))
             warnings = out.warnings
             if out.additional_context:
                 prompt = f"{prompt}\n\n<system-reminder>\n{out.additional_context}\n</system-reminder>"
-        run = self.store.create_run(session_id, prompt, config={"model": self.model, "mode": s.meta.get("mode"),
-                                                                "replay": self._replay_settings(s)})
+        config = {"model": self.model, "mode": s.meta.get("mode"), "replay": self._replay_settings(s)}
+        snap = memory if memory is not None else self._memory_for_run(s, path)
+        if snap:   # 回放传 {} 表示“录制时没有快照”：不现拍
+            config["memory"] = snap
+        run = self.store.create_run(session_id, prompt, config=config)
+        if snap is not None and snap.get("error"):
+            self.store.append_event_next(run.id, E.NOTICE, {"level": "warn", "code": "memory_unavailable", "text": snap["error"]})
         self._offline_transition(run.id, RunStatus.QUEUED, "已创建，等待执行")
         self._hook_warnings(run.id, warnings)
         self._note_model_switch(run.id, s)
@@ -475,8 +614,24 @@ class Harness:
             harness=self, role=role, depth=depth, resume=resume, resume_note=resume_note,
             clear_watermark=int(s.meta.get("clear_watermark", 0)), blob_scope=blob_scope,
             tainted=bool(s.meta.get("tainted")),
+            **self._memory_texts(run),
         )
         return rc
+
+    def _memory_texts(self, run: RunRecord) -> dict[str, Any]:
+        """运行记录里只有摘要：正文从快照目录取。回放带着 ``text`` / ``update_text``（录制的正文或占位文本）。
+        快照已经没了（彻底删除过记忆、过期清理）时这次运行不带它。"""
+        mem = (run.config or {}).get("memory") or {}
+
+        def text(key: str, digest_key: str) -> str | None:
+            if mem.get(key) is not None:
+                return mem[key]
+            d = mem.get(digest_key)
+            return self.memory.get_snapshot(d) if d and self.memory is not None else None
+
+        ctx, upd = text("text", "digest"), text("update_text", "update")
+        return {"memory_context": ctx, "memory_digest": mem.get("digest", "") if ctx else "",
+                "memory_update": upd, "memory_update_digest": mem.get("update", "") if upd else ""}
 
     def _launch(self, run: RunRecord, s: SessionRecord, *, prompt: str | None, resume: bool = False,
                 resume_note: str | None = None) -> ActiveRun:
@@ -680,6 +835,7 @@ class Harness:
         if run_id in self._active:
             raise RuntimeError("该 Run 正在执行中")
         s = self._session(run.session_id)
+        self.refuse_foreign(s)
         if (busy := self.active_run_of(s.id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}")
         note = self._resume_note(run, s)
@@ -743,7 +899,15 @@ class Harness:
 
     # ================================================================== 崩溃恢复
     async def recover(self, auto_resume: bool = True) -> list[str]:
-        """接管心跳过期的 Run（其 Worker 已崩溃）。CAS 迁移本身就是 fencing：两个 Worker 同时接管只有一个成功。"""
+        """接管心跳过期的 Run（其 Worker 已崩溃）。CAS 迁移本身就是 fencing：两个 Worker 同时接管只有一个成功。
+
+        数据目录看起来是随仓库带进来的（``data_warning``）时只做标记、不自动继续，和没信任过的项目一样要人点“继续”；
+        会话工作区在项目外的 Run 一律不自动继续。"""
+        if auto_resume and (w := self.data_warning()) is not None:
+            if "" not in self._held:   # 恢复循环每隔几秒跑一次：只记一次
+                self._held.add("")
+                log.warning("中断的运行不自动继续：数据目录 %s 看起来是随仓库带进来的（项目卡片上有隔离办法）", w.data_dir)
+            auto_resume = False
         stale = self.store.stale_runs(tuple(ACTIVE), self.config.stale_after_seconds)
         recovered = []
         for run in stale:
@@ -768,7 +932,7 @@ class Harness:
                 self._offline_transition(run.id, RunStatus.INTERRUPTED, f"Worker {run.worker_id} 心跳超时",
                                          expect_version=run.version)
                 self._expire_approvals(run.id)
-                if auto_resume:
+                if auto_resume and self._runnable(run):
                     await self.resume(run.id)
             except Exception as e:
                 # 被别的 Worker 抢先接管（CAS 失败），或者这个会话还有任务在跑：不能让一个 Run 挡住后面的接管。
@@ -787,17 +951,26 @@ class Harness:
                     if self.active_run_of(s.id) is not None:    # 两个 Loop 不能写同一个会话日志：等下一轮
                         continue
                     started = any(e.run_id == run.id for e in self.store.path(s.id))
-                    if auto_resume:
+                    if auto_resume and self._runnable(run, s):
                         self._launch(run, s, prompt=None if started else run.prompt, resume=started,
                                      resume_note=self._resume_note(run, s) if started else None)
                     recovered.append(run.id)
                 elif run.status == RunStatus.PAUSED and (run.checkpoint or {}).get("paused_by") == "shutdown":
-                    if auto_resume:
+                    if auto_resume and self._runnable(run):
                         await self.resume(run.id)
                     recovered.append(run.id)
             except Exception as e:
                 log.warning("Run %s 没有接管成功：%s", run.id, e)
         return recovered
+
+    def _runnable(self, run: RunRecord, s: SessionRecord | None = None) -> bool:
+        """恢复时能不能自动继续：会话的工作区在项目外的不继续（每个 Run 只记一次日志），手动续跑同样会被拒绝。"""
+        s = s or self.store.get_session(run.session_id)
+        why = self.foreign_workspace(s, "恢复时没有自动继续") if s is not None else None
+        if why and run.id not in self._held:
+            self._held.add(run.id)
+            log.warning("Run %s：%s", run.id, why)
+        return why is None
 
     def _expire_approvals(self, run_id: str) -> None:
         for ap in self.store.list_approvals("pending", run_id):
@@ -930,7 +1103,8 @@ class Harness:
         if parent.tainted:   # 任务简报是父代理写的：污点不往下传，提示注入就能靠 task 绕开升级
             self.store.update_session(child_s.id, meta={**child_s.meta, "tainted": True})
             child_s = self._session(child_s.id)
-        child_tools = parent.tools.subset(tools, exclude=["task"] if parent.depth + 1 >= self.config.subagent_max_depth else [])
+        # 子代理没有长期记忆：它看不到用户说的话（用户原话核对不了），任务简报里该带的由父代理带
+        child_tools = parent.tools.subset(tools, exclude=["memory", *(["task"] if parent.depth + 1 >= self.config.subagent_max_depth else [])])
         budget = parent.budget.child(BudgetConfig(max_turns=max_turns, max_tool_calls=max_turns * 4))
         cancel = parent.cancel.child()  # 父取消 → 子取消
         contract, child_runs, attempt_prompt = None, [], prompt

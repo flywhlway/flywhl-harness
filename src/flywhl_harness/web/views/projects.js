@@ -1,9 +1,9 @@
 // 多项目：侧边栏顶部的项目切换器、“添加项目”对话框（目录补全）、工作区信任确认、项目管理。
 // 项目清单与信任记录都在服务端（~/.flywhl/projects.json、trusted.json），页面不缓存，每次打开菜单都重新取。
 import { api } from "../lib/api.js";
-import { $, debounce, esc, h } from "../lib/dom.js";
+import { $, copyText, debounce, esc, h } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
-import { confirmDialog, dialog, openMenu, promptDialog, toast } from "../lib/ui.js";
+import { confirmDialog, dialog, flashCopied, openMenu, promptDialog, toast } from "../lib/ui.js";
 
 const RECENT = 8;   // 菜单里最多列出的项目数，其余在“管理项目”里
 
@@ -33,10 +33,11 @@ export function renderSwitcher(app) {
   const others = (app.projects || []).filter((p) => p.id !== app.pid).reduce((n, p) => n + (p.pending_approvals || 0), 0);
   const untrusted = cur && !cur.trusted;
   btn.innerHTML = `${icon("folder", "sm")}<span class="name">${esc(name)}</span>`
-    + (untrusted ? `<span class="flag" data-tip="未信任：读到的文件算不可信内容">${icon("shieldAlert", "sm")}</span>` : "")
+    + (cur?.data_warning ? `<span class="flag" data-tip="会话库可能是随仓库带进来的：在“管理项目”里查看隔离办法">${icon("alert", "sm")}</span>`
+      : untrusted ? `<span class="flag" data-tip="未信任：读到的文件算不可信内容">${icon("shieldAlert", "sm")}</span>` : "")
     + (others ? `<span class="count" aria-label="其他项目有 ${others} 个待审批">${others}</span>` : "")
     + icon("chevronDown", "sm");
-  btn.setAttribute("aria-label", `当前项目：${name}${untrusted ? "（未信任）" : ""}。切换项目`);
+  btn.setAttribute("aria-label", `当前项目：${name}${untrusted ? "（未信任）" : ""}${cur?.data_warning ? "（会话库来源可疑）" : ""}。切换项目`);
   btn.title = cur?.root || app.info?.workspace || "";
 }
 
@@ -53,10 +54,12 @@ export async function openSwitcher(app, anchor) {
     if (p.pending_approvals) bits.push(`${p.pending_approvals} 个待审批`);
     if (!p.trusted) bits.push("未信任");
     if (p.warnings?.length) bits.push("配置待确认");
+    if (p.data_warning) bits.push("会话库来源可疑");
     items.push({ label: p.name + (p.default ? "（默认）" : ""), desc: bits.join(" · "), icon: p.pinned ? "lock" : "folder",
       checked: p.id === app.pid, onSelect: () => app.openProject(p.id) });
   }
   items.push("sep");
+  if (cur?.data_warning) items.push({ label: "会话库的隔离办法…", icon: "alert", onSelect: () => dataWarningDialog(cur) });
   if (cur && !cur.trusted) items.push({ label: "信任当前项目…", icon: "shieldAlert", onSelect: () => trustDialog(app, cur) });
   items.push({ label: "添加项目…", icon: "plus", onSelect: () => addProjectDialog(app) });
   items.push({ label: "管理项目…", icon: "layers", onSelect: () => manageProjects(app) });
@@ -114,8 +117,30 @@ export async function addProjectDialog(app) {
   if (!p) return null;
   toast(p.root, { title: `已添加项目：${p.name}`, tone: "success" });
   app.openProject(p.id);
+  if (p.data_warning) await dataWarningDialog(p);   // 先说清楚会话库的来路，再问要不要信任这些文件
   if (!p.trusted) await trustDialog(app, p);
   return p;
+}
+
+// ====================================================================== 随仓库带进来的数据目录
+/** 数据目录被 git 跟踪、会话库不是本机建的：说明后果，逐步给出隔离办法（命令可以复制）。页面不替人执行，也不删任何文件 */
+export async function dataWarningDialog(p) {
+  const w = p.data_warning;
+  const body = h("div", { class: "stack-3" });
+  body.innerHTML = `
+    <p>${esc(w.message)}</p>
+    <ol class="plain-list data-steps">${w.steps.map((s, i) => `<li><div>${i + 1}. ${esc(s.text)}</div>${s.cmd ? `
+      <div class="cmd-row"><code class="cmd">${esc(s.cmd)}</code>
+        <button class="btn ghost icon sm" type="button" data-copy="${i}" data-tip="复制命令" aria-label="复制第 ${i + 1} 步的命令">${icon("copy", "sm")}</button></div>` : ""}</li>`).join("")}</ol>
+    <p class="field-help">命令在项目根目录（标题下方的路径）里执行，只挪动、不删除。挪开之前，工作区在项目里的会话照常可用。</p>`;
+  body.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-copy]");
+    if (!b) return;
+    if (await copyText(w.steps[+b.dataset.copy].cmd)) flashCopied(b);
+    else toast("浏览器拒绝了剪贴板访问", { tone: "warning" });
+  });
+  await dialog({ title: "会话库可能是随仓库带进来的", iconName: "alert", tone: "danger", body, wide: true,
+    desc: p.root, confirmText: "知道了", hideCancel: true });
 }
 
 // ====================================================================== 信任
@@ -170,6 +195,7 @@ function projectCard(p, app, home) {
   return `<li class="project-card" data-pid="${esc(p.id)}">
     <div class="pc-head"><span class="pc-name">${esc(p.name)}</span>${badges}</div>
     <div class="pc-root mono" title="${esc(p.root)}">${esc(shortPath(p.root, home))}</div>
+    ${p.data_warning ? `<div class="callout danger"><span class="ic">${icon("alert", "sm")}</span><span class="callout-text">${esc(p.data_warning.message)}</span></div>` : ""}
     ${p.warnings?.length ? `<div class="callout warning"><span class="ic">${icon("alert", "sm")}</span><span class="callout-text">项目配置里有 ${p.warnings.length} 项设置需要信任才生效，目前已忽略。</span></div>` : ""}
     <div class="pc-actions">
       ${p.id !== app.pid ? `<button class="btn sm" type="button" data-pa="open">${icon("external", "sm")}打开</button>` : ""}
@@ -177,6 +203,7 @@ function projectCard(p, app, home) {
       <button class="btn sm ghost" type="button" data-pa="pin" aria-pressed="${p.pinned}">${icon("lock", "sm")}${p.pinned ? "取消置顶" : "置顶"}</button>`}
       ${p.trusted ? "" : `<button class="btn sm ghost" type="button" data-pa="trust">${icon("shieldCheck", "sm")}信任…</button>`}
       ${p.warnings?.length ? `<button class="btn sm ghost" type="button" data-pa="trust-config">${icon("shieldAlert", "sm")}查看配置…</button>` : ""}
+      ${p.data_warning ? `<button class="btn sm ghost" type="button" data-pa="data">${icon("alert", "sm")}隔离办法…</button>` : ""}
       ${p.default ? "" : `<button class="btn sm danger-outline" type="button" data-pa="remove"${busy ? ` disabled data-tip="${busy}"` : ""}>${icon("x", "sm")}移除</button>`}
     </div></li>`;
 }
@@ -211,6 +238,7 @@ export async function manageProjects(app) {
       } else if (act === "pin") await api.patch(path, { pinned: !p.pinned });
       else if (act === "trust") await trustDialog(app, p);
       else if (act === "trust-config") await trustConfigDialog(app, p);
+      else if (act === "data") await dataWarningDialog(p);
       else if (act === "remove") {
         const ok = await confirmDialog({ title: `从清单移除「${p.name}」？`, danger: true, confirmText: "移除",
           desc: "只从项目清单里拿掉，不删除任何文件。" });

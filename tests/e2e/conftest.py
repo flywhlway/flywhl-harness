@@ -65,7 +65,7 @@ def server(tmp_path: Path):
             log.close()
             pytest.fail("flywhl serve 没起来：\n" + (tmp_path / "serve.log").read_text(errors="replace")[-3000:])
         time.sleep(0.2)
-    yield SimpleNamespace(base=base, token=token, ws=ws, tmp=tmp, sentinel=tmp / "flywhl-e2e-sentinel")
+    yield SimpleNamespace(base=base, token=token, ws=ws, tmp=tmp, fhome=fhome, sentinel=tmp / "flywhl-e2e-sentinel")
     proc.send_signal(signal.SIGTERM)
     try:
         proc.wait(15)

@@ -14,6 +14,7 @@
 | `flywhl trace <run_id> -o trace.json` | 导出轨迹 |
 | `flywhl export <会话ID> [-o 文件] [--injected]` | 会话导出为 Markdown；`--injected` 附带注入给模型的提醒 |
 | `flywhl tools` / `flywhl doctor [模型…]` | 工具与副作用等级 / 模型接入自检 |
+| `flywhl memory list \| show <名字> \| path \| rm <名字> \| export <文件> \| projects \| adopt <键>` | 长期记忆：查看、删除（进回收站）、备份、认领搬家前的项目记忆 |
 
 通用参数：`-w` 工作区，`-c` 可信配置文件，`--trust` 信任工作区和项目配置，`--model`、`--provider`，`--env-file`，`--mode`，`-y` 自动批准，`--sandbox auto|off|macos|linux`，`--network allow|deny|allowlist`，`--net-allow 主机`（可重复，隐含 allowlist），`--thinking` 显示思考过程。
 
@@ -28,6 +29,8 @@
 | `~/.flywhl/trusted.json` | 已信任的配置文件（路径 + SHA-256）和工作区（仓库根） |
 | `~/.flywhl/server_token` | Web 访问令牌（0600） |
 | `~/.flywhl/secrets.toml` | 在控制台「配置」页保存的密钥（0600），按环境变量名取值，环境变量优先 |
+| `~/.flywhl/AGENTS.md` | 用户指令：你自己写的全局约定，所有项目都带上 |
+| `~/.flywhl/memory/` | 长期记忆：`user/`、`projects/<键>/`，各带 `.trash/`（30 天） |
 | `<工作区>/.flywhl/` | 会话库、审批记录、影子 git 快照 |
 | `.env` | 各家密钥（含 `BOCHA_API_KEY`）与 `LLM_PRIMARY_MODEL`、`LLM_FALLBACK_MODEL` |
 
@@ -48,6 +51,7 @@
 | `permissions.sandbox` / `sandbox_network` / `strip_secret_env` | `auto` / `auto`（有沙箱时是空白名单的 `allowlist`）/ true |
 | `web.enabled` / `default` / `fetch_scope` | false / `off` / `ask` |
 | `web.backends` / `fetch_backend` / `max_searches_per_run` / `max_fetches_per_run` | `["deepseek"]` / `deepseek` / 60 / 30 |
+| `memory.enabled` / `auto_save` / `user_instructions` / `dir` | true / true / true / 空（`~/.flywhl/memory`） |
 
 ## 规则语法
 

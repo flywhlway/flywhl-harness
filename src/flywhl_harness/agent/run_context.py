@@ -53,6 +53,10 @@ class RunContext:
     inbox: "Inbox"
     system_prompt: str
     project_context: str | None = None                      # 项目指令通道的内容，会话创建时冻结
+    memory_context: str | None = None                       # 长期记忆快照：按会话冻结，排在项目指令之后（见 memory/context.py）
+    memory_digest: str = ""                                 # 快照的摘要：导出时省略了正文，回放靠它比对指纹
+    memory_update: str | None = None                        # 别处新增、修改的记忆：追加在这次运行的输入后面
+    memory_update_digest: str = ""
     workspace_trusted: bool = False                         # 用户信任过这个工作区：没信任过时，读到的文件算不可信内容
     # 状态迁移回调（running ↔ waiting_human），由运行时注入
     set_status: Callable[[str, str], Awaitable[None]] = field(default=None)  # type: ignore[assignment]

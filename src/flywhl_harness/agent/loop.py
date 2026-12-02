@@ -58,6 +58,16 @@ OUTPUT_BOOST_CAP = 65_536   # 截断后自动提高输出上限的天花板：�
 EMPTY_REPLY_NUDGES = 1      # 回合结束却没有正文时追问几次（每个 Run 合计）：追问过仍然没有，就不是“没注意”了
 
 
+FLUSH_RATIO = 0.85   # 水位到压缩阈值的这个比例时提醒转存
+FLUSH_MARK = "较早的对话会被压缩成摘要"
+# 措辞要具体到“回答之前先存”和怎么判断：真实模型对只说“现在存下来”的提醒，会先把眼前的问题答完，回合结束就压缩了
+FLUSH_NOTE = ("上下文已用到压缩水位的 {pct}%，这一轮结束后" + FLUSH_MARK + "，对话细节会丢。"
+              "继续之前先回看这次会话里用户说过的话：凡是要长期遵守的偏好或纠正（“以后……”“一律……”“别再……”），"
+              "或者以后用得上、又不能从代码直接看出来的项目事实，只要开头的 <memory-context> 里还没有，"
+              "就先调用 memory 的 save 存下来（偏好的 evidence 逐字摘录用户原话），再接着做手头的事。"
+              "确实没有就忽略这条提醒，也不要在回复里提到它。")
+
+
 @dataclass
 class Outcome:
     status: str
@@ -133,6 +143,8 @@ class AgentLoop:
                 yield ev
             if self.outcome is not None:
                 return
+            if rc.memory_update:   # 会话开始之后别处新增、修改的记忆：追加进历史，不动前缀（见 memory/context.py）
+                yield self._append(user_message(rc.memory_update, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_update_digest))
         # 修复/恢复：上一次中断遗留的、尚未得到结果的工具调用（崩溃恢复的关键一步）。
         # 必须先于恢复说明处理：tool 结果要紧跟在它的 assistant 调用之后，中间插入任何 user 消息
         # 都会让 OpenAI 兼容协议拒绝请求，也会让 prepare_history 把真实结果当作孤立结果丢弃。
@@ -321,11 +333,39 @@ class AgentLoop:
         if self.rc.pause_requested:
             raise RunPaused()
 
+    def _memory_flush_nudge(self, view: Any, stats: Any) -> bool:
+        """快到压缩水位时提醒一次：用户说过的长期偏好、发现的项目事实，现在存进长期记忆。返回这次是否发了提醒。
+
+        压缩之后较早的对话只剩摘要，这是短期记忆转存到长期记忆的最后时机（Claude API 的 context editing 在清理前
+        也这样提醒）。两次压缩之间只提醒一次：提醒是落盘的消息，看上一次压缩之后的历史里有没有，跨运行也不会重复。
+        存不了的时候不提醒，白白占一轮：子代理（没有 memory 工具）、plan 模式（写入一律拒绝）、关了 auto_save、
+        会话有污点而且没人值守（写入要人当场确认，无人值守时直接拒绝）。"""
+        rc = self.rc
+        m = rc.config.memory
+        if rc.role != "main" or "memory" not in rc.tools or not (m.enabled and m.auto_save):
+            return False
+        if rc.permissions.mode.value == "plan" or (rc.tainted and getattr(rc.approvals, "on_ask", "wait") != "wait"):
+            return False
+        if not rc.context.cfg.auto_compact or stats.tokens < int(stats.compact_at * FLUSH_RATIO):
+            return False
+        for e in reversed(rc.log.path()):   # 按会话路径上的先后找，不比时间戳：回放会重写条目，时间戳不再有先后
+            if e.kind == "compaction":
+                break
+            if e.kind == "message" and (e.payload.get("meta") or {}).get("kind") == MsgKind.REMINDER \
+                    and any(FLUSH_MARK in str(b.get("text", "")) for b in e.payload.get("content") or []):
+                return False
+        rc.remind(FLUSH_NOTE.format(pct=min(99, int(stats.tokens * 100 / max(stats.compact_at, 1)))))
+        return True
+
     async def _maybe_compact(self, force: bool = False) -> AsyncIterator[Event]:
         rc = self.rc
         view = rc.log.context()
         stats = rc.context.estimate(view.messages, self._prefix(), rc.tools.specs())
+        nudged = self._memory_flush_nudge(view, stats)
         if not force and not rc.context.should_compact(stats):
+            return
+        if nudged and not force and stats.tokens < min(stats.window * 0.95, stats.window - rc.context.cfg.reserve_tokens):
+            # 一轮并行读就能从八成多跳过压缩线：提醒和压缩撞在同一轮，提醒就白发了。先让模型存一轮，下一轮再压缩
             return
         skipped_at = rc.state.get("compact_skipped_at")
         if not force and skipped_at is not None and stats.tokens < skipped_at * 1.15:
@@ -367,7 +407,17 @@ class AgentLoop:
 
     def _prefix(self) -> str:
         """每次请求都带上的固定内容，估算上下文水位时算在一起。"""
-        return f"{self.rc.system_prompt}\n\n{self.rc.project_context}" if self.rc.project_context else self.rc.system_prompt
+        return "\n\n".join(p for p in (self.rc.system_prompt, self.rc.project_context, self.rc.memory_context) if p)
+
+    def _prefix_messages(self) -> list[Message]:
+        """不进历史、每次请求都排在最前面的消息：项目指令，然后是长期记忆快照。压缩碰不到它们，前缀缓存也不受影响。"""
+        rc = self.rc
+        out = []
+        if rc.project_context:
+            out.append(user_message(rc.project_context, kind=MsgKind.PROJECT_CONTEXT))
+        if rc.memory_context:
+            out.append(user_message(rc.memory_context, kind=MsgKind.MEMORY_CONTEXT, digest=rc.memory_digest))
+        return out
 
     async def _call_model(self, *, purpose: str = "turn", tool_choice: str = "auto") -> AsyncIterator[Event]:
         rc = self.rc
@@ -379,8 +429,7 @@ class AgentLoop:
             rc.clear_watermark = wm
             self._save_session_meta(clear_watermark=wm)
             yield self._ev(E.NOTICE, level="info", code="clear_tool_results", text=f"已清理第 {wm} 条之前的大工具结果")
-        if rc.project_context:   # 不进历史：压缩碰不到它；每次都排在最前面：前缀缓存不受影响
-            messages = [user_message(rc.project_context, kind=MsgKind.PROJECT_CONTEXT), *messages]
+        messages = [*self._prefix_messages(), *messages]
         native, native_opts = self._native_request(purpose)
         meta: dict[str, Any] = {"role": rc.role, "run_id": rc.run_id, "session_id": rc.session_id}
         max_tokens = int(rc.state.get("max_tokens") or rc.config.max_tokens)

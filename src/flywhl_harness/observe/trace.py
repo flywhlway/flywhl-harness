@@ -16,15 +16,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ..events import E, Event
+from ..memory.context import OMITTED
 from ..runtime.store import Store
-from ..types import Message
+from ..types import Message, MsgKind
 
 
-def export_trajectory(store: Store, run_id: str, *, include_children: bool = True) -> dict[str, Any]:
+def export_trajectory(store: Store, run_id: str, *, include_children: bool = True, include_memory: bool = False,
+                      memory_lookup: Callable[[str], str | None] | None = None) -> dict[str, Any]:
+    """``include_memory=False``（默认）时不带长期记忆的正文：运行记录里本来就只有摘要，历史里注入的记忆消息换成占位文本。
+    轨迹是拿来分享的（报问题、基准数据包），记忆里是用户的个人偏好和别的项目的事实。回放按摘要比对指纹，照样能判断分叉。
+    ``include_memory=True`` 时用 ``memory_lookup``（摘要 → 正文，通常是 ``MemoryStore.get_snapshot``）把正文补进运行记录。
+    模型用 memory 工具查看的结果是对话的一部分，照常导出。"""
     run = store.get_run(run_id)
     if run is None:
         raise KeyError(run_id)
@@ -35,8 +41,20 @@ def export_trajectory(store: Store, run_id: str, *, include_children: bool = Tru
               [e for e in store.list_entries(run.session_id) if e.run_id == run_id]
     # 同一会话里前几次 Run 留下的条目：它们是这次 Run 的上下文，回放时要先铺好
     first = next((i for i, e in enumerate(path) if e.run_id == run_id), 0)
-    history = [{"id": e.id, "kind": e.kind, "payload": e.payload} for e in path[:first] if e.kind in ("message", "compaction")]
-    messages = [e.payload for e in entries if e.kind == "message"]
+    def scrub(payload: dict[str, Any]) -> dict[str, Any]:
+        if include_memory or (payload.get("meta") or {}).get("kind") != MsgKind.MEMORY_CONTEXT:
+            return payload
+        return {**payload, "content": [{"type": "text", "text": OMITTED}]}
+
+    def scrub_event(ev: dict[str, Any]) -> dict[str, Any]:
+        msg = (ev.get("data") or {}).get("message")
+        if not isinstance(msg, dict):
+            return ev
+        return {**ev, "data": {**ev["data"], "message": scrub(msg)}}
+
+    history = [{"id": e.id, "kind": e.kind, "payload": scrub(e.payload) if e.kind == "message" else e.payload}
+               for e in path[:first] if e.kind in ("message", "compaction")]
+    messages = [scrub(e.payload) for e in entries if e.kind == "message"]
     # 指纹与回放时的模型调用一一对齐：只保留最终落盘为有效 assistant 消息的那些调用
     # （出错 / 被中止的调用在回放时不会重演；压缩调用走单独的摘要序列）
     replayable = {m.get("id") for m in messages if m.get("role") == "assistant"
@@ -44,10 +62,20 @@ def export_trajectory(store: Store, run_id: str, *, include_children: bool = Tru
     fingerprints = [ev.data["fingerprint"] for ev in events
                     if ev.type == E.MESSAGE_START and ev.data.get("fingerprint")
                     and ev.data.get("purpose") != "compaction" and ev.data.get("message_id") in replayable]
-    children = [export_trajectory(store, r.id) for r in store.child_runs(run_id)] if include_children else []
+    children = [export_trajectory(store, r.id, include_memory=include_memory, memory_lookup=memory_lookup)
+                for r in store.child_runs(run_id)] if include_children else []
+    run_d = run.to_dict()
+    mem = (run_d.get("config") or {}).get("memory")
+    if isinstance(mem, dict):
+        mem = {k: v for k, v in mem.items() if k not in ("text", "update_text")}   # 回放产生的运行可能带着正文
+        if include_memory and memory_lookup is not None:
+            for key, dkey in (("text", "digest"), ("update_text", "update")):
+                if mem.get(dkey) and (t := memory_lookup(mem[dkey])) is not None:
+                    mem[key] = t
+        run_d["config"] = {**run_d["config"], "memory": mem}
     return {
         "format": "flywhl-trajectory/1",
-        "run": run.to_dict(),
+        "run": run_d,
         "session": {"id": session.id, "title": session.title, "workspace": session.workspace,
                     "system_prompt": session.meta.get("system_prompt"), "project_context": session.meta.get("project_context"),
                     "model": session.meta.get("model"),
@@ -56,7 +84,7 @@ def export_trajectory(store: Store, run_id: str, *, include_children: bool = Tru
         "messages": messages,
         "compactions": [e.payload for e in entries if e.kind == "compaction"],
         "steps": [s.__dict__ for s in store.list_steps(run_id)],
-        "events": [ev.to_dict() for ev in events if ev.type != E.MESSAGE_UPDATE],
+        "events": [scrub_event(ev.to_dict()) for ev in events if ev.type != E.MESSAGE_UPDATE],
         "fingerprints": fingerprints,
         "children": children,
         "spans": to_otel_spans(run.to_dict(), events, session.meta if session else {}),

@@ -39,7 +39,7 @@ from .events import E, Event
 from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
 from .policy.permissions import outside_rule
-from .runtime.manager import Harness
+from .runtime.manager import ForeignWorkspace, Harness
 from .runtime.projects import HarnessPool, ServeOverrides
 from .tools.confine import OFF_HINT, Confinement
 from .tools.mcp import MCPError
@@ -250,6 +250,14 @@ def _print_sandbox(h: Harness) -> None:
         print(_c("yellow", "工作区没有信任过：读到的文件算不可信内容，写操作和外部操作都要人确认。确认可信后加 --trust"))
 
 
+def _print_data_warning(h: Harness) -> None:
+    """数据目录看起来是随仓库带进来的（被 git 跟踪、会话库不是本机建的）：启动时说清楚，给出隔离办法。只提示，不动文件。
+    写到 stderr：``flywhl run --json`` 的标准输出只能是事件。"""
+    w = h.data_warning()
+    for i, line in enumerate(w.lines() if w is not None else []):
+        print(_c("red" if i == 0 else "yellow", line), file=sys.stderr)
+
+
 async def _stream_run(h: Harness, session_id: str, prompt: str, as_json: bool, show_thinking: bool) -> str:
     render = TerminalRenderer(show_thinking)
     run = await h.start_run(session_id, prompt)
@@ -307,6 +315,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     if rules and cfg.permissions.on_ask == "wait":
         print(_c("yellow", "--approve-outside 只在无人值守时生效，这次有人在场，沙箱外命令照样问你"), file=sys.stderr)
     async with Harness(cfg, approval_resolver=None if args.json else terminal_approval, approve_outside=outside) as h:
+        _print_data_warning(h)
         s = h.create_session(args.prompt[:30])
         status = await _stream_run(h, s.id, args.prompt, args.json, args.thinking)
     return 0 if status == "completed" else 1
@@ -320,6 +329,7 @@ async def cmd_chat(args: argparse.Namespace) -> int:
         print(_c("bold", f"flywhl-harness {__version__}") + _c("dim", f"  {h.provider.name}/{h.model} · 模式 "
               f"{cfg.permissions.mode} · 工作区 {h.workspace_root}"))
         _print_sandbox(h)
+        _print_data_warning(h)
         print(_c("dim", "输入任务开始；/help 查看命令；Ctrl-D 退出"))
         while True:
             try:
@@ -398,6 +408,7 @@ async def cmd_serve(args: argparse.Namespace) -> int:
     print(_c("bold", f"flywhl-harness {__version__}") + f"  {url}  "
           + _c("dim", f"({h.provider.name}/{h.model}，工作区 {h.workspace_root})"))
     _print_sandbox(h)
+    _print_data_warning(h)
     if is_wildcard(args.host) and not allow:
         print(_c("yellow", "从别的机器访问要加 --allow-host <主机名或IP>"))
     if term.warning:
@@ -503,6 +514,9 @@ async def cmd_replay(args: argparse.Namespace) -> int:
     from .observe.replay import replay_run
 
     h = Harness(_config(args))
+    run = h.store.get_run(args.run_id)
+    if run is not None and (s := h.store.get_session(run.session_id)) is not None:
+        h.refuse_foreign(s, "不回放：回放会先把那个目录整个复制一份")
     live = h.provider if args.fork_at is not None else None
     rep = await replay_run(h.store, args.run_id, config=h.config, live=live, live_model=h.model,
                            fork_at=args.fork_at, base_tools=h.tools, allow_web=bool(getattr(args, "allow_web", False)))
@@ -513,14 +527,84 @@ async def cmd_replay(args: argparse.Namespace) -> int:
 async def cmd_trace(args: argparse.Namespace) -> int:
     from .observe.trace import dumps, export_trajectory
 
-    h = Harness(_config(args))
-    text = dumps(export_trajectory(h.store, args.run_id))
+    cfg = _config(args)
+    h = Harness(cfg)
+    lookup = h.memory.get_snapshot if args.include_memory and h.memory is not None else None
+    text = dumps(export_trajectory(h.store, args.run_id, include_memory=args.include_memory, memory_lookup=lookup))
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
             f.write(text)
         print(f"已导出到 {args.output}")
     else:
         print(text)
+    return 0
+
+
+async def cmd_memory(args: argparse.Namespace) -> int:
+    """长期记忆的查看、删除、备份。不建 Harness：不连模型、不起 MCP。"""
+    from .memory.store import MemoryError, MemoryStore, check_root, export_tree, instructions_path, memory_root
+
+    cfg = _config(args)
+    try:
+        store = MemoryStore(check_root(cfg.memory.dir) if cfg.memory.dir else memory_root(), cfg.workspace)
+    except MemoryError as e:
+        print(_c("red", f"✗ {e}"), file=sys.stderr)
+        return 1
+    act, target = args.action, args.target
+
+    def pick() -> tuple[str | None, str]:
+        if not target:
+            raise SystemExit(f"flywhl memory {act} 要给记忆名（或 user/名字、project/名字）")
+        scope, _, name = target.rpartition("/")
+        return (scope or None), name
+
+    try:
+        if act == "list":
+            if not cfg.memory.enabled:
+                print(_c("yellow", "! 配置里关闭了长期记忆：下面的记忆现在不会进上下文"))
+            for scope in store.scopes():
+                items = store.list(scope)
+                print(_c("bold", f"{'用户范围（所有项目共用）' if scope == 'user' else '这个项目'}：{len(items)} 条"))
+                for m in items:
+                    print(f"  {m.ref:<40} {('读不懂：' + m.error) if m.error else m.description}")
+        elif act == "show":
+            scope, name = pick()
+            m = store.get(scope, name) if scope else store.find(name)
+            if m is None or m.path is None:
+                print(_c("red", f"✗ 没有这条记忆：{target}"), file=sys.stderr)
+                return 1
+            print(m.path.read_text(encoding="utf-8"))
+        elif act == "path":
+            print(f"记忆目录：{store.root}")
+            print(f"用户范围：{store.scope_dir('user')}")
+            if store.key:
+                print(f"这个项目：{store.scope_dir('project')}（{store.project_root}）")
+            print(f"用户指令：{instructions_path()}")
+        elif act == "rm":
+            scope, name = pick()
+            m = store.get(scope, name) if scope else store.find(name)
+            if m is None:
+                print(_c("red", f"✗ 没有这条记忆：{target}"), file=sys.stderr)
+                return 1
+            store.delete(m.scope, m.name)
+            print(f"已删除 {m.ref}，30 天内可以在控制台「记忆」页的回收站恢复")
+        elif act == "export":
+            if not target:
+                raise SystemExit("flywhl memory export 要给输出文件，例如 flywhl memory export ~/flywhl-memory.tar.gz")
+            n = export_tree(store.root, Path(target).expanduser())
+            print(f"已把 {n} 个文件打包到 {target}（恢复：解压后把 memory/ 放回 {store.root.parent}）")
+        elif act == "projects":
+            for x in store.projects():
+                mark = "（当前）" if x["current"] else ("" if x["exists"] else _c("yellow", "（目录已不在）"))
+                print(f"  {x['key']:<36} {x['count']:>3} 条  {x['root'] or '?'} {mark}")
+        elif act == "adopt":
+            if not target:
+                raise SystemExit("flywhl memory adopt 要给项目键（flywhl memory projects 里的第一列）")
+            moved = store.adopt(target)
+            print(f"已并入 {len(moved)} 条：{', '.join(moved) or '无'}")
+    except MemoryError as e:
+        print(_c("red", f"✗ {e}"), file=sys.stderr)
+        return 1
     return 0
 
 
@@ -627,7 +711,15 @@ def main(argv: list[str] | None = None) -> None:
     sp = sub.add_parser("trace", parents=[common], help="导出轨迹")
     sp.add_argument("run_id")
     sp.add_argument("-o", "--output")
+    sp.add_argument("--include-memory", action="store_true",
+                    help="连同长期记忆快照的正文一起导出（默认只导出哈希：记忆里是你的个人偏好和别的项目的事实）")
     sp.set_defaults(fn=cmd_trace)
+    sp = sub.add_parser("memory", parents=[common], help="查看、删除、备份长期记忆")
+    sp.add_argument("action", nargs="?", default="list", choices=["list", "show", "path", "rm", "export", "projects", "adopt"],
+                    help="list：列出；show：看一条；path：存放位置；rm：删除（进回收站）；export：打包备份；"
+                         "projects：所有项目的记忆目录；adopt：把搬家前的项目记忆并进当前项目")
+    sp.add_argument("target", nargs="?", help="show / rm：记忆名或 范围/名字；export：输出文件；adopt：项目键")
+    sp.set_defaults(fn=cmd_memory)
     sp = sub.add_parser("export", parents=[common], help="把会话导出为 Markdown 对话记录")
     sp.add_argument("session_id")
     sp.add_argument("-o", "--output")
@@ -653,7 +745,7 @@ def main(argv: list[str] | None = None) -> None:
         code = asyncio.run(args.fn(args))
     except KeyboardInterrupt:
         code = 130
-    except MCPError as e:   # 起不来多半是沙箱拦的，消息里写了怎么办，不用打调用栈
+    except (MCPError, ForeignWorkspace) as e:   # 原因和办法都写在消息里，不用打调用栈
         print(_c("red", f"✗ {e}"), file=sys.stderr)
         code = 1
     sys.exit(code)

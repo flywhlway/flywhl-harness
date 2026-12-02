@@ -149,6 +149,27 @@ def norm_rel(path: str | None) -> str:
     return "/".join(parts)
 
 
+# 指定“用哪个仓库”的环境变量：启动 serve 的环境里带着它们（比如从 git hook 里启动）时，命令会去读别的仓库
+_GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+
+
+def project_git(root: str | Path, *args: str, stdin: bytes | None = None,
+                timeout: float = 20) -> subprocess.CompletedProcess:
+    """在项目自己的 git 仓库里跑只读命令（文件服务的忽略判断、数据目录的跟踪检查共用）。
+
+    仓库配置不可信：命令行 -c 的优先级最高，关掉会执行外部程序的几项；不读全局、系统配置，不弹凭证输入，不顺手写索引。"""
+    from ..tools.shell import _clean_env   # 延迟导入：tools 依赖 runtime
+
+    env = {**_clean_env(True), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    for k in _GIT_LOCATION_ENV:
+        env.pop(k, None)
+    cmd = ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+           "-c", "core.untrackedCache=false", *args]
+    return subprocess.run(cmd, cwd=root, env=env, input=stdin, capture_output=True, timeout=timeout)
+
+
 def natural_key(name: str) -> list:
     """自然顺序、不分大小写：file2 排在 file10 前面。split 带捕获组，奇数位总是数字，同一位置类型一致，可以直接比较。"""
     return [int(t) if i % 2 else t.casefold() for i, t in enumerate(_NAT.split(name))]
@@ -302,17 +323,8 @@ class FileService:
         return rel, real
 
     # ------------------------------------------------------------------ git 与忽略
-    def _git_env(self) -> dict[str, str]:
-        from ..tools.shell import _clean_env   # 延迟导入：tools 依赖 runtime
-
-        return {**_clean_env(True), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
-
     def _user_git(self, *args: str, stdin: bytes | None = None, timeout: float = 20) -> subprocess.CompletedProcess:
-        """在项目自己的 git 仓库里跑只读命令。仓库配置不可信：命令行 -c 的优先级最高，关掉会执行外部程序的几项。"""
-        cmd = ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
-               "-c", "core.untrackedCache=false", *args]
-        return subprocess.run(cmd, cwd=self.root, env=self._git_env(), input=stdin, capture_output=True, timeout=timeout)
+        return project_git(self.root, *args, stdin=stdin, timeout=timeout)
 
     def is_git(self) -> bool:
         now = self.clock()
@@ -1138,4 +1150,4 @@ def carry_service(old: Harness, new: Harness) -> None:
 
 
 __all__ = ["FileError", "FileService", "HumanSnapshots", "add_listener", "carry_service", "remove_listener", "files_for",
-           "norm_rel", "natural_key", "etag_of", "sensitivity_fast", "zip_stream"]
+           "norm_rel", "natural_key", "etag_of", "project_git", "sensitivity_fast", "zip_stream"]

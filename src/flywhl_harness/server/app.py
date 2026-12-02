@@ -60,6 +60,7 @@ from ..runtime.capabilities import clamp
 from ..runtime.manager import Harness
 from ..runtime.projects import HarnessPool, PoolFull
 from .routes_config import config_router
+from .routes_memory import memory_router
 from .routes_files import events_router, files_router, session_files_router
 from .routes_projects import projects_info, projects_router
 from .ws_guard import WebSocketGuard
@@ -131,7 +132,7 @@ class SessionPatch(BaseModel):
 
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_BULKY_META = frozenset({"system_prompt", "project_context"})   # 上下文检查器单独给，会话列表不带
+_BULKY_META = frozenset({"system_prompt", "project_context", "memory"})   # 上下文检查器单独给，会话列表不带
 TOKEN_COOKIE = "flywhl_token"
 TOKEN_MAX_AGE = 30 * 24 * 3600
 MAX_BODY = 8 * 1024 * 1024
@@ -462,19 +463,26 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
         cm = ContextManager(h.config.context, h.model_info)
         sp = s.meta.get("system_prompt", "")
         pc = s.meta.get("project_context") or ""   # 不在历史里，但每次请求都带着，水位要算上
+        mem_meta = s.meta.get("memory") or {}       # 长期记忆快照同样排在前缀里：正文在记忆目录，按摘要取
+        mc = (h.memory.get_snapshot(mem_meta["digest"]) if h.memory is not None and mem_meta.get("digest") else None) or ""
         # 联网工具按会话钉住的名单算，与实际发出的请求一致：没开联网的会话不带它们；开工后收紧只是屏蔽，规格照样发送
         pinned = set(s.meta.get("tools") or ())
         specs = [t.spec() for t in h.tools if not t.egress or t.name in pinned]
-        stats = cm.estimate(view.messages, f"{sp}\n\n{pc}" if pc else sp, specs)
+        stats = cm.estimate(view.messages, "\n\n".join(x for x in (sp, pc, mc) if x), specs)
         items = [{"id": m.id, "role": m.role, "kind": m.kind, "tool": m.tool_name, "tokens": message_tokens(m),
                   "preview": (m.text or ", ".join(c.name for c in m.tool_calls))[:160]} for m in view.messages]
+        if mc:
+            items.insert(0, {"id": "memory-context", "role": "user", "kind": "memory_context", "tool": None,
+                             "tokens": estimate_tokens(mc), "preview": mc[:160], "digest": mem_meta.get("digest")})
         if pc:
             items.insert(0, {"id": "project-context", "role": "user", "kind": "project_context", "tool": None,
                              "tokens": estimate_tokens(pc), "preview": pc[:160]})
         return {"stats": stats.to_dict(), "system_tokens": estimate_tokens(sp),
                 "tools_tokens": estimate_tokens(json.dumps(specs, ensure_ascii=False)),
                 "messages_tokens": sum(i["tokens"] for i in items), "items": items,
-                "system_prompt": sp, "compaction": view.compaction.payload if view.compaction else None}
+                "system_prompt": sp, "compaction": view.compaction.payload if view.compaction else None,
+                "memory": {"digest": mem_meta.get("digest", ""), "stats": mem_meta.get("stats") or {},
+                           "legacy": bool(mem_meta.get("legacy")), "text": mc} if mem_meta else None}
 
     @r.post("/sessions/{sid}/mode")
     async def set_mode(sid: str, body: ModeBody, h: Harness = Depends(dep)) -> dict[str, Any]:
@@ -605,6 +613,11 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
     async def replay(rid: str, h: Harness = Depends(dep)) -> dict[str, Any]:
         from ..observe.replay import replay_run
 
+        run = h.store.get_run(rid)
+        s = h.store.get_session(run.session_id) if run is not None else None
+        # 回放先把会话记录的工作区整个复制一份再执行：在项目外的（会话库可能是随仓库带进来的）不复制
+        if s is not None and (why := h.foreign_workspace(s, "不回放：回放会先把那个目录整个复制一份")):
+            raise HTTPException(409, why)
         # 页面上的回放只看报告，用完就删临时副本；要检查副本用 CLI 的 flywhl replay
         rep = await replay_run(h.store, rid, config=h.config, base_tools=h.tools, keep_workspace=False)
         return rep.to_dict()
@@ -795,6 +808,8 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
     app.include_router(events_router(file_events), prefix="/api")
     app.include_router(session_files_router(default_harness), prefix="/api")
     app.include_router(session_files_router(project_harness), prefix="/api/p/{pid}")
+    app.include_router(memory_router(default_harness, policy=config_policy), prefix="/api")
+    app.include_router(memory_router(project_harness, policy=config_policy), prefix="/api/p/{pid}")
     if terminals is not None:
         from .routes_terminal import terminal_router
 

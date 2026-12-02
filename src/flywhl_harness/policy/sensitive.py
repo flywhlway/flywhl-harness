@@ -66,7 +66,7 @@ CREDENTIAL_HINTS = re.compile(
     r"|id_rsa|id_ed25519|\.docker/config\.json|\.netrc\b|\.git-credentials|\.pypirc|\.pgpass|\.vault-token"
     rf"|\.config/git/credentials|\.cargo/credentials|\.gem/credentials|\.terraform\.d/credentials"
     rf"|{_SEG_START}\.(s3cfg|boto){_SEG_END}|\.config/rclone/rclone\.conf|library/keychains{_SEG_END}"
-    rf"|\.local/share/keyrings{_SEG_END}|\.flywhl/(server_token|\.?secrets\.toml)"
+    rf"|\.local/share/keyrings{_SEG_END}|\.flywhl/(server_token|\.?secrets\.toml|AGENTS\.md|memory{_SEG_END})"
     r"|/etc/shadow|/etc/master\.passwd|/proc/[^/\s]+/environ"
     r"|\b(find-generic-password|find-internet-password|dump-keychain)\b"
     r"|\$\{?(KUBECONFIG|GNUPGHOME|DOCKER_CONFIG|CLOUDSDK_CONFIG|GH_CONFIG_DIR|AWS_SHARED_CREDENTIALS_FILE)\b"
@@ -82,13 +82,24 @@ def fold(s: str) -> str:
 
 
 FLYWHL_CREDENTIAL_NAMES = ("server_token", "secrets.toml", ".secrets.toml*")
+# 长期记忆（默认位置）与用户指令文件：和密钥同一档。只能经 memory 工具（范围、人工门、污点、密钥检查）或控制台读写——
+# 文件工具和 bash 能读的话，别的项目的记忆就能被读出来；能写的话，memory 工具的检查就白做了
+FLYWHL_MEMORY_NAMES = ("memory", "memory/*", "AGENTS.md")
+_PROTECTED: list[str] = []
+
+
+def protect(*paths: str) -> None:
+    """登记 ``FLYWHL_HOME`` 之外的受保护位置（配置把记忆目录挪到了别处时）。只增不减：同一进程里有多个 Harness 时互不撤销。"""
+    for p in paths:
+        if p and p not in _PROTECTED:
+            _PROTECTED.append(p)
 
 
 def flywhl_credentials() -> tuple[str, ...]:
-    """``FLYWHL_HOME`` 改到别处（容器、测试、多套配置）时，``*/.flywhl/…`` 的 glob 管不到：按实际目录补上令牌与密钥文件。
-    不导入 config：本模块要保持没有依赖，config 的 flywhl_home 也是同一个算法。"""
+    """``FLYWHL_HOME`` 改到别处（容器、测试、多套配置）时，``*/.flywhl/…`` 的 glob 管不到：按实际目录补上令牌、密钥文件
+    和长期记忆。不导入 config：本模块要保持没有依赖，config 的 flywhl_home 也是同一个算法。"""
     home = os.path.realpath(os.path.expanduser(os.environ.get("FLYWHL_HOME") or "~/.flywhl"))
-    return tuple(os.path.join(home, n) for n in FLYWHL_CREDENTIAL_NAMES)
+    return tuple(os.path.join(home, n) for n in (*FLYWHL_CREDENTIAL_NAMES, *FLYWHL_MEMORY_NAMES)) + tuple(_PROTECTED)
 
 
 def sensitivity(path: str | Path) -> str | None:
@@ -103,5 +114,5 @@ def sensitivity(path: str | Path) -> str | None:
     return None
 
 
-__all__ = ["CREDENTIAL_GLOBS", "CREDENTIAL_HINTS", "FLYWHL_CREDENTIAL_NAMES", "SECRET_HINT_GLOBS", "SECRET_HINTS",
-           "flywhl_credentials", "fold", "sensitivity"]
+__all__ = ["CREDENTIAL_GLOBS", "CREDENTIAL_HINTS", "FLYWHL_CREDENTIAL_NAMES", "FLYWHL_MEMORY_NAMES", "SECRET_HINT_GLOBS",
+           "SECRET_HINTS", "flywhl_credentials", "fold", "protect", "sensitivity"]

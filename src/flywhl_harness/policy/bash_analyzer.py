@@ -1426,6 +1426,9 @@ def _check_link(word: str, a: CommandAnalysis) -> None:
     if not val or val.startswith("-"):
         return
     reals: list[str] = []
+    if val.startswith(("/", "~")) and len(val) <= 4096 and "\0" not in val:
+        # 绝对路径只按字面匹配 CREDENTIAL_HINTS 的话，FLYWHL_HOME 不在 ~/.flywhl、记忆目录挪到别处时就认不出来
+        reals.append(os.path.realpath(os.path.expanduser(val)))
     for cwd in a.cwds:
         if cwd is not None and cwd.startswith(("/", "~")):
             if not val.startswith(("$", "~", "/")):

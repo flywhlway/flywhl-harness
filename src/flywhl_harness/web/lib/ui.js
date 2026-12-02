@@ -130,6 +130,7 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
         ok.disabled = false;
         err.hidden = false;
         err.innerHTML = `${icon("alert", "sm")}<span>${esc(e.message || e)}</span>`;
+        err.scrollIntoView?.({ block: "nearest" });   // 正文长到要滚动时，报错在底部也看得见
       }
     };
     const onKey = (e) => {

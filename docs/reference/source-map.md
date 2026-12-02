@@ -120,6 +120,14 @@
 | `dispatch.py` | `CommandDispatcher`、`EdgeExecutor`（已执行表 + 在途去重）、`FlakyTransport` |
 | `capabilities.py` | 会话联网能力位：`clamp()`、沿父会话链取最严的 `current_web()`、`session_native()` |
 
+### memory/ —— 长期记忆
+
+| 文件 | 内容 |
+|---|---|
+| `store.py` | `MemoryStore`：一条一个 Markdown 文件、原子写与 flock、回收站、快照文件（`put_snapshot` / `get_snapshot`）、`projects()` / `adopt()`；`memory_root()`、`check_root()`、`canonical_root()`（worktree 反向链接核对）、`instructions_path()` |
+| `context.py` | 记忆快照：`build()`（按窗口缩放的预算 `limits()`、按类型排正文、未信任工作区只放 feedback）、`changes()` 与 `render_update()`（会话开着时别处的新增与修改） |
+| `tool.py` | `memory` 工具：`list` / `view` / `save` / `delete`；人工门 `human_gate` / `session_gate` / `tainted_gate`、自动放行 `auto_allow`、原话核对 `user_said()`、密钥检查 `secret_reason()` |
+
 ### observe/、server/、web/
 
 | 文件 | 内容 |
@@ -136,6 +144,8 @@
 | `web/views/inspector.js` | 检查器：概览（状态流转、按运行的预算与本会话累计、状态机）、上下文、事件、历史（分支与快照） |
 | `web/views/pages.js` | 运行记录、审批收件箱、工具目录 |
 | `web/views/settings.js` | 「环境与安全」页：当前实际生效的配置（只读）、安全体检、桌面通知等本机偏好 |
+| `server/routes_memory.py` | 「记忆」页的接口：单条读写带 etag、回收站、用户指令、项目认领；只读策略 403，密钥 400 |
+| `web/views/memory.js` | 「记忆」页：用户指令编辑、记忆列表与编辑、删除撤销、回收站、存放位置 |
 | `web/boot.js` | 首帧设置明暗主题；必须是外链脚本，因为 CSP 不执行内联脚本 |
 | `web/lib/` | `api`（请求与错误）、`ui`（提示、对话框、菜单、命令面板，含焦点管理）、`meta`（状态与副作用的文案）、`icons`、`dom` |
 | `web/md.js` | 先转义再渲染的极简 Markdown |

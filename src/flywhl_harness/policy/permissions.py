@@ -191,6 +191,7 @@ class PermissionPolicy:
         self.baseline = baseline
         parsed = [r if isinstance(r, Rule) else Rule.parse(r) for r in rules]
         # FLYWHL_HOME 在别处时，令牌与密钥文件不在 */.flywhl/ 下：按实际目录补上同样的拒绝
+        # flywhl 自己的令牌、密钥文件，长期记忆目录与用户指令文件（只能经 memory 工具或控制台读写，见 sensitive.py）
         home = [f"deny:{t}({g})" for g in flywhl_credentials() for t in _CONTENT_TOOLS]
         self.rules: list[Rule] = ([Rule.parse(r, "managed") for r in (*MANAGED_BASELINE, *home)] if baseline else []) + parsed
         self.auto_rules = [r if isinstance(r, Rule) else auto_approve_rule(r) for r in auto_approve]
@@ -224,7 +225,8 @@ class PermissionPolicy:
 
     # ------------------------------------------------------------------ 判定
     def evaluate(self, tool: Tool, args: dict[str, Any], *, tainted: bool = False,
-                 grants: Iterable[Rule] = ()) -> PermissionResult:
+                 grants: Iterable[Rule] = (), session: str | None = None) -> PermissionResult:
+        """``session`` 是发起调用的会话：memory 这类工具的门控要看“这条是不是这个会话自己写的”。"""
         effect = tool.effect_in(args, self._root())
         targets = self._targets(tool, args)
         analysis = analyze(targets[0], self._root()) if tool.name == "bash" else None
@@ -257,7 +259,7 @@ class PermissionPolicy:
 
         # 2) 模式默认姿态
         if decision is None:
-            decision, reason = self._mode_default(tool, args, effect)
+            decision, reason = self._mode_default(tool, args, effect, session)
         elif self.mode == Mode.PLAN and effect != Effect.READ and decision != Decision.DENY:
             # plan 模式是只读的硬上限：allow 规则、会话授权放行不了副作用，托管基线的 ask 也不能变成“批准后执行”——
             # 模型常写 find . -not -path './.flywhl/*' -exec ...，命中 ask:bash(*.flywhl*) 后经自动审批就在规划阶段跑了写操作
@@ -275,6 +277,11 @@ class PermissionPolicy:
         if decision == Decision.ASK and analysis and analysis.reasons and analysis.reasons[0] not in reason:
             reason = f"{reason}（{analysis.reasons[0]}）"  # 让审批人一眼看到“为什么要问”
         gate = tool.human_gate_in(args, self._root())
+        if not gate and (sg := getattr(tool, "session_gate", None)) is not None:
+            gate = sg(args, session)
+        if not gate and tainted and effect != Effect.READ:
+            # 工具声明“有污点时写入要人当场确认”（memory：写进去的内容会带到以后的会话里），bypass 模式也一样
+            gate = getattr(tool, "tainted_gate", None)
         if gate and self.mode == Mode.PLAN and decision != Decision.DENY:
             decision, reason = Decision.DENY, f"plan 模式只允许只读操作，不能离开沙箱：{gate}"
         human_only = bool(gate) and decision != Decision.DENY
@@ -365,7 +372,8 @@ class PermissionPolicy:
         r = self._allowed_by(tool, self._targets(tool, args), self.outside_rules)
         return (r, "") if r else (None, "没有匹配的 --approve-outside 模式")
 
-    def _mode_default(self, tool: Tool, args: dict[str, Any], effect: Effect) -> tuple[Decision, str]:
+    def _mode_default(self, tool: Tool, args: dict[str, Any], effect: Effect,
+                      session: str | None = None) -> tuple[Decision, str]:
         if self.mode == Mode.BYPASS:
             return Decision.ALLOW, "bypass 模式：全部放行"
         if self.mode == Mode.PLAN:
@@ -379,6 +387,8 @@ class PermissionPolicy:
         if self.mode == Mode.ACCEPT_EDITS and effect == Effect.WRITE and tool.name in ("write", "edit") \
                 and not self._outside(tool, args):
             return Decision.ALLOW, "accept_edits 模式：自动接受工作区内的文件编辑"
+        if (auto := getattr(tool, "auto_allow", None)) is not None and (why := auto(args, session)):
+            return Decision.ALLOW, why   # 工具自己声明的低风险写入（项目范围的记忆）；污点、人工门照样在后面升级
         return Decision.ASK, {Effect.WRITE: "写操作需要确认", Effect.EXTERNAL: "外部副作用操作需要确认"}[effect]
 
 
