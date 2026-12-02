@@ -40,12 +40,13 @@ Stop hook 和验收命令只看追问之后的回复。每个 Run 最多追问�
 - 配置 `[memory]`：`enabled`、`auto_save`、`user_instructions`、`dir`。项目的 `flywhl.toml` 只能写 `auto_save = false`。
 
 **技能与插件。** 格式与 Claude Code 的技能（Agent Skills）、插件、插件市场兼容，设计见文档“32 技能与插件”。
+其中插件与市场是**实验性**功能：清单的兼容范围、`flywhl plugin` 的命令、`skills.plugins` 与 `skills.plugin_network`、控制台的插件与市场接口，后续版本里可能调整。
 
 - 技能来源：用户（`~/.flywhl/skills`、`~/.flywhl/commands`）、额外目录（`skills.extra_dirs`）、项目（`.claude/skills`、`.claude/commands` 等）、插件（`插件:名字`）。同名时用户优先；仓库里的技能跟随工作区信任。
 - 模型用 `skill` 工具按需加载正文与支持文件；用户在控制台或 CLI 输入 `/名字 参数` 直接调用。加载过的技能不被上下文清理清掉，压缩后保留原文节选。
 - `allowed-tools` 只收 `Bash(具体命令)` 与工作区内的 `Write` / `Edit`，到下一条人的输入为止；仓库里的技能和额外目录里的永远不预授权。`disallowed-tools` 任何来源都生效。
-- 插件：装上不启用，启用就是看过确认页并回传它的摘要；更新后摘要变了进入待确认；停用立即生效。支持技能、命令、Claude Code 写法的 command 型 hook、stdio 的 MCP 服务器，hook 与 MCP 在系统沙箱里运行、默认禁网（`skills.plugin_network` 点名放行）。
-- 市场：本地目录、GitHub、https git；`local`、`official`、`anthropic*`、`claude-*` 只留给 GitHub 上 `anthropics/*` 的市场。
+- 插件（实验性）：装上不启用，启用就是看过确认页并回传它的摘要；更新后摘要变了进入待确认；停用立即生效。支持技能、命令、Claude Code 写法的 command 型 hook、stdio 的 MCP 服务器，hook 与 MCP 在系统沙箱里运行、默认禁网（`skills.plugin_network` 点名放行）。
+- 市场（实验性）：本地目录、GitHub、https git；`local`、`official`、`anthropic*`、`claude-*` 只留给 GitHub 上 `anthropics/*` 的市场。
 - 控制台「技能」页（技能、插件、市场三个标签）；CLI `flywhl skills list | show | path`、`flywhl plugin …`、`flywhl plugin marketplace …`。
 - 配置 `[skills]`：`project`、`extra_dirs`、`disabled`、`ignore_hooks`、`plugins`、`plugin_network`。项目的 `flywhl.toml` 只能写 `project = false`。
 

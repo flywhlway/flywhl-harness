@@ -307,7 +307,7 @@ def add_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
                     help="list：按来源列出；show：看一个技能的全文；path：技能放在哪")
     sp.add_argument("target", nargs="?", help="show：技能名（插件技能写 插件:名字）")
     sp.set_defaults(fn_name="skills")
-    sp = sub.add_parser("plugin", parents=[common], help="安装、确认、启停、更新插件；管理市场")
+    sp = sub.add_parser("plugin", parents=[common], help="安装、确认、启停、更新插件；管理市场（实验性，命令后续可能调整）")
     sp.add_argument("action", choices=["list", "show", "install", "enable", "disable", "update", "uninstall", "validate",
                                        "prune", "marketplace"],
                     help="show：确认页；enable：确认并启用；validate：检查一个插件目录；marketplace：add|list|update|remove|browse")

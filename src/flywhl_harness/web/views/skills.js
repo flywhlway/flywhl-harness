@@ -225,7 +225,7 @@ export function mountSkills(root, app) {
     if (!plugins.enabled) notes.push(["warning", "用户配置里关闭了插件（skills.plugins = false）：已启用的插件现在也不加载。"]);
     for (const p of plugins.problems) notes.push(["warning", p]);
     box.innerHTML = `${banners(notes)}
-      <section class="card"><div class="card-head">${icon("plug")}<h2>插件</h2><span class="aside">沙箱 ${esc(plugins.sandbox.level)} · 插件默认禁网</span>
+      <section class="card"><div class="card-head">${icon("plug")}<h2>插件</h2><span class="badge warning square" title="清单的兼容范围、命令和配置项后续版本里可能调整">实验性</span><span class="aside">沙箱 ${esc(plugins.sandbox.level)} · 插件默认禁网</span>
         <button class="btn sm" type="button" id="pl-prune" ${writable() ? "" : "disabled"}>${icon("archive", "sm")}清理旧版本</button></div>
         <div class="card-body">
           <div class="filters mem-toolbar"><input class="input mono grow" id="pl-src" placeholder="本机目录的绝对路径，或 名字@市场" aria-label="插件来源" ${loosenOk() ? "" : "disabled"}>
@@ -341,7 +341,7 @@ export function mountSkills(root, app) {
   // ================================================================== 市场
   function renderMarkets(box) {
     box.innerHTML = `${banners()}
-      <section class="card"><div class="card-head">${icon("box")}<h2>插件市场</h2><span class="aside">兼容 Claude Code 的 .claude-plugin/marketplace.json</span></div>
+      <section class="card"><div class="card-head">${icon("box")}<h2>插件市场</h2><span class="badge warning square" title="清单的兼容范围、命令和配置项后续版本里可能调整">实验性</span><span class="aside">兼容 Claude Code 的 .claude-plugin/marketplace.json</span></div>
         <div class="card-body">
           <div class="filters mem-toolbar"><input class="input mono grow" id="mk-src" placeholder="owner/repo、https 的 git 地址或本机目录" aria-label="市场来源" ${loosenOk() ? "" : "disabled"}>
             <input class="input mono" id="mk-alias" placeholder="别名（可选）" aria-label="市场别名" style="width:140px" ${loosenOk() ? "" : "disabled"}>
