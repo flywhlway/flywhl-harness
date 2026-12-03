@@ -1067,7 +1067,8 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-git { flex: none; margin-left: auto; min-width: 14px; text-align: center; font: 600 11px/1 var(--font-mono); }
 .wb-name + .wb-badge ~ .wb-git { margin-left: 4px; }
 .wb-git.m { color: var(--warning); } .wb-git.a, .wb-git.u { color: var(--success); } .wb-git.d, .wb-git.c { color: var(--danger); }
-.wb-git.dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; vertical-align: middle; }
+/* 目录只画一个圆点。类名别用 dot：全局的 .dot 是侧栏状态点，自带背景和尺寸 */
+.wb-git.wb-git-dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; vertical-align: middle; }
 .wb-inline-input { flex: 1; min-width: 0; height: 20px; padding: 0 4px; border: 1px solid var(--brand); border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; }
 .wb-inline-input.invalid { border-color: var(--danger); }
 .wb-inline-input.busy { opacity: .6; cursor: progress; }

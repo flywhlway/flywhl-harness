@@ -891,7 +891,7 @@ function gitBadge(gm) {
   if (!gm) return "";
   if (gm.startsWith("dot:")) {
     const g = GIT[gm.slice(4)];
-    return `<span class="wb-git dot ${g.cls}" role="img" aria-label="里面有未提交的改动" data-tip="里面有未提交的改动"></span>`;
+    return `<span class="wb-git wb-git-dot ${g.cls}" role="img" aria-label="里面有未提交的改动" data-tip="里面有未提交的改动"></span>`;
   }
   const g = GIT[gm];
   return `<span class="wb-git ${g.cls}" role="img" aria-label="${g.text}" data-tip="git：${g.text}">${gm === "C" ? "!" : gm}</span>`;
