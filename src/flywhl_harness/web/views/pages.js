@@ -138,6 +138,23 @@ export function mountRuns(root, app) {
 }
 
 // ====================================================================== 审批收件箱
+// 批准或拒绝后运行在后台继续，审批页没有会话页那样的状态事件：每 1.5 秒刷新一次侧栏，
+// 直到这个会话的运行结束或又停在等审批，最多 30 秒，之后交给 6 秒一次的轮询。
+// 第一次刷新时服务端可能还没把运行切回运行中，所以只有从第二次起，才把“等审批”当作停下的信号
+const following = new Set();
+async function followSession(app, sid) {
+  if (!sid || following.has(sid)) return;
+  following.add(sid);
+  try {
+    for (let i = 0; i < 20; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 1500));
+      await app.refreshSessions();
+      const s = (app.sessions || []).find((x) => x.id === sid);
+      if (!s?.active_run || (i && s.last_run?.status === "waiting_human")) return;
+    }
+  } finally { following.delete(sid); }
+}
+
 export function mountApprovals(root, app) {
   const { inner, actions } = pageShell(root, { title: "审批", iconName: "shieldCheck" });
   inner.innerHTML = `<div class="page-intro"><p>所有会话中等待人工确认的操作。批准、修改参数后批准或拒绝，结果会立即回到对应的运行中；超时未处理的审批会被自动拒绝。</p></div>
@@ -179,7 +196,7 @@ export function mountApprovals(root, app) {
       return;
     }
     for (const a of items) {
-      const card = approvalCard(a, { sid: null, showSource: true, onResolved: () => { card.remove(); app.refreshApprovals(); load(true); loadStats(); } });
+      const card = approvalCard(a, { sid: null, showSource: true, onResolved: () => { card.remove(); app.refreshApprovals(); followSession(app, a.session_id); load(true); loadStats(); } });
       const link = h("a", { class: "btn ghost sm", href: app.link("/s/" + a.session_id), html: `${icon("external", "sm")}打开会话` });
       $(".approval-foot", card).prepend(link);
       list.append(card);
