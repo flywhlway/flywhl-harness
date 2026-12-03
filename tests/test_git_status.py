@@ -128,6 +128,23 @@ def test_repo_filters_do_not_run(repo, tmp_path, kind):
     assert sentinel.exists()
 
 
+def test_repo_fsmonitor_hook_does_not_run(repo, tmp_path):
+    """core.fsmonitor 写成命令时，git status 会把它当钩子执行；控制台进程的调用要把它关掉（project_git 的 -c）。"""
+    sentinel = tmp_path / "ran-fsmonitor"
+    hook = tmp_path / "fsmonitor-hook"
+    hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(sentinel))}\nexit 1\n")
+    hook.chmod(0o755)
+    git(repo, "config", "core.fsmonitor", str(hook))
+
+    FileService(repo).git_status()
+    assert not sentinel.exists(), "仓库配置里的 fsmonitor 钩子被执行了"
+
+    # 对照：普通 git status 会调用它。个别 git 版本不走钩子时，这条用例没有意义，跳过
+    subprocess.run(["git", "status", "--porcelain"], cwd=repo, env=_env(repo), capture_output=True)
+    if not sentinel.exists():
+        pytest.skip("这个 git 版本的 status 不调用 fsmonitor 钩子")
+
+
 def test_filter_name_that_cannot_be_neutralised_skips_status(repo, tmp_path):
     sentinel = tmp_path / "ran-odd"
     try:
