@@ -588,7 +588,7 @@ export class FileTree {
     items.push({ label: "在终端中打开", icon: "terminal", desc: term ? "" : "未启用", onSelect: () => this.wb.openTerminal(dir) });
     if (one) items.push({ label: one.kind === "dir" ? "下载为 zip" : "下载", icon: "download", disabled: one.sensitive === "deny" || one.outside, onSelect: () => this.download(one) });
     items.push("sep", { label: "回收站…", icon: "archive", onSelect: () => this.openTrash() }, { label: "全部折叠", icon: "layers", onSelect: () => this.collapseAll() },
-      { label: "显示 .git 目录", icon: "eye", checked: this.showGitDir, onSelect: () => this.toggleGitDir() });
+      { label: "显示 .git 目录", icon: "eye", checked: this.showGitDir, toggle: true, onSelect: () => this.toggleGitDir() });
     openMenu(anchor, items, { align: "start", label: "文件操作" });
   }
 

@@ -62,6 +62,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
   const insp = compact ? { el: null, render() {}, onEvent() {} } : createInspector(V, {
     get info() { return app.info; },
     resumeRun: (r) => resumeRun(r),
+    link: (path) => app.link(path),     // 历史页里“另一会话”的快照链到那个会话
   });
   const scrim = h("div", { class: "inspector-scrim", "aria-hidden": "true" });   // 窄屏覆盖层外的遮罩（样式见 style.css）
   if (insp.el) ws.append(conv, insp.el, scrim); else ws.append(conv);

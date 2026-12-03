@@ -378,8 +378,9 @@ class Group {
     // 关闭“按钮”只给鼠标用，不做成 button：tab 里不能再嵌可聚焦的控件（读屏会把两者混在一起）。
     // 键盘和读屏用 ⌘W / ⌥W、中键或右键菜单关闭
     t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(shown)}</span>`
-      + (dup ? `<span class="wb-tab-dir">${esc(dir)}</span>` : "")
-      + agentBadge(agent)
+      // 目录和 agent 标记已经写进 aria-label；读屏按行内文字拼名称时两段之间没有空格，会和 aria-label 对不上
+      + (dup ? `<span class="wb-tab-dir" aria-hidden="true">${esc(dir)}</span>` : "")
+      + agentBadge(agent, { decorative: true })
       + `<span class="wb-tab-close" aria-hidden="true" title="关闭 ${esc(label)}"><span class="wb-tab-dot"></span>${icon("x", "sm")}</span>`;
     t.tab.querySelector(".wb-tab-close").onclick = (e) => { e.stopPropagation(); this.close(t); };
     // 名称以可见文字开头（WCAG 2.5.3），状态跟在后面

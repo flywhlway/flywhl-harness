@@ -105,6 +105,10 @@ test("开始时的写法和落盘路径不同：以落盘的为准", () => {
 
 test("标记片段：文字固定，未知值不输出", () => {
   assert.match(agentBadge("editing"), /role="img" aria-label="agent 正在修改"/);
+  // 编辑器标签自己的 aria-label 已经带上说明：标记对读屏隐藏，悬停提示还在
+  const deco = agentBadge("edited", { decorative: true });
+  assert.match(deco, /aria-hidden="true" data-tip="agent 刚修改过"/);
+  assert.doesNotMatch(deco, /role=|aria-label=/);
   assert.equal(agentBadge(null), "");
   assert.equal(agentBadge("<x>"), "");
 });
