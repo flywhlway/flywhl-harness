@@ -86,6 +86,13 @@ function trapFocus(root, e) {
 // 不看层级的话，叠在上面的确认框按 Esc 会先把底下那个关掉，Tab 的焦点陷阱也会互相抢
 const openDialogs = [];
 
+// 路由变了（浏览器后退 / 前进、点了对话框里的站内链接）：对话框属于旧页面，按“取消”关掉，免得遮罩盖住新页面。
+// 只关打开时地址和现在不同的：hashchange 是异步派发的，代码里先跳转、紧接着弹的对话框（添加项目后问要不要信任）
+// 打开时地址已经是新的，不能被这次跳转关掉。正在确认中的（onConfirm 还没返回）也不动，由它自己关闭
+window.addEventListener("hashchange", () => {
+  for (const d of [...openDialogs].reverse()) if (!d.busy && d.openedAt !== location.hash) d.dismiss();
+});
+
 export function dialog({ title, desc = "", tone = "", iconName = "info", body = null, confirmText = "确定", cancelText = "取消",
   danger = false, wide = false, onConfirm = null, hideCancel = false, extra = [] }) {
   return new Promise((resolve) => {
@@ -114,7 +121,10 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
     backdrop.append(box);
     $("#overlay-root").append(backdrop);
 
+    let closed = false;
     const close = (val) => {
+      if (closed) return;
+      closed = true;
       document.removeEventListener("keydown", onKey, true);
       openDialogs.splice(openDialogs.indexOf(backdrop), 1);
       backdrop.remove();
@@ -124,10 +134,12 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
     const confirm = async () => {
       try {
         ok.disabled = true;
+        backdrop.busy = true;
         const v = onConfirm ? await onConfirm(box) : true;
         close(v === undefined ? true : v);
       } catch (e) {
         ok.disabled = false;
+        backdrop.busy = false;
         err.hidden = false;
         err.innerHTML = `${icon("alert", "sm")}<span>${esc(e.message || e)}</span>`;
         err.scrollIntoView?.({ block: "nearest" });   // 正文长到要滚动时，报错在底部也看得见
@@ -140,6 +152,8 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); confirm(); }
       else trapFocus(box, e);
     };
+    backdrop.dismiss = () => close(null);
+    backdrop.openedAt = location.hash;
     openDialogs.push(backdrop);
     document.addEventListener("keydown", onKey, true);
     cancel.onclick = () => close(null);
@@ -193,7 +207,8 @@ export function closeMenu() {
 }
 
 /**
- * items: { label, desc?, kbd?（快捷键提示，靠右）, icon?, checked?, danger?, disabled?, onSelect } | "sep" | { head: "分组名" }
+ * items: { label, desc?, kbd?（快捷键提示，靠右）, icon?, checked?, toggle?, danger?, disabled?, onSelect } | "sep" | { head: "分组名" }
+ * 带 checked 的项默认是一组单选（menuitemradio，打开时焦点落在选中的那项）；toggle: true 是独立的开关（menuitemcheckbox）。
  * 键盘：↑↓ 移动、Enter 选择、Esc 关闭；关闭后焦点回到触发按钮。
  */
 export function openMenu(anchor, items, { align = "end", label = "" } = {}) {
@@ -203,7 +218,7 @@ export function openMenu(anchor, items, { align = "end", label = "" } = {}) {
   for (const it of items) {
     if (it === "sep") { pop.append(h("div", { class: "menu-sep", role: "separator" })); continue; }
     if (it.head) { pop.append(h("div", { class: "menu-head" }, it.head)); continue; }
-    const b = h("button", { class: `menu-item${it.danger ? " danger" : ""}`, role: it.checked != null ? "menuitemradio" : "menuitem", "aria-checked": it.checked != null ? String(!!it.checked) : null, type: "button", disabled: !!it.disabled });
+    const b = h("button", { class: `menu-item${it.danger ? " danger" : ""}`, role: it.checked == null ? "menuitem" : it.toggle ? "menuitemcheckbox" : "menuitemradio", "aria-checked": it.checked != null ? String(!!it.checked) : null, type: "button", disabled: !!it.disabled });
     b.innerHTML = `<span>${it.icon ? icon(it.icon) : ""}</span><span class="lbl">${esc(it.label)}</span><span class="check-mark">${it.checked ? icon("check") : it.kbd ? `<span class="menu-kbd">${esc(it.kbd)}</span>` : ""}</span>${it.desc ? `<span class="desc">${esc(it.desc)}</span>` : ""}`;
     b.onclick = () => { closeMenu(); anchor.focus(); it.onSelect?.(); };
     pop.append(b);
@@ -218,7 +233,7 @@ export function openMenu(anchor, items, { align = "end", label = "" } = {}) {
   Object.assign(pop.style, { left: left + "px", top: top + "px" });
   anchor.setAttribute("aria-expanded", "true");
   const buttons = $$(".menu-item:not(:disabled)", pop);
-  const current = buttons.findIndex((b) => b.getAttribute("aria-checked") === "true");
+  const current = buttons.findIndex((b) => b.getAttribute("role") === "menuitemradio" && b.getAttribute("aria-checked") === "true");
   (buttons[current >= 0 ? current : 0])?.focus();
   const onKey = (e) => {
     const i = buttons.indexOf(document.activeElement);

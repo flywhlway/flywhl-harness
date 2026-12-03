@@ -15,7 +15,10 @@ export function fsApi(pid) {
   return {
     pid,
     base,
-    list: (path, cursor = null, opts) => get("list", { path, cursor, limit: 500 }, opts),
+    /** opts.gitDir === false：不列 .git（文件树默认） */
+    list: (path, cursor = null, opts = {}) => get("list", { path, cursor, limit: 500, git_dir: opts.gitDir === false ? 0 : null }, opts),
+    /** 项目 git 仓库里未提交的改动：{ git, files: {路径: "M"|"A"|"U"|"D"|"C"}, untracked_dirs, truncated, skipped? } */
+    gitStatus: () => api.get(`${base}/git-status`, { timeout: 20000 }),
     stat: (path, reveal = false) => get("stat", { path, reveal }),
     read: (path, { offset, length, reveal, at } = {}, opts) => get("read", { path, offset, length, reveal, at }, opts),
     files: () => api.get(`${base}/files`, { timeout: 60000 }),

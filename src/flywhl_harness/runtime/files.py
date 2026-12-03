@@ -48,6 +48,7 @@ FULL_READ = 5 * 1024 * 1024        # 一次给全的上限；以上分段只读
 CHUNK = 1024 * 1024                # 分段读每段的上限
 META_ONLY = 50 * 1024 * 1024       # 以上只给元信息与下载
 INDEX_LIMIT = 50_000
+GIT_STATUS_LIMIT = 5000   # 文件树的 git 标记最多报这么多条；超出的只在结果里标 truncated
 SEARCH_TIMEOUT = 10.0
 SEARCH_CAP = 2000
 HUMAN_WINDOW = 2.0                 # 这么久之内人工写过的路径，变更事件标为 human
@@ -168,6 +169,21 @@ def project_git(root: str | Path, *args: str, stdin: bytes | None = None,
     cmd = ["git", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
            "-c", "core.untrackedCache=false", *args]
     return subprocess.run(cmd, cwd=root, env=env, input=stdin, capture_output=True, timeout=timeout)
+
+
+def _git_code(xy: str) -> str | None:
+    """porcelain v1 的两位状态 → 文件树的一个字母：冲突优先，其次未跟踪、新增、删除、修改。"""
+    if xy == "??":
+        return "U"
+    if "U" in xy or xy in ("AA", "DD"):
+        return "C"
+    if xy[0] == "A":
+        return "A"
+    if "D" in xy:
+        return "D"
+    if any(c in "MTRC" for c in xy):
+        return "M"
+    return None
 
 
 def natural_key(name: str) -> list:
@@ -337,6 +353,57 @@ class FileService:
             self._git = (now, ok)
         return self._git[1]
 
+    def git_status(self) -> dict[str, Any]:
+        """项目里有未提交改动的文件，给文件树打标记：``{git, files: {相对路径: 代码}, untracked_dirs, truncated}``。
+
+        代码：M 修改、A 新增（已暂存）、U 未跟踪、D 删除、C 冲突。只看项目根以内，保护区（.flywhl/ 里的数据）不报。
+
+        仓库配置不可信：``git status`` 刷新索引时要给 stat 变了的文件算内容哈希，会跑 ``.gitattributes`` 指定的
+        clean / process 过滤器，过滤器命令写在项目自己的 ``.git/config`` 里（agent 在沙箱里也可能改到它）。
+        所以先列出配置里定义的过滤器，逐个在命令行上清空（命令行 ``-c`` 的优先级最高）；名字没法安全地写进 ``-c``
+        的（带 ``=`` 或换行），宁可不给标记。代价：用 LFS 这类过滤器的文件，stat 变了而内容没变时可能被标成 M。"""
+        if not self.is_git():
+            return {"git": False, "files": {}, "untracked_dirs": [], "truncated": False}
+        try:
+            cfg = self._user_git("config", "--null", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$", timeout=5)
+            names = set()
+            for item in cfg.stdout.decode("utf-8", "surrogateescape").split("\0"):
+                key = item.split("\n", 1)[0]
+                if key.startswith("filter.") and key.count(".") >= 2:
+                    names.add(key[len("filter."):key.rfind(".")])
+            if any("=" in n or "\n" in n or not n for n in names):
+                return {"git": True, "files": {}, "untracked_dirs": [], "truncated": False, "skipped": "过滤器配置无法安全屏蔽"}
+            neutral = [x for n in sorted(names) for x in (
+                "-c", f"filter.{n}.clean=", "-c", f"filter.{n}.smudge=", "-c", f"filter.{n}.process=", "-c", f"filter.{n}.required=false")]
+            prefix = self._user_git("rev-parse", "--show-prefix", timeout=5).stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+            r = self._user_git(*neutral, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames",
+                               "--ignore-submodules=all", "--", ".", timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return {"git": True, "files": {}, "untracked_dirs": [], "truncated": False, "skipped": "git status 失败或超时"}
+        if r.returncode != 0:
+            return {"git": True, "files": {}, "untracked_dirs": [], "truncated": False, "skipped": "git status 失败"}
+        files: dict[str, str] = {}
+        dirs: list[str] = []
+        truncated = False
+        for item in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
+            if len(item) < 4:
+                continue
+            xy, path = item[:2], item[3:]
+            if not path.startswith(prefix):
+                continue
+            rel = path[len(prefix):]
+            if not rel or self.zone(rel.rstrip("/")) == "hidden":
+                continue
+            if len(files) + len(dirs) >= GIT_STATUS_LIMIT:
+                truncated = True
+                break
+            code = _git_code(xy)
+            if code == "U" and rel.endswith("/"):
+                dirs.append(rel.rstrip("/"))
+            elif code:
+                files[rel] = code
+        return {"git": True, "files": files, "untracked_dirs": dirs, "truncated": truncated}
+
     def invalidate_ignore(self) -> None:
         """``.gitignore`` 之类变了：清掉按目录缓存的结果（变更事件触发）。"""
         self._ignore.clear()
@@ -393,8 +460,10 @@ class FileService:
         e["sensitive"] = self._sensitive(rel, real)
         return e
 
-    def list_dir(self, path: str | None, *, cursor: str | None = None, limit: int = LIST_LIMIT) -> dict[str, Any]:
-        """目录在前、自然顺序、不分大小写；一页最多 500 条，只给这一页的条目算 stat、敏感档和忽略。"""
+    def list_dir(self, path: str | None, *, cursor: str | None = None, limit: int = LIST_LIMIT,
+                 git_dir: bool = True) -> dict[str, Any]:
+        """目录在前、自然顺序、不分大小写；一页最多 500 条，只给这一页的条目算 stat、敏感档和忽略。
+        ``git_dir=False`` 时不列 ``.git``（文件树默认这样，右键菜单里可以打开）。"""
         rel, real = self.resolve_read(path, reveal=True)   # 列目录不涉及内容：ask 档的目录也能展开
         if not real.exists():
             raise FileError(404, "not_found", f"{rel or '.'} 不存在")
@@ -412,6 +481,8 @@ class FileService:
             raise FileError(403, "denied", f"没有权限读取目录 {rel or '.'}") from None
         # 保护区里的条目不列出：.flywhl/ 里只剩 config.toml 和 skills/
         items = [x for x in items if self.zone(f"{rel}/{x[2]}" if rel else x[2]) != "hidden"]
+        if not git_dir:
+            items = [x for x in items if x[2] != ".git"]
         items.sort(key=lambda x: (x[0], x[1], x[2]))
         page = items[start:start + limit]
         names = [x[2] for x in page]

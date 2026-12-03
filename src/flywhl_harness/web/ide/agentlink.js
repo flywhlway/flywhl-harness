@@ -137,9 +137,12 @@ export class AgentActivity {
 }
 
 /** 文件树的行、编辑器标签上的标记（HTML 片段，文字是固定的）：正在修改（动画点）、刚修改过（实心点）、目录下面有（空心点） */
-export function agentBadge(mark) {
+/** decorative：外层元素的 aria-label 已经带上这段说明（编辑器标签），标记本身对读屏隐藏，免得名称和可见内容对不上 */
+export function agentBadge(mark, { decorative = false } = {}) {
   const text = { editing: "agent 正在修改", edited: "agent 刚修改过", inside: "里面有 agent 刚修改的文件" }[mark];
-  return text ? `<span class="wb-agent ${mark}" role="img" aria-label="${text}" data-tip="${text}"></span>` : "";
+  if (!text) return "";
+  const a11y = decorative ? `aria-hidden="true"` : `role="img" aria-label="${text}"`;
+  return `<span class="wb-agent ${mark}" ${a11y} data-tip="${text}"></span>`;
 }
 
 // ====================================================================== @文件

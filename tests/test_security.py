@@ -417,6 +417,22 @@ async def test_server_token_flow(ws):
         assert cross.status_code == 403, "带着 cookie 的跨站写请求同样拒绝"
 
 
+async def test_token_page_shows_real_token_path(ws, tmp_path, monkeypatch):
+    """401 页给出的令牌文件位置跟着 FLYWHL_HOME 走：早期写死 ~/.flywhl，设了 FLYWHL_HOME 的人照着找不到。"""
+    import html
+
+    from flywhl_harness.server.app import create_app
+
+    home = tmp_path / "fh<x>"   # 带尖括号：路径要做 HTML 转义
+    monkeypatch.setenv("FLYWHL_HOME", str(home))
+    app = create_app(make_harness(ws, ["好"]), auto_recover=False, token="s3cret")
+    async with _client(app) as c:
+        r = await c.get("/")
+    assert r.status_code == 401
+    assert html.escape(str(home / "server_token")) in r.text
+    assert "<x>" not in r.text and "~/.flywhl" not in r.text
+
+
 @pytest.mark.parametrize("token", [None, "s3cret"])
 async def test_server_rejects_writes_from_other_local_ports(ws, token):
     """同一台机器上别的端口的网页（本地开发服务器、别的工具的控制台）不是本服务：早期版本只比主机名，一律放行。"""

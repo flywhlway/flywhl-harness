@@ -447,6 +447,15 @@ export function appendEventRow(p, ev, V) {
 }
 
 // ====================================================================== 历史：分支与快照
+/** 快照是谁留下的：本会话 / 子代理 / 另一会话（可点过去）/ 手动修改；回滚、旧数据没有归属就不标 */
+function snapOwner(o, V, app) {
+  if (!o) return "";
+  if (o.human) return `<span class="badge square" title="在工作台或文件接口里手动保存前留下的">手动修改</span>`;
+  if (o.mine) return `<span class="badge square brand">${o.session_id === V.sid ? "本会话" : "子代理"}</span>`;
+  const title = o.session_title || o.session_id;
+  return `<a class="badge square snap-owner" href="${app.link("/s/" + encodeURIComponent(o.session_id))}" title="另一会话：${esc(title)}">另一会话：${esc(title)}</a>`;
+}
+
 async function renderHistory(p, V, app) {
   if (!V.sid) { p.innerHTML = emptyHint("尚未开始", "会话的分支历史与工作区快照会显示在这里。"); return; }
   if (!p.childElementCount) p.innerHTML = skeleton();
@@ -458,6 +467,8 @@ async function renderHistory(p, V, app) {
   const kids = {};
   for (const n of tree) (kids[n.parent_id || "root"] ||= []).push(n);
   const forks = new Set(Object.entries(kids).filter(([, v]) => v.length > 1).map(([k]) => k));
+  const others = snaps.filter((x) => !x.owner?.mine).length;
+  const shown = V.snapMine ? snaps.filter((x) => x.owner?.mine) : snaps;
   p.innerHTML = `
     <div class="panel-section">
       <div class="panel-title">会话分支<span class="aside">历史只追加；切换分支只移动 head</span></div>
@@ -468,10 +479,12 @@ async function renderHistory(p, V, app) {
         <button class="btn ghost sm" type="button" data-branch="${esc(n.id)}" aria-label="从这里创建分支">从此分支</button></li>`).join("") || `<li class="empty">暂无条目</li>`}</ul>
     </div>
     <div class="panel-section">
-      <div class="panel-title">工作区快照<span class="aside">写操作前自动创建</span></div>
-      <ul class="list">${snaps.map((s) => `<li class="list-row"><span class="badge mono square">${esc(s.sha.slice(0, 8))}</span><span class="p" title="${esc(s.message)}">${esc(snapLabel(s.message))}</span><span class="muted" style="font-size:11px">${esc(fmt.ago(s.ts))}</span>
-        <span class="row-actions"><button class="btn sm" type="button" data-rollback="${esc(s.sha)}">${icon("undo", "sm")}回滚到此</button></span></li>`).join("") || `<li class="muted" style="font-size:var(--fs-sm);padding:8px 10px">暂无快照（只有写操作才会创建）</li>`}</ul>
+      <div class="panel-title">工作区快照<span class="aside">写操作前自动创建；同一工作区的会话共用</span></div>
+      ${others ? `<div class="toolbar"><label class="check"><input type="checkbox" id="snap-mine" ${V.snapMine ? "checked" : ""}>只看本会话</label><span class="muted" style="font-size:11px">另有 ${others} 个不是本会话留下的</span></div>` : ""}
+      <ul class="list">${shown.map((s) => `<li class="list-row"><span class="badge mono square">${esc(s.sha.slice(0, 8))}</span><span class="p" title="${esc(s.message)}">${esc(snapLabel(s.message))}</span>${snapOwner(s.owner, V, app)}<span class="muted" style="font-size:11px">${esc(fmt.ago(s.ts))}</span>
+        <span class="row-actions"><button class="btn sm" type="button" data-rollback="${esc(s.sha)}">${icon("undo", "sm")}回滚到此</button></span></li>`).join("") || `<li class="muted" style="font-size:var(--fs-sm);padding:8px 10px">${snaps.length ? "本会话还没有留下快照" : "暂无快照（只有写操作才会创建）"}</li>`}</ul>
     </div>`;
+  $("#snap-mine", p)?.addEventListener("change", (e) => { V.snapMine = e.target.checked; renderHistory(p, V, app); });
   const branch = async (entryId) => {
     try {
       await api.post(`/api/sessions/${V.sid}/branch`, { entry_id: entryId });

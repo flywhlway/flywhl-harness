@@ -534,6 +534,20 @@ class Store:
         rows = self._q("SELECT * FROM steps WHERE run_id=? ORDER BY started_at", (run_id,))
         return [StepRecord(**_row(r)) for r in rows]  # type: ignore[arg-type]
 
+    def snapshot_owners(self, shas: list[str]) -> dict[str, dict[str, Any]]:
+        """快照 sha → 产生它的会话、运行和工具。写操作前的快照记在 ``steps.snapshot`` 上（每次都是新提交，不会重复）；
+        人工编辑、回滚产生的快照不在这里。一次最多查 200 个。"""
+        shas = [x for x in dict.fromkeys(shas) if x][:200]
+        if not shas:
+            return {}
+        marks = ",".join("?" * len(shas))
+        rows = self._q(
+            "SELECT st.snapshot, st.run_id, st.tool, r.session_id, s.title, s.parent_session_id FROM steps st "
+            f"JOIN runs r ON r.id = st.run_id LEFT JOIN sessions s ON s.id = r.session_id WHERE st.snapshot IN ({marks})",
+            shas)
+        return {r["snapshot"]: {"run_id": r["run_id"], "tool": r["tool"], "session_id": r["session_id"],
+                                "session_title": r["title"], "parent_session_id": r["parent_session_id"]} for r in rows}
+
     # ================================================================== events
     def append_events(self, run_id: str, events: list[Event]) -> None:
         if not events:

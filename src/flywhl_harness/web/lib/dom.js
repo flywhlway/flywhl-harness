@@ -28,8 +28,21 @@ export function frag(html) {
   return t.content.firstElementChild;
 }
 
-export const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+// 单测在 Node 里导入本模块：老版本 Node 没有 navigator
+export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 export const modKey = isMac ? "⌘" : "Ctrl";
+
+const PC_KEYS = { "⌘": "Ctrl", "⇧": "Shift", "⌥": "Alt", "⌃": "Ctrl", "⌫": "Backspace", "↵": "Enter" };
+/**
+ * 快捷键的显示文字。spec 统一用 Mac 符号书写、键之间用空格分隔，备选写法用 " / " 隔开，如 "⌘ ⇧ F"、"⌘ W / ⌥ W"。
+ * Mac 上连写成 ⌘⇧F；其他平台换成 Ctrl+Shift+F（⌘ 和 ⌃ 都对应 Ctrl）。
+ */
+export function keyLabel(spec, mac = isMac) {
+  return String(spec).split(" / ").map((alt) => {
+    const keys = alt.trim().split(/\s+/);
+    return mac ? keys.join("") : keys.map((k) => PC_KEYS[k] || k).join("+");
+  }).join(" / ");
+}
 
 export const fmt = {
   k(n) {

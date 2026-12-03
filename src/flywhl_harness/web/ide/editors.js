@@ -369,16 +369,25 @@ class Group {
     const dirty = this.area.tabDirty(t);
     const dup = !t.diff && this.area.groups.some((g) => g.tabs.some((x) => x !== t && !x.diff && paths.name(x.path) === name));
     const label = t.diff ? `${name}（快照 ${snapTime(t.diff.ts)}）` : name;
+    const dir = dup ? paths.parent(t.path) || "./" : "";
     const agent = t.diff ? "" : this.area.wb.agent?.markOf(t.path) || "";
     const agentText = { editing: "（agent 正在修改）", edited: "（agent 刚修改过）" }[agent] || "";
     t.tab.className = `wb-tab${t.preview ? " preview" : ""}${t.deleted ? " deleted" : ""}${dirty ? " dirty" : ""}${t.diff ? " diff" : ""}${this.current() === t ? " active" : ""}${agent ? ` agent-${agent}` : ""}`;
     t.tab.title = t.path + (t.diff ? ` · 快照 ${snapTime(t.diff.ts)} ↔ 当前` : "") + (t.deleted ? "（已删除）" : "") + (dirty ? "（未保存）" : "") + agentText;
-    t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(t.diff ? `${name} ↔ 快照` : name)}</span>`
-      + (dup ? `<span class="wb-tab-dir">${esc(paths.parent(t.path) || "./")}</span>` : "")
-      + agentBadge(agent)
-      + `<button class="wb-tab-close" type="button" tabindex="-1" aria-label="关闭 ${esc(label)}"><span class="wb-tab-dot" aria-hidden="true"></span>${icon("x", "sm")}</button>`;
+    const shown = t.diff ? `${name} ↔ 快照` : name;
+    // 关闭“按钮”只给鼠标用，不做成 button：tab 里不能再嵌可聚焦的控件（读屏会把两者混在一起）。
+    // 键盘和读屏用 ⌘W / ⌥W、中键或右键菜单关闭
+    t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(shown)}</span>`
+      // 名字和目录之间留一个空格文本节点（flex 容器里不渲染，间距照旧由 gap 给）：可见文字按行内拼接是
+      // “test_pricing.py tests”，和 aria-label 一致；少了空格就成了“test_pricing.pytests”（WCAG 2.5.3）。
+      // agent 标记的说明已经写进 aria-label，标记本身对读屏隐藏
+      + (dup ? ` <span class="wb-tab-dir">${esc(dir)}</span>` : "")
+      + agentBadge(agent, { decorative: true })
+      + `<span class="wb-tab-close" aria-hidden="true" title="关闭 ${esc(label)}"><span class="wb-tab-dot"></span>${icon("x", "sm")}</span>`;
     t.tab.querySelector(".wb-tab-close").onclick = (e) => { e.stopPropagation(); this.close(t); };
-    t.tab.setAttribute("aria-label", `${label}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}${agentText}`);
+    // 名称以可见文字开头（WCAG 2.5.3），状态跟在后面
+    const extra = t.diff ? `（快照 ${snapTime(t.diff.ts)}）` : "";
+    t.tab.setAttribute("aria-label", `${shown}${dir ? " " + dir : ""}${extra}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}${agentText}`);
   }
 
   activate(t, { focus = false } = {}) {

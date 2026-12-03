@@ -155,3 +155,30 @@ def test_shared_data_dir_does_not_restrict_session_workspaces(tmp_path):
     other.mkdir()
     h = make_harness(ws_dir, ["好"], data_dir=str(tmp_path / "shared-data"))
     assert h.foreign_workspace(h.create_session("别处", workspace=str(other))) is None
+
+
+async def test_snapshots_say_which_session_left_them(proj):
+    """同一工作区的会话共用一串快照：每条标出是谁留下的，子代理的算本会话，手动保存的标“手动”，回滚这类没有归属的不标。"""
+    h = make_harness(proj, ["好"], snapshots=True)
+    app = create_app(h, auto_recover=False)
+    a = h.create_session("甲", workspace=str(proj))
+    b = h.create_session("乙", workspace=str(proj))
+    child = h.create_session("子代理", workspace=str(proj), parent_session_id=a.id)
+    ws = h.workspace(a)
+    shas: dict[str, str] = {}
+    for s in (a, b, child):
+        run = h.store.create_run(s.id, "写文件")
+        sha = await ws.shadow.snapshot(f"before write call-{s.title}")
+        h.store.step_started(run.id, f"call-{s.title}", tool="write", effect="write", idem_key="k", input_hash="h", snapshot=sha)
+        shas[s.title] = sha
+    human = await ws.shadow.snapshot("before human edit")
+    restore = await ws.shadow.snapshot("restore 0123456789")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as c:
+        rows = (await c.get(f"/api/sessions/{a.id}/snapshots")).json()
+    by = {r["sha"]: r for r in rows}
+    assert by[shas["甲"]]["owner"]["mine"] is True and by[shas["甲"]]["owner"]["session_title"] == "甲"
+    assert by[shas["乙"]]["owner"]["mine"] is False and by[shas["乙"]]["owner"]["session_id"] == b.id
+    assert by[shas["子代理"]]["owner"]["mine"] is True and by[shas["子代理"]]["owner"]["parent_session_id"] == a.id
+    assert by[human]["owner"] == {"human": True, "mine": False}
+    assert "owner" not in by[restore]
+    assert h.store.snapshot_owners([]) == {}

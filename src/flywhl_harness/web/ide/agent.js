@@ -2,7 +2,7 @@
 // 会话面板以紧凑模式复用 mountSession：会话接口的前缀跟着当前项目走，所以列出的、新建的都是当前项目的会话。
 // 工作台隐藏时（切到别的页面或别的项目）卸掉会话视图、断开 SSE，再显示时重新挂上：
 // 接口前缀已经换成别的项目时，留着的视图会把请求发错地方。
-import { fmt, h, modKey, store } from "../lib/dom.js";
+import { fmt, h, keyLabel, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { RUN_STATUS } from "../lib/meta.js";
 import { announce, dialog, openMenu, toast } from "../lib/ui.js";
@@ -11,7 +11,7 @@ import { codePoint, pasteRefusal, revealNonAscii } from "./agentlink.js";
 import { registerPanel, withWorkbench } from "./shell.js";
 
 export function registerSessionPanel() {
-  registerPanel("right", "session", (el, wb) => new SessionPanel(el, wb).api(), { title: "会话", icon: "chat", order: 10, shortcut: `${modKey}L` });
+  registerPanel("right", "session", (el, wb) => new SessionPanel(el, wb).api(), { title: "会话", icon: "chat", order: 10, shortcut: keyLabel("⌘ L") });
 }
 
 class SessionPanel {

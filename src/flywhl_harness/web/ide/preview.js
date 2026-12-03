@@ -108,7 +108,8 @@ export function createViewer(path, ctx) {
     for (const b of buttons) {
       if (b === "sep") { tools.append(h("span", { class: "wb-tool-sep", role: "separator" })); continue; }
       if (b.text) { tools.append(h("span", { class: "wb-tool-info" }, b.text)); continue; }
-      const btn = h("button", { class: `btn ghost sm${b.pressed ? " on" : ""}`, type: "button", "aria-pressed": b.pressed != null ? String(!!b.pressed) : null, "data-tip": b.tip || null, "aria-label": b.label, "data-act": b.act || null, "aria-haspopup": b.menu ? "menu" : null });
+      const btn = h("button", { class: `btn ghost sm${b.pressed ? " on" : ""}`, type: "button", "aria-pressed": b.pressed != null ? String(!!b.pressed) : null, "data-tip": b.tip || b.label, "aria-label": b.label, "data-act": b.act || null, "aria-haspopup": b.menu ? "menu" : null });
+      // 栏窄时（见 style.css 的 @container wb-viewer）文字隐藏、只留图标，悬停提示和 aria-label 仍给出名称
       btn.innerHTML = `${b.icon ? icon(b.icon, "sm") : ""}<span>${esc(b.label)}</span>`;
       btn.onclick = b.run;
       tools.append(btn);

@@ -2,7 +2,7 @@
 // 数据流：初次渲染来自会话时间线（持久化状态）；运行中的增量来自 SSE（带 seq，按 seq 去重，可断线续传）；
 // Run 结束时再以持久化状态重绘一次，保证页面与数据库一致。
 import { api, apiUrl } from "../lib/api.js";
-import { $, $$, copyText, esc, fmt, h, isTyping, modKey, store } from "../lib/dom.js";
+import { $, $$, copyText, debounce, esc, fmt, h, isTyping, keyLabel, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { ACTIVE, DEMO_TEMPLATES, EVENT_TYPES, MODES, REAL_TEMPLATES, RUN_STATUS, TERMINAL, WEB_LEVELS, errorText, modeOf, statusBadge, webLevel, webRank } from "../lib/meta.js";
 import { announce, confirmDialog, openMenu, setTitle, toast } from "../lib/ui.js";
@@ -47,7 +47,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
       <span class="divider-v hide-sm"></span>
       <button class="btn" type="button" id="s-mode" aria-haspopup="menu" aria-expanded="false"></button>
       <span class="actions" id="s-run-actions"></span>
-      ${compact ? "" : `<button class="btn ghost icon" type="button" id="s-insp" aria-label="检查器" data-tip="显示或隐藏检查器（${modKey} + \\）">${icon("panel")}</button>`}
+      ${compact ? "" : `<button class="btn ghost icon" type="button" id="s-insp" aria-label="检查器" data-tip="显示或隐藏检查器（${keyLabel("⌘ \\")}）">${icon("panel")}</button>`}
       <button class="btn ghost icon" type="button" id="s-more" aria-label="会话操作" aria-haspopup="menu" aria-expanded="false" data-tip="重命名、导出、归档">${icon("more")}</button>
     </div>`;
   const ws = h("div", { class: "workspace" });
@@ -62,6 +62,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
   const insp = compact ? { el: null, render() {}, onEvent() {} } : createInspector(V, {
     get info() { return app.info; },
     resumeRun: (r) => resumeRun(r),
+    link: (path) => app.link(path),     // 历史页里“另一会话”的快照链到那个会话
   });
   const scrim = h("div", { class: "inspector-scrim", "aria-hidden": "true" });   // 窄屏覆盖层外的遮罩（样式见 style.css）
   if (insp.el) ws.append(conv, insp.el, scrim); else ws.append(conv);
@@ -426,6 +427,9 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
     insp.onEvent(ev);
   }
 
+  // 侧栏的会话状态靠 6 秒一次的轮询；当前会话的状态变了（等审批、暂停、批准后继续）这里先知道，马上刷新。
+  // 打开页面时会回放历史事件，合并成一次请求；终态由 run_end 刷新
+  const refreshSide = debounce(() => app.refreshSessions(), 300);
   const H = {
     run_start() { setRunning(true); },
     status(d) {
@@ -434,6 +438,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
       if (TERMINAL.has(d.to) || d.to === "paused") setRunning(false);
       else { renderHeader(); renderComposerStatus(); }
       if (d.to === "waiting_human") announce("有操作等待你的审批");
+      if (!TERMINAL.has(d.to)) refreshSide();
     },
     message_start(d) { if (d.role === "assistant") startLive(d.message_id); },
     message_update(d) {

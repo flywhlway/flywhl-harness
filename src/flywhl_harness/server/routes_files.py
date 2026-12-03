@@ -47,8 +47,13 @@ def files_router(dep: Callable[..., Awaitable[Harness]]) -> APIRouter:
     r = APIRouter()
 
     @r.get("/list")
-    async def list_dir(path: str = "", cursor: str | None = None, limit: int = 500, h: Harness = Depends(dep)):
-        return await _call(files_for(h).list_dir, path, cursor=cursor, limit=limit)
+    async def list_dir(path: str = "", cursor: str | None = None, limit: int = 500, git_dir: bool = True,
+                       h: Harness = Depends(dep)):
+        return await _call(files_for(h).list_dir, path, cursor=cursor, limit=limit, git_dir=git_dir)
+
+    @r.get("/git-status")
+    async def git_status(h: Harness = Depends(dep)):
+        return await _call(files_for(h).git_status)
 
     @r.get("/stat")
     async def stat(path: str = "", reveal: bool = False, h: Harness = Depends(dep)):

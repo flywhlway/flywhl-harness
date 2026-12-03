@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import html
 import json
 import re
 from contextlib import asynccontextmanager
@@ -163,7 +164,7 @@ _TOKEN_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <h1 style="font-size:1.25rem">需要访问令牌</h1>
 <p>这个控制台能批准命令、切换权限，所以默认要求访问令牌。请使用启动时终端里打印的完整链接打开（带 <code>?token=</code>），
 之后浏览器会记住 30 天。</p>
-<p>链接找不到了：令牌保存在 <code>~/.flywhl/server_token</code>，在地址后面加上 <code>/?token=令牌</code> 即可。</p>
+<p>链接找不到了：令牌保存在 <code>{token_path}</code>，在地址后面加上 <code>/?token=令牌</code> 即可。</p>
 </body></html>"""
 
 
@@ -542,7 +543,16 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
         if h.foreign_workspace(s):
             return []
         ws = h.workspace(s)
-        return await ws.shadow.log() if ws.shadow else []
+        rows = await ws.shadow.log() if ws.shadow else []
+        # 快照按工作区记：同一工作区的会话看到的是同一串快照。标出每条是谁留下的，前端据此区分“本会话”
+        owners = h.store.snapshot_owners([x["sha"] for x in rows])
+        for x in rows:
+            o = owners.get(x["sha"])
+            if o:
+                x["owner"] = {**o, "mine": sid in (o["session_id"], o["parent_session_id"])}
+            elif x["message"] == "before human edit":
+                x["owner"] = {"human": True, "mine": False}
+        return rows
 
     @r.post("/sessions/{sid}/rollback")
     async def rollback(sid: str, body: RollbackBody, h: Harness = Depends(dep)) -> dict[str, Any]:
@@ -778,7 +788,9 @@ def create_app(harness: Harness, *, auto_recover: bool = True, token: str | None
                         or (auth[7:] if auth.lower().startswith("bearer ") else ""))
             if not hmac.compare_digest(supplied.encode(), token.encode()):
                 if request.url.path == "/":
-                    return HTMLResponse(_TOKEN_PAGE, status_code=401)
+                    # 令牌文件跟着 FLYWHL_HOME 走，和“环境与安全”页显示的路径一致
+                    page = _TOKEN_PAGE.replace("{token_path}", html.escape(str(flywhl_home() / "server_token")))
+                    return HTMLResponse(page, status_code=401)
                 return JSONResponse({"detail": "需要访问令牌：请用启动时打印的链接打开"}, status_code=401)
             if query:
                 resp = RedirectResponse("/", status_code=303)   # 写入 cookie 后去掉地址栏里的令牌
