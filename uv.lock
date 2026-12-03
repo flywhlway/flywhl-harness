@@ -26,7 +26,7 @@ wheels = [
 
 [[package]]
 name = "anthropic"
-version = "2.8.0"
+version = "2.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -38,9 +38,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/75/e6/aabc3c266a0aaf38fa542648585741fce9616ba4cd034ddde74548f790a0/anthropic-2.8.0.tar.gz", hash = "sha256:d34e389ba0544cd64e033eb7475f46cc1ac6f2a388cdcd472b33ad4ac29ef40c", size = 1976933, upload-time = "2026-11-10T16:33:19.38Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/8f/8c846733586b5854c1370b19cf62e3420dde9622f2c1b7107a53100740bb/anthropic-2.15.0.tar.gz", hash = "sha256:fb9ae93fe9ff88ae495189ebbe5097837823d95444178ef31535527051f76fb4", size = 2095855, upload-time = "2026-11-30T19:31:02.042Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/8e/f8ef271dcbe3b187879b660c129ee36ef655c7b878f6878460891d9b2a26/anthropic-2.8.0-py3-none-any.whl", hash = "sha256:76ad332e2d500fc54d0112cf100544ad1a7605e71e092b98d9eb664d2b66e283", size = 2456925, upload-time = "2026-11-10T16:33:21.388Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/13/c624bec9ccdee23efd478dca244ece6392837cf421345e6ef024997847b2/anthropic-2.15.0-py3-none-any.whl", hash = "sha256:018e4d0d479c0b2669a1091a0e7d7247c0a1201a8747f773ad11d24db84acadb", size = 2732014, upload-time = "2026-11-30T19:30:59.869Z" },
 ]
 
 [[package]]
