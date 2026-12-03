@@ -85,7 +85,8 @@ export function highlight(code, lang) {
 function codeBlock(code, lang) {
   return `<div class="code"><div class="code-head"><span class="code-lang">${esc(lang || "text")}</span>`
     + `<button class="code-copy" type="button" data-copy-code aria-label="复制代码">${icon("copy", "sm")}<span>复制</span></button></div>`
-    + `<pre><code class="lang-${esc(lang)}">${highlight(code, lang)}</code></pre></div>`;
+    // 长代码要横向滚动：tabindex 让键盘也能滚（axe scrollable-region-focusable）
+    + `<pre tabindex="0"><code class="lang-${esc(lang)}">${highlight(code, lang)}</code></pre></div>`;
 }
 
 /** opts.image(src) → 图片地址或 null；opts.link(href) → 站内路径或 null（渲染成 data-open-path，由调用方处理点击） */

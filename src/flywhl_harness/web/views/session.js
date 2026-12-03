@@ -2,7 +2,7 @@
 // 数据流：初次渲染来自会话时间线（持久化状态）；运行中的增量来自 SSE（带 seq，按 seq 去重，可断线续传）；
 // Run 结束时再以持久化状态重绘一次，保证页面与数据库一致。
 import { api, apiUrl } from "../lib/api.js";
-import { $, $$, copyText, esc, fmt, h, isTyping, modKey, store } from "../lib/dom.js";
+import { $, $$, copyText, esc, fmt, h, isTyping, keyLabel, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { ACTIVE, DEMO_TEMPLATES, EVENT_TYPES, MODES, REAL_TEMPLATES, RUN_STATUS, TERMINAL, WEB_LEVELS, errorText, modeOf, statusBadge, webLevel, webRank } from "../lib/meta.js";
 import { announce, confirmDialog, openMenu, setTitle, toast } from "../lib/ui.js";
@@ -47,7 +47,7 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
       <span class="divider-v hide-sm"></span>
       <button class="btn" type="button" id="s-mode" aria-haspopup="menu" aria-expanded="false"></button>
       <span class="actions" id="s-run-actions"></span>
-      ${compact ? "" : `<button class="btn ghost icon" type="button" id="s-insp" aria-label="检查器" data-tip="显示或隐藏检查器（${modKey} + \\）">${icon("panel")}</button>`}
+      ${compact ? "" : `<button class="btn ghost icon" type="button" id="s-insp" aria-label="检查器" data-tip="显示或隐藏检查器（${keyLabel("⌘ \\")}）">${icon("panel")}</button>`}
       <button class="btn ghost icon" type="button" id="s-more" aria-label="会话操作" aria-haspopup="menu" aria-expanded="false" data-tip="重命名、导出、归档">${icon("more")}</button>
     </div>`;
   const ws = h("div", { class: "workspace" });

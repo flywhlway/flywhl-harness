@@ -3,9 +3,9 @@
 // 多项目：#/p/<项目>/… 进入某个项目，旧的 #/s/<会话>、#/runs 等落在默认项目（-w 指定的目录）上。
 // 工作台（文件、编辑、预览）是 …/ide：每个项目的工作台常驻，切到别的页面只是隐藏。
 import { api, setScope } from "./lib/api.js";
-import { $, copyText, esc, fmt, h, isTyping, modKey, store } from "./lib/dom.js";
+import { $, copyText, esc, fmt, h, isTyping, keyLabel, modKey, store } from "./lib/dom.js";
 import { icon } from "./lib/icons.js";
-import { MODES, RUN_STATUS } from "./lib/meta.js";
+import { MODES, RUN_STATUS, TERMINAL, statusTone } from "./lib/meta.js";
 import { announce, dialog, flashCopied, installTooltips, notify, openMenu, openPalette, promptDialog, setTitle, setTitleCount, toast } from "./lib/ui.js";
 import { mountApprovals, mountRuns, mountTools } from "./views/pages.js";
 import { addProjectDialog, fetchProjects, manageProjects, openSwitcher, renderSwitcher } from "./views/projects.js";
@@ -75,8 +75,8 @@ function renderSidebarStatic() {
   $("#project-switch").onclick = (e) => openSwitcher(app, e.currentTarget);
   $("#new-session").innerHTML = `${icon("compose")}新建会话`;
   $("#new-session").onclick = () => { closeNav(); app.navigate(app.link("/")); };
-  $("#open-palette").innerHTML = `${icon("search")}<span class="grow">搜索或执行命令</span><span class="kbd">${modKey}</span><span class="kbd">K</span>`;
-  $("#open-palette").setAttribute("aria-label", `打开命令面板（${modKey} + K）`);
+  // 名称取可见文字（WCAG 2.5.3 名称含可见标签）；快捷键小块对读屏隐藏，快捷键由 aria-keyshortcuts 声明
+  $("#open-palette").innerHTML = `${icon("search")}<span class="grow">搜索或执行命令</span><span class="kbd" aria-hidden="true">${modKey}</span><span class="kbd" aria-hidden="true">K</span>`;
   $("#open-palette").onclick = palette;
   $("#scrim").onclick = closeNav;
   $("#toggle-archived").onclick = () => toggleArchived();
@@ -122,8 +122,11 @@ function renderSessions() {
     return;
   }
   ul.innerHTML = list.map((s) => {
-    const st = s.active_run ? "running" : s.last_run?.status || "";
-    const tone = { running: "brand pulse", waiting_human: "warning", completed: "success", failed: "danger", paused: "", interrupted: "warning" }[st] ?? "";
+    // 活动运行就是最新一次运行（服务端把它作为 last_run 返回），直接看它的状态：等审批、暂停都要如实显示。
+    // 只有列表还没跟上（最新记录已是终态但运行仍在进行）时才退回“运行中”
+    let st = s.last_run?.status || "";
+    if (s.active_run && (!st || TERMINAL.has(st))) st = "running";
+    const tone = statusTone(st) + (s.active_run && st === "running" ? " pulse" : "");
     const label = st ? RUN_STATUS[st]?.label || st : "未运行";
     return `<li><a href="${app.link("/s/" + encodeURIComponent(s.id))}"${r.sid === s.id ? ' aria-current="page"' : ""} title="${esc(s.title)}">
       <span class="dot ${tone}" aria-hidden="true"></span><span class="t">${esc(s.title)}</span><span class="s">${esc(label)} · ${esc(fmt.ago(s.updated_at))}</span></a>
@@ -355,7 +358,7 @@ function palette() {
     else cmds.push({ group: "工作台", label: "按名字打开文件…", icon: "fileSearch", keywords: "quick open file", run: () => { app.navigate(app.link("/ide")); setTimeout(() => app.view?.workbench?.quick.open(), 50); } });
     if (v?.sid) {
       const s = app.sessions.find((x) => x.id === v.sid) || app.archived.find((x) => x.id === v.sid);
-      cmds.push({ group: "当前会话", label: "显示或隐藏检查器", icon: "panel", hint: `${modKey} \\`, run: () => v.toggleInspector() });
+      cmds.push({ group: "当前会话", label: "显示或隐藏检查器", icon: "panel", hint: keyLabel("⌘ \\"), run: () => v.toggleInspector() });
       if (v.running) cmds.push({ group: "当前会话", label: "停止当前运行", icon: "stop", run: () => v.stop() });
       cmds.push({ group: "当前会话", label: "重命名会话", icon: "pencil", keywords: "rename title", run: () => v.rename() });
       cmds.push({ group: "当前会话", label: "导出为 Markdown", icon: "download", keywords: "export markdown", run: () => exportSession(v.sid) });
@@ -371,16 +374,17 @@ function palette() {
 }
 
 function shortcutsHelp() {
-  const rows = [[`${modKey} K`, "打开命令面板"], ["/", "聚焦输入框"], ["Enter", "发送 / 插话"], ["Shift Enter", "换行"],
-    ["↑ ↓", "输入框为空时翻阅发送过的任务"], ["A", "跳到第一个待审批操作（再按 Enter 批准）"],
-    [`${modKey} \\`, "显示或隐藏检查器（工作台里：向右拆分编辑区）"], [`${modKey} Enter`, "对话框中确认"], ["Esc", "关闭菜单、对话框与面板"],
-    [`${modKey} ⇧ P`, "命令面板（同 ⌘K）"], [`${modKey} P`, "工作台：按名字打开文件，输入 :行号 跳到行"], [`${modKey} ⇧ F`, "工作台：在文件中搜索"],
-    [`${modKey} B`, "工作台：显示或收起侧面板"], [`${modKey} W / ⌥ W`, "工作台：关闭标签（浏览器占用 ⌘W 时用 ⌥W）"],
-    [`${modKey} ⇧ T / ⌥ ⇧ T`, "工作台：重新打开刚关闭的标签"], ["⌃ Tab / ⌥ ]", "工作台：按最近使用切换标签"],
-    [`${modKey} L`, "工作台：把编辑器里的选区插进右栏会话的输入框（不发送）；没有选区时打开会话"], ["@", "会话输入框：引用项目里的文件（只插入路径）"],
+  // 用 Mac 符号书写，keyLabel 换成当前平台的写法；" / " 分隔的是备选按法
+  const rows = [["⌘ K", "打开命令面板"], ["/", "聚焦输入框"], ["Enter", "发送 / 插话"], ["⇧ Enter", "换行"],
+    ["↑ / ↓", "输入框为空时翻阅发送过的任务"], ["A", "跳到第一个待审批操作（再按 Enter 批准）"],
+    ["⌘ \\", "显示或隐藏检查器（工作台里：向右拆分编辑区）"], ["⌘ Enter", "对话框中确认"], ["Esc", "关闭菜单、对话框与面板"],
+    ["⌘ ⇧ P", `命令面板（同 ${keyLabel("⌘ K")}）`], ["⌘ P", "工作台：按名字打开文件，输入 :行号 跳到行"], ["⌘ ⇧ F", "工作台：在文件中搜索"],
+    ["⌘ B", "工作台：显示或收起侧面板"], ["⌘ W / ⌥ W", `工作台：关闭标签（浏览器占用 ${keyLabel("⌘ W")} 时用 ${keyLabel("⌥ W")}）`],
+    ["⌘ ⇧ T / ⌥ ⇧ T", "工作台：重新打开刚关闭的标签"], ["⌃ Tab / ⌥ ]", "工作台：按最近使用切换标签"],
+    ["⌘ L", "工作台：把编辑器里的选区插进右栏会话的输入框（不发送）；没有选区时打开会话"], ["@", "会话输入框：引用项目里的文件（只插入路径）"],
     ["⌃ `", "工作台：显示或收起终端"], ["⌃ ⇧ `", "工作台：新开一个终端"],
-    ["F2", "文件树：重命名"], [`${modKey} ⌫`, "文件树：删除（可撤销）"], [`${modKey} Z`, "文件树：撤销删除"], ["Space / Enter", "文件树：预览 / 打开并固定"]];
-  const body = h("div", { html: `<table class="table" style="font-size:var(--fs-sm)"><tbody>${rows.map(([k, d]) => `<tr><td style="width:40%">${k.split(" ").map((x) => `<span class="kbd">${esc(x)}</span>`).join(" ")}</td><td>${esc(d)}</td></tr>`).join("")}</tbody></table>` });
+    ["F2", "文件树：重命名"], ["⌘ ⌫", "文件树：删除（可撤销）"], ["⌘ Z", "文件树：撤销删除"], ["Space / Enter", "文件树：预览 / 打开并固定"]];
+  const body = h("div", { html: `<table class="table" style="font-size:var(--fs-sm)"><tbody>${rows.map(([k, d]) => `<tr><td style="width:40%">${k.split(" / ").map((x) => `<span class="kbd">${esc(keyLabel(x))}</span>`).join(" / ")}</td><td>${esc(d)}</td></tr>`).join("")}</tbody></table>` });
   dialog({ title: "键盘快捷键", iconName: "keyboard", body, confirmText: "知道了", hideCancel: true });
 }
 

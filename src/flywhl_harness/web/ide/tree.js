@@ -5,7 +5,7 @@
 // 鼠标：单击预览、双击固定，⌘ 点击多选、⇧ 点击选范围；拖拽移动（悬停目录 600ms 自动展开），从系统拖进来的文件走上传。
 // 变更事件：只重新列出受影响的、已经加载过的目录，选中、焦点和滚动位置都保留。
 import { agentBadge } from "./agentlink.js";
-import { copyText, fmt, h, isMac, modKey } from "../lib/dom.js";
+import { copyText, fmt, h, isMac, keyLabel, store } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, openMenu, toast, confirmDialog, dialog } from "../lib/ui.js";
 import { paths } from "./fsapi.js";
@@ -13,6 +13,11 @@ import { watch } from "./events.js";
 import { added } from "./watchack.js";
 
 const ROW = 22, OVERSCAN = 20, PAGE = 500, UPLOAD_MAX = 8 * 1024 * 1024;
+const GIT = {
+  M: { cls: "m", text: "已修改" }, A: { cls: "a", text: "新增（已暂存）" }, U: { cls: "u", text: "未跟踪" },
+  D: { cls: "d", text: "已删除" }, C: { cls: "c", text: "有冲突" },
+};
+const GIT_RANK = { C: 4, M: 3, D: 2, A: 1, U: 1 };   // 目录圆点的颜色取里面最要紧的一种
 const DRAG_TYPE = "application/x-flywhl-paths";
 
 let seq = 0;
@@ -36,6 +41,11 @@ export class FileTree {
     this.reloadTimers = new Map();
     this.watched = new Set();   // 已经报给服务端的目录：新加进来的要在订阅生效后重新列一遍
     this.lastTrash = null;
+    this.gitMarks = null;       // { files: Map(路径 → 代码), dirs: Map(目录 → 代码), untracked: [目录] }
+    this.gitTimer = 0;
+    this.showGitDir = store.get("flywhl.tree.showGitDir", false);
+    // 在终端或别的工具里提交、切分支不会产生工作区文件变更：回到页面时重新取一次
+    window.addEventListener("focus", () => { if (this.wb.visible) this.scheduleGit(300); });
     this.typeahead = { buf: "", at: 0 };
     this.build();
   }
@@ -82,7 +92,7 @@ export class FileTree {
     if (!d) { d = { total: 0, items: [], pages: new Set(), loading: new Set(), error: null }; this.dirs.set(dir, d); }
     d.loading.add(page);
     try {
-      const res = await this.fs.list(dir, page ? String(page * PAGE) : null);
+      const res = await this.fs.list(dir, page ? String(page * PAGE) : null, { gitDir: this.showGitDir });
       if (this.dirs.get(dir) !== d) return;   // 等待期间目录被整个重载过
       if (d.pages.size && res.total !== d.total) { d.loading.delete(page); this.scheduleReload(dir, 0); return; }
       d.total = res.total;
@@ -91,7 +101,7 @@ export class FileTree {
       res.entries.forEach((e, i) => { d.items[page * PAGE + i] = e; this.nodes.set(e.path, e); });
       d.pages.add(page);
       // 状态栏的 git 标记跟着根目录的结果重绘：推送状态可能先到，那次重绘时还不知道是不是 git 仓库
-      if (dir === "" && page === 0 && this.git !== res.git) { this.git = res.git; this.wb.renderStatus?.(); }
+      if (dir === "" && page === 0 && this.git !== res.git) { this.git = res.git; this.wb.renderStatus?.(); this.scheduleGit(0); }
     } catch (e) {
       if (page === 0) d.error = e.status === 404 ? "目录不存在" : e.message;
       if (page === 0 && e.status === 404 && dir) { this.expanded.delete(dir); this.wb.state.touch("expanded"); }
@@ -111,7 +121,7 @@ export class FileTree {
     const next = { total: 0, items: [], pages: new Set(), loading: new Set(), error: null };
     try {
       for (const page of pages) {
-        const res = await this.fs.list(dir, page ? String(page * PAGE) : null);
+        const res = await this.fs.list(dir, page ? String(page * PAGE) : null, { gitDir: this.showGitDir });
         next.total = res.total;
         next.items.length = res.total;
         res.entries.forEach((e, i) => { next.items[page * PAGE + i] = e; });
@@ -138,8 +148,51 @@ export class FileTree {
     this.reloadTimers.set(dir, setTimeout(() => { this.reloadTimers.delete(dir); this.reloadDir(dir); }, ms));
   }
 
+  // ------------------------------------------------------------------ git 标记
+  /** 重新取 git 状态：文件变更、刷新、窗口重新获得焦点（可能在外面提交过）时调用，合并成一次请求 */
+  scheduleGit(ms = 800) {
+    clearTimeout(this.gitTimer);
+    this.gitTimer = setTimeout(() => this.loadGit(), ms);
+  }
+
+  async loadGit() {
+    if (!this.git) { if (this.gitMarks) { this.gitMarks = null; this.refresh(); } return; }
+    const r = await this.fs.gitStatus().catch(() => null);
+    if (!r) return;
+    const files = new Map(Object.entries(r.files || {}));
+    const dirs = new Map();
+    const mark = (path, code) => {
+      for (let d = paths.parent(path); d; d = paths.parent(d)) {
+        const cur = dirs.get(d);
+        if (cur && GIT_RANK[cur] >= GIT_RANK[code]) break;   // 上层已经标过同级或更要紧的
+        dirs.set(d, code);
+      }
+    };
+    for (const [p, c] of files) mark(p, c);
+    for (const d of r.untracked_dirs || []) mark(d, "U");
+    this.gitMarks = { files, dirs, untracked: r.untracked_dirs || [] };
+    this.refresh();
+  }
+
+  /** 一行的 git 标记："M" 等字母；目录里有改动时是 "dot:M" 这样；没有改动是 "" */
+  gitOf(path, isDir) {
+    const g = this.gitMarks;
+    if (!g) return "";
+    const f = g.files.get(path);
+    if (f) return f;
+    for (const d of g.untracked) if (path === d || path.startsWith(d + "/")) return "U";
+    return isDir && g.dirs.has(path) ? "dot:" + g.dirs.get(path) : "";
+  }
+
+  toggleGitDir() {
+    this.showGitDir = !this.showGitDir;
+    store.set("flywhl.tree.showGitDir", this.showGitDir);
+    for (const d of this.dirs.keys()) this.scheduleReload(d, 0);
+  }
+
   /** SSE 变更：父目录已加载才需要处理 */
   onFsEvent(msg) {
+    if (msg.type === "fs" || msg.type === "lagged") this.scheduleGit();
     if (msg.type === "lagged" || msg.ignore_changed) { for (const d of this.dirs.keys()) this.scheduleReload(d); return; }
     if (msg.type !== "fs") return;
     for (const c of msg.changes || []) {
@@ -305,7 +358,8 @@ export class FileTree {
     const sel = this.selected.has(e.path), foc = this.focusPath === e.path;
     const renaming = this.edit?.mode === "rename" && this.edit.path === e.path;
     const agent = this.wb.agent?.markOf(e.path) || "";
-    const sig = [e.name, e.kind, e.ignored, e.sensitive, e.outside, open, sel, foc, renaming, r.depth, r.pos, r.size, this.dropTarget === e.path, this.wb.activePath?.() === e.path, agent].join("|");
+    const gm = this.gitOf(e.path, isDir);
+    const sig = [e.name, e.kind, e.ignored, e.sensitive, e.outside, open, sel, foc, renaming, r.depth, r.pos, r.size, this.dropTarget === e.path, this.wb.activePath?.() === e.path, agent, gm].join("|");
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
     const keepInput = renaming && el.contains(this.edit.input);
@@ -324,7 +378,7 @@ export class FileTree {
     const link = e.kind === "link" || e.outside ? `<span class="wb-badge" role="img" aria-label="${e.outside ? "指向项目之外的链接" : "断开的链接"}" data-tip="${e.outside ? "指向项目之外：能看到，打不开" : "断开的软链接"}">${icon("external", "sm")}</span>` : "";
     el.innerHTML = `<span class="wb-twisty">${isDir ? icon(open ? "chevronDown" : "chevronRight", "sm") : ""}</span>`
       + `<span class="wb-ic">${icon(isDir ? "folder" : "file", "sm")}</span>`
-      + (renaming ? "" : `<span class="wb-name"></span>`) + lock + link + agentBadge(agent);
+      + (renaming ? "" : `<span class="wb-name"></span>`) + lock + link + agentBadge(agent) + gitBadge(gm);
     if (renaming) el.insertBefore(this.edit.input, el.children[2] || null);
     else el.querySelector(".wb-name").textContent = e.name;
     if (e.link_target) el.title = `→ ${e.link_target}`; else el.removeAttribute("title");
@@ -407,6 +461,8 @@ export class FileTree {
     if (!n) return;
     if (n.kind === "dir") { this.expand(path, !this.expanded.has(path)); return; }
     this.wb.open(path, { preview: !pinned, focus: focusEditor });
+    // 手机宽度下文件树盖在编辑区上：打开文件后收起，直接看到内容
+    if (this.wb.narrow?.matches && this.wb.state.get("layout").sideOpen) this.wb.toggleSide();
   }
 
   // ------------------------------------------------------------------ 键盘
@@ -523,7 +579,7 @@ export class FileTree {
       items.push("sep");
       if (one) items.push({ label: "重命名…", icon: "pencil", kbd: "F2", onSelect: () => this.startRename(one.path) });
       items.push({ label: ts.length > 1 ? `创建 ${ts.length} 个副本` : "创建副本", icon: "copy", onSelect: () => this.duplicate(ts) });
-      items.push({ label: ts.length > 1 ? `删除 ${ts.length} 项` : "删除", icon: "x", danger: true, kbd: `${modKey}⌫`, onSelect: () => this.remove() });
+      items.push({ label: ts.length > 1 ? `删除 ${ts.length} 项` : "删除", icon: "x", danger: true, kbd: keyLabel("⌘ ⌫"), onSelect: () => this.remove() });
       items.push("sep");
       items.push({ label: "复制路径", icon: "copy", onSelect: () => this.copyPaths(ts, true) });
       items.push({ label: "复制相对路径", icon: "copy", onSelect: () => this.copyPaths(ts, false) });
@@ -531,7 +587,8 @@ export class FileTree {
     // 终端没开时也能点：弹出服务端给的原因（怎么打开）
     items.push({ label: "在终端中打开", icon: "terminal", desc: term ? "" : "未启用", onSelect: () => this.wb.openTerminal(dir) });
     if (one) items.push({ label: one.kind === "dir" ? "下载为 zip" : "下载", icon: "download", disabled: one.sensitive === "deny" || one.outside, onSelect: () => this.download(one) });
-    items.push("sep", { label: "回收站…", icon: "archive", onSelect: () => this.openTrash() }, { label: "全部折叠", icon: "layers", onSelect: () => this.collapseAll() });
+    items.push("sep", { label: "回收站…", icon: "archive", onSelect: () => this.openTrash() }, { label: "全部折叠", icon: "layers", onSelect: () => this.collapseAll() },
+      { label: "显示 .git 目录", icon: "eye", checked: this.showGitDir, onSelect: () => this.toggleGitDir() });
     openMenu(anchor, items, { align: "start", label: "文件操作" });
   }
 
@@ -633,7 +690,7 @@ export class FileTree {
       this.wb.removed?.(ok.map((i) => i.path));
       const what = ok.length === 1 ? `「${paths.name(ok[0].path)}」` : `${ok.length} 项`;
       toast(`${what}已移到回收站，7 天内可以恢复。`, { title: "已删除", tone: "success", timeout: 8000, action: { label: "撤销", run: () => this.undo(res.trash_id) } });
-      announce(`已删除 ${what}，按 ${modKey} Z 撤销`);
+      announce(`已删除 ${what}，按 ${keyLabel("⌘ Z")} 撤销`);
       const rows = this.rows;
       let j = Math.min(at, rows.length - 1);
       while (j > 0 && rows[j]?.type !== "node") j--;
@@ -827,4 +884,15 @@ export function validName(v) {
   if (/[\u0000-\u001f\u007f]/.test(v)) return "名称里不能有控制字符";
   if (new TextEncoder().encode(v).length > 255) return "名称太长（最多 255 字节）";
   return "";
+}
+
+/** git 标记：文件给字母，目录给圆点；读屏读到的是文字说明 */
+function gitBadge(gm) {
+  if (!gm) return "";
+  if (gm.startsWith("dot:")) {
+    const g = GIT[gm.slice(4)];
+    return `<span class="wb-git dot ${g.cls}" role="img" aria-label="里面有未提交的改动" data-tip="里面有未提交的改动"></span>`;
+  }
+  const g = GIT[gm];
+  return `<span class="wb-git ${g.cls}" role="img" aria-label="${g.text}" data-tip="git：${g.text}">${gm === "C" ? "!" : gm}</span>`;
 }

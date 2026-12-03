@@ -369,16 +369,22 @@ class Group {
     const dirty = this.area.tabDirty(t);
     const dup = !t.diff && this.area.groups.some((g) => g.tabs.some((x) => x !== t && !x.diff && paths.name(x.path) === name));
     const label = t.diff ? `${name}（快照 ${snapTime(t.diff.ts)}）` : name;
+    const dir = dup ? paths.parent(t.path) || "./" : "";
     const agent = t.diff ? "" : this.area.wb.agent?.markOf(t.path) || "";
     const agentText = { editing: "（agent 正在修改）", edited: "（agent 刚修改过）" }[agent] || "";
     t.tab.className = `wb-tab${t.preview ? " preview" : ""}${t.deleted ? " deleted" : ""}${dirty ? " dirty" : ""}${t.diff ? " diff" : ""}${this.current() === t ? " active" : ""}${agent ? ` agent-${agent}` : ""}`;
     t.tab.title = t.path + (t.diff ? ` · 快照 ${snapTime(t.diff.ts)} ↔ 当前` : "") + (t.deleted ? "（已删除）" : "") + (dirty ? "（未保存）" : "") + agentText;
-    t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(t.diff ? `${name} ↔ 快照` : name)}</span>`
-      + (dup ? `<span class="wb-tab-dir">${esc(paths.parent(t.path) || "./")}</span>` : "")
+    const shown = t.diff ? `${name} ↔ 快照` : name;
+    // 关闭“按钮”只给鼠标用，不做成 button：tab 里不能再嵌可聚焦的控件（读屏会把两者混在一起）。
+    // 键盘和读屏用 ⌘W / ⌥W、中键或右键菜单关闭
+    t.tab.innerHTML = `<span class="wb-ic">${icon(t.diff ? "history" : "file", "sm")}</span><span class="wb-tab-name">${esc(shown)}</span>`
+      + (dup ? `<span class="wb-tab-dir">${esc(dir)}</span>` : "")
       + agentBadge(agent)
-      + `<button class="wb-tab-close" type="button" tabindex="-1" aria-label="关闭 ${esc(label)}"><span class="wb-tab-dot" aria-hidden="true"></span>${icon("x", "sm")}</button>`;
+      + `<span class="wb-tab-close" aria-hidden="true" title="关闭 ${esc(label)}"><span class="wb-tab-dot"></span>${icon("x", "sm")}</span>`;
     t.tab.querySelector(".wb-tab-close").onclick = (e) => { e.stopPropagation(); this.close(t); };
-    t.tab.setAttribute("aria-label", `${label}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}${agentText}`);
+    // 名称以可见文字开头（WCAG 2.5.3），状态跟在后面
+    const extra = t.diff ? `（快照 ${snapTime(t.diff.ts)}）` : "";
+    t.tab.setAttribute("aria-label", `${shown}${dir ? " " + dir : ""}${extra}${t.preview ? "（预览）" : ""}${t.deleted ? "（已删除）" : ""}${dirty ? "（未保存）" : ""}${agentText}`);
   }
 
   activate(t, { focus = false } = {}) {

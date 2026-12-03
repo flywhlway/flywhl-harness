@@ -147,6 +147,8 @@ h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -.01em; }
 p { margin: 0; }
 a { color: var(--brand-text); text-decoration: none; }
 a:hover { text-decoration: underline; }
+/* 段落里的文字链接常显下划线：只靠颜色和周围文字区分，对比度不够（WCAG 1.4.1） */
+p > a:not([class]) { text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
 button:disabled { cursor: not-allowed; }
@@ -217,6 +219,7 @@ svg.i.xl { width: 28px; height: 28px; stroke-width: 1.5; }
 }
 .badge svg.i { width: 12px; height: 12px; stroke-width: 2; }
 .badge.brand { background: var(--brand-soft); color: var(--brand-text); }
+.badge.snap-owner { max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
 .badge.success { background: var(--success-soft); color: var(--success); }
 .badge.warning { background: var(--warning-soft); color: var(--warning); }
 .badge.danger { background: var(--danger-soft); color: var(--danger); }
@@ -629,7 +632,11 @@ pre.diff .hunk { color: var(--info); background: var(--info-soft); }
 .web-note { margin-bottom: 12px; }
 .web-note p { margin: 0 0 6px; }
 .web-note .plain-list { gap: 4px; }
-.web-note .plain-list li { display: flex; gap: 6px; align-items: center; font-size: var(--fs-sm); }
+.web-note .plain-list li { display: flex; gap: 6px; align-items: flex-start; font-size: var(--fs-sm); }
+/* 工具名不断开：窄屏时让后面的原因换行 */
+.web-note .plain-list li > svg { flex: none; margin-top: 3px; }
+.web-note .plain-list li > .mono { flex: none; white-space: nowrap; }
+.web-note .plain-list li > span:last-child { min-width: 0; }
 
 /* 审批卡片 */
 .approval {
@@ -1056,6 +1063,11 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-badge { flex: none; display: grid; place-items: center; color: var(--text-3); }
 .wb-badge.ask { color: var(--warning); }
 .wb-name + .wb-badge { margin-left: auto; }
+/* git 状态：文件给字母（M 修改、A 新增、U 未跟踪、D 删除、! 冲突），目录里有改动时给圆点 */
+.wb-git { flex: none; margin-left: auto; min-width: 14px; text-align: center; font: 600 11px/1 var(--font-mono); }
+.wb-name + .wb-badge ~ .wb-git { margin-left: 4px; }
+.wb-git.m { color: var(--warning); } .wb-git.a, .wb-git.u { color: var(--success); } .wb-git.d, .wb-git.c { color: var(--danger); }
+.wb-git.dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; vertical-align: middle; }
 .wb-inline-input { flex: 1; min-width: 0; height: 20px; padding: 0 4px; border: 1px solid var(--brand); border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; }
 .wb-inline-input.invalid { border-color: var(--danger); }
 .wb-inline-input.busy { opacity: .6; cursor: progress; }
@@ -1076,7 +1088,7 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-tab.deleted .wb-tab-name { text-decoration: line-through; color: var(--text-3); }
 .wb-tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wb-tab-dir { max-width: 96px; font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wb-tab-close { width: 20px; height: 20px; flex: none; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--text-3); opacity: 0; }
+.wb-tab-close { width: 20px; height: 20px; flex: none; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--text-3); opacity: 0; cursor: pointer; }
 .wb-tab:hover .wb-tab-close, .wb-tab.active .wb-tab-close, .wb-tab:focus-within .wb-tab-close { opacity: 1; }
 .wb-tab-close:hover { background: var(--surface-3); color: var(--text); }
 .wb-tab.drop-before { box-shadow: inset 2px 0 0 var(--brand); }
@@ -1095,12 +1107,15 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-editor-empty { position: absolute; inset: 0; align-content: center; }
 
 /* 查看器 */
-.wb-viewer { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.wb-viewbar { height: 30px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-3); }
-.wb-crumbs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.wb-viewer { flex: 1; min-width: 0; display: flex; flex-direction: column; container: wb-viewer / inline-size; }
+.wb-viewbar { height: 30px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; }
+.wb-crumbs { flex: 0 1 auto; display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; white-space: nowrap; }
 .wb-crumbs .cur { color: var(--text-2); }
 .wb-crumbs .sep { display: grid; place-items: center; }
-.wb-viewtools { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; }
+.wb-viewtools { display: flex; align-items: center; gap: 2px; flex: none; }
+@container wb-viewer (max-width: 479px) {
+  .wb-viewtools .btn > span, .wb-viewtools .wb-tool-info { display: none; }
+}
 .wb-viewtools > .btn, .wb-viewtools > .wb-tool-sep { flex: none; }
 .wb-viewtools .btn.on { background: var(--brand-soft); color: var(--brand-text); }
 .wb-tool-info { min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -1211,6 +1226,8 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
 .wb-right { width: var(--wb-right); flex: none; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--surface); }
 .wb-paneltabs { height: 32px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 6px; border-bottom: 1px solid var(--border); }
 .wb-paneltabs .grow { flex: 1; }
+/* tablist 里只放标签；“收起面板”按钮在它外面（WAI-ARIA：tablist 的子元素必须是 tab） */
+.wb-ptablist { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .wb-ptab { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: var(--r-md); font-size: var(--fs-xs); color: var(--text-2); }
 .wb-ptab:hover { background: var(--surface-2); }
 .wb-ptab.on { background: var(--surface-3); color: var(--text); }
@@ -1340,6 +1357,7 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
   .page-inner { padding: var(--sp-4) var(--sp-3); }
   .search-input .input { width: 100%; }
   .search-input { flex: 1; }
+  .filters .search-input { flex: 1 1 100%; }
   .msg-user .bubble { max-width: 94%; }
   .tool-head { grid-template-columns: 16px auto minmax(0, 1fr) auto 14px; }
   .tool-head .fx { display: none; }
@@ -1362,6 +1380,7 @@ html.wb-resizing-y, html.wb-resizing-y * { cursor: row-resize !important; user-s
   .btn.sm { height: 34px; }
   .segmented button { height: 34px; }
   .nav a, .session-list a { min-height: 40px; }
+  .search-trigger .kbd { display: none; }   /* 触屏多半没有键盘：快捷键提示只占地方 */
 }
 
 @media (prefers-reduced-motion: reduce) {

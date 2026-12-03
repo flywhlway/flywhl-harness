@@ -86,6 +86,12 @@ function trapFocus(root, e) {
 // 不看层级的话，叠在上面的确认框按 Esc 会先把底下那个关掉，Tab 的焦点陷阱也会互相抢
 const openDialogs = [];
 
+// 路由变了（浏览器后退 / 前进、点了对话框里的站内链接）：对话框属于旧页面，按“取消”关掉，免得遮罩盖住新页面。
+// 正在确认中的（onConfirm 还没返回，比如确认后要跳到新项目）不动，由它自己关闭
+window.addEventListener("hashchange", () => {
+  for (const d of [...openDialogs].reverse()) if (!d.busy) d.dismiss();
+});
+
 export function dialog({ title, desc = "", tone = "", iconName = "info", body = null, confirmText = "确定", cancelText = "取消",
   danger = false, wide = false, onConfirm = null, hideCancel = false, extra = [] }) {
   return new Promise((resolve) => {
@@ -114,7 +120,10 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
     backdrop.append(box);
     $("#overlay-root").append(backdrop);
 
+    let closed = false;
     const close = (val) => {
+      if (closed) return;
+      closed = true;
       document.removeEventListener("keydown", onKey, true);
       openDialogs.splice(openDialogs.indexOf(backdrop), 1);
       backdrop.remove();
@@ -124,10 +133,12 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
     const confirm = async () => {
       try {
         ok.disabled = true;
+        backdrop.busy = true;
         const v = onConfirm ? await onConfirm(box) : true;
         close(v === undefined ? true : v);
       } catch (e) {
         ok.disabled = false;
+        backdrop.busy = false;
         err.hidden = false;
         err.innerHTML = `${icon("alert", "sm")}<span>${esc(e.message || e)}</span>`;
         err.scrollIntoView?.({ block: "nearest" });   // 正文长到要滚动时，报错在底部也看得见
@@ -140,6 +151,7 @@ export function dialog({ title, desc = "", tone = "", iconName = "info", body = 
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); confirm(); }
       else trapFocus(box, e);
     };
+    backdrop.dismiss = () => close(null);
     openDialogs.push(backdrop);
     document.addEventListener("keydown", onKey, true);
     cancel.onclick = () => close(null);

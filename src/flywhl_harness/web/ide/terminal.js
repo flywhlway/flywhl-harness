@@ -6,7 +6,7 @@
 //   - 尺寸变化 50ms 防抖后发 resize；进程退出后在终端里按 Enter 重新启动。
 // 页面刷新、关掉面板都不杀进程：重新打开时按服务端的列表接上。只有点“关闭终端”才结束进程。
 // xterm.js 在第一次打开面板时才加载；WebGL 渲染失败（或上下文丢失）时退回 DOM 渲染。
-import { h, isMac } from "../lib/dom.js";
+import { h, isMac, keyLabel } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, promptDialog, toast } from "../lib/ui.js";
 import { isBackquote, registerPanel } from "./shell.js";
@@ -31,7 +31,7 @@ function loadXterm() {
 /** 注册终端面板。只在服务端报告终端可用时调用（/api/info 的 capabilities.terminal.enabled） */
 export function registerTerminal() {
   registerPanel("bottom", "terminal", (el, wb) => new TerminalPanel(el, wb).api(), {
-    title: "终端", icon: "terminal", order: 10, shortcut: "Ctrl+`",
+    title: "终端", icon: "terminal", order: 10, shortcut: keyLabel("⌃ `"),
   });
 }
 
@@ -307,9 +307,9 @@ class TerminalPanel {
       return b;
     };
     this.bar = h("div", { class: "wb-term-bar" }, this.tabs, h("span", { class: "grow" }),
-      act("plus", "新建终端（Ctrl+⇧+`）", () => this.newTerminal()),
+      act("plus", `新建终端（${keyLabel("⌃ ⇧ `")}）`, () => this.newTerminal()),
       act("columns", "拆分终端", () => this.split()),
-      act("search", `查找（${isMac ? "⌘F" : "Ctrl+⇧+F"}）`, () => this.openFind()),
+      act("search", `查找（${keyLabel(isMac ? "⌘ F" : "⌃ ⇧ F")}）`, () => this.openFind()),
       act("x", "关闭终端（结束进程）", () => this.closeActive()));
     this.findBar = this.buildFind();
     this.body = h("div", { class: "wb-term-body" });

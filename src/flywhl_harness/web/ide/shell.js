@@ -8,7 +8,7 @@
 // 底部和右侧面板由其他模块注册：registerPanel(slot, id, mount, { title, icon, order })，
 // mount(el, wb) 返回 { focus?, show?, hide?, dispose?, wbVisible?(on) }；第一次打开那个面板时才调用。
 // wbVisible：整个工作台显示 / 隐藏（切到别的页面、别的项目）时通知面板。
-import { $, h, isMac, modKey } from "../lib/dom.js";
+import { $, h, isMac, keyLabel } from "../lib/dom.js";
 import { icon } from "../lib/icons.js";
 import { announce, confirmDialog, setTitle, toast } from "../lib/ui.js";
 import { AgentActivity, selectionBlock } from "./agentlink.js";
@@ -87,6 +87,9 @@ export class Workbench {
     this.filesCap = files;
     this.fs = fsApi(pid);
     this.state = createState(pid);
+    // 手机宽度下侧面板是盖在编辑区上的覆盖层：进来时先收起，让编辑区（或“没有打开的文件”的提示）露出来
+    this.narrow = matchMedia("(max-width: 720px)");
+    if (this.narrow.matches && this.state.get("layout").sideOpen) this.state.layout({ sideOpen: false });
     this.visible = false;
     this.ready = Promise.resolve();
     this.panels = { bottom: new Map(), right: new Map() };   // 已挂载的面板实例
@@ -143,10 +146,11 @@ export class Workbench {
     this.sideSep.el.classList.add("side");
     this.rightSep.el.classList.add("right");
 
-    this.bottomTabs = h("div", { class: "wb-paneltabs", role: "tablist", "aria-label": "底部面板" });
+    // 面板头：左边是 tablist（只放标签），右边是“收起面板”按钮；按钮不能放进 tablist 里
+    this.bottomTabs = h("div", { class: "wb-paneltabs", "data-label": "底部面板" });
     this.bottomBody = h("div", { class: "wb-panelbody" });
     this.bottom.append(this.bottomTabs, this.bottomBody);
-    this.rightTabs = h("div", { class: "wb-paneltabs", role: "tablist", "aria-label": "右侧面板" });
+    this.rightTabs = h("div", { class: "wb-paneltabs", "data-label": "右侧面板" });
     this.rightBody = h("div", { class: "wb-panelbody" });
     this.right.append(this.rightTabs, this.rightBody);
 
@@ -191,8 +195,8 @@ export class Workbench {
   renderActivity() {
     const L = this.state.get("layout");
     const views = [
-      { id: "explorer", label: "资源管理器", icon: "folder", key: `${modKey}⇧E` },
-      { id: "search", label: "在文件中搜索", icon: "search", key: `${modKey}⇧F` },
+      { id: "explorer", label: "资源管理器", icon: "folder", key: keyLabel("⌘ ⇧ E") },
+      { id: "search", label: "在文件中搜索", icon: "search", key: keyLabel("⌘ ⇧ F") },
     ];
     this.activity.innerHTML = "";
     for (const v of views) {
@@ -228,7 +232,7 @@ export class Workbench {
       for (const [ic, label, run] of [
         ["filePlus", "新建文件", () => this.tree.startNew(this.tree.targetDir(), "file")],
         ["folder", "新建文件夹", () => this.tree.startNew(this.tree.targetDir(), "dir")],
-        ["refresh", "刷新", () => { for (const d of this.tree.dirs.keys()) this.tree.scheduleReload(d, 0); }],
+        ["refresh", "刷新", () => { for (const d of this.tree.dirs.keys()) this.tree.scheduleReload(d, 0); this.tree.scheduleGit(0); }],
         ["layers", "全部折叠", () => this.tree.collapseAll()],
       ]) {
         const b = h("button", { class: "btn ghost icon sm", type: "button", "aria-label": label, "data-tip": label });
@@ -301,10 +305,11 @@ export class Workbench {
   hasPanel(slot, id) { return PANELS[slot]?.has(id) || false; }
 
   renderPanelTabs(slot) {
-    const tabs = slot === "bottom" ? this.bottomTabs : this.rightTabs;
+    const head = slot === "bottom" ? this.bottomTabs : this.rightTabs;
     const L = this.state.get("layout");
     const cur = slot === "bottom" ? L.bottomPanel : L.rightPanel;
-    tabs.innerHTML = "";
+    head.innerHTML = "";
+    const tabs = h("div", { class: "wb-ptablist", role: "tablist", "aria-label": head.dataset.label });
     for (const p of panelsIn(slot)) {
       const on = p.id === cur;
       const b = h("button", { class: `wb-ptab${on ? " on" : ""}`, role: "tab", type: "button", "aria-selected": String(on), tabindex: on ? "0" : "-1" });
@@ -316,7 +321,7 @@ export class Workbench {
     const close = h("button", { class: "btn ghost icon sm wb-pclose", type: "button", "aria-label": "收起面板", "data-tip": "收起面板" });
     close.innerHTML = icon("x", "sm");
     close.onclick = () => this.closePanel(slot);
-    tabs.append(h("span", { class: "grow" }), close);
+    head.append(tabs, h("span", { class: "grow" }), close);
     if (this.activity) this.renderActivity();
     this.applyLayout?.();
   }
@@ -428,29 +433,29 @@ export class Workbench {
   commands() {
     const g = "工作台";
     const cmds = [
-      { group: g, label: "按名字打开文件…", icon: "fileSearch", hint: `${modKey} P`, keywords: "quick open file goto", run: () => this.quick.open() },
-      { group: g, label: "在文件中搜索…", icon: "search", hint: `${modKey} ⇧ F`, keywords: "search find grep", run: () => this.showView("search") },
-      { group: g, label: "显示资源管理器", icon: "folder", hint: `${modKey} ⇧ E`, keywords: "explorer tree", run: () => this.showView("explorer") },
-      { group: g, label: "显示或收起侧面板", icon: "panel", hint: `${modKey} B`, keywords: "sidebar toggle", run: () => this.toggleSide() },
+      { group: g, label: "按名字打开文件…", icon: "fileSearch", hint: keyLabel("⌘ P"), keywords: "quick open file goto", run: () => this.quick.open() },
+      { group: g, label: "在文件中搜索…", icon: "search", hint: keyLabel("⌘ ⇧ F"), keywords: "search find grep", run: () => this.showView("search") },
+      { group: g, label: "显示资源管理器", icon: "folder", hint: keyLabel("⌘ ⇧ E"), keywords: "explorer tree", run: () => this.showView("explorer") },
+      { group: g, label: "显示或收起侧面板", icon: "panel", hint: keyLabel("⌘ B"), keywords: "sidebar toggle", run: () => this.toggleSide() },
       { group: g, label: "新建文件…", icon: "filePlus", keywords: "new file create", run: () => { this.showView("explorer", { focus: false }); this.tree.startNew(this.tree.targetDir(), "file"); } },
       { group: g, label: "新建文件夹…", icon: "folder", keywords: "new folder mkdir", run: () => { this.showView("explorer", { focus: false }); this.tree.startNew(this.tree.targetDir(), "dir"); } },
       { group: g, label: "全部折叠", icon: "layers", keywords: "collapse", run: () => this.tree.collapseAll() },
       { group: g, label: "打开回收站…", icon: "archive", keywords: "trash restore recycle 恢复 删除", run: () => this.tree.openTrash() },
-      { group: g, label: "把选区发送到会话", icon: "chat", hint: `${modKey} L`, keywords: "send selection chat agent", run: () => this.sendSelection() },
+      { group: g, label: "把选区发送到会话", icon: "chat", hint: keyLabel("⌘ L"), keywords: "send selection chat agent", run: () => this.sendSelection() },
       { group: g, label: this.state.get("layout").navHidden ? "显示主导航" : "隐藏主导航", icon: "menu", keywords: "nav sidebar", run: () => this.toggleNav() },
     ];
     const cur = this.activePath();
     const curTab = this.editors.group().current();
     if (cur) {
-      if (!curTab?.diff) cmds.push({ group: g, label: "保存", icon: "check", hint: `${modKey} S`, keywords: "save write", run: () => this.editors.saveActive() });
+      if (!curTab?.diff) cmds.push({ group: g, label: "保存", icon: "check", hint: keyLabel("⌘ S"), keywords: "save write", run: () => this.editors.saveActive() });
       if (!curTab?.diff) cmds.push({ group: g, label: "与快照对比…", icon: "history", keywords: "diff snapshot history compare", run: () => curTab?.viewer?.openHistory() });
       cmds.push({ group: g, label: "在文件树中定位当前文件", icon: "folder", keywords: "reveal", run: () => { this.showView("explorer", { focus: false }); this.tree.reveal(cur, { focus: true }); } });
-      cmds.push({ group: g, label: "向右拆分", icon: "panel", hint: `${modKey} \\`, keywords: "split", run: () => this.editors.splitRight() });
-      cmds.push({ group: g, label: "关闭当前标签", icon: "x", hint: isMac ? "⌥ W" : "Alt W", keywords: "close tab", run: () => this.editors.closeActive() });
+      cmds.push({ group: g, label: "向右拆分", icon: "panel", hint: keyLabel("⌘ \\"), keywords: "split", run: () => this.editors.splitRight() });
+      cmds.push({ group: g, label: "关闭当前标签", icon: "x", hint: keyLabel("⌥ W"), keywords: "close tab", run: () => this.editors.closeActive() });
       cmds.push({ group: g, label: "关闭全部标签", icon: "x", keywords: "close all tabs", run: () => this.editors.closeAll() });
     }
-    if (this.docs.dirty().length) cmds.push({ group: g, label: `全部保存（${this.docs.dirty().length} 个文件）`, icon: "check", hint: isMac ? "⌘ ⌥ S" : "Ctrl Alt S", keywords: "save all", run: () => this.editors.saveAll() });
-    cmds.push({ group: g, label: "重新打开刚关闭的标签", icon: "undo", hint: isMac ? "⌥ ⇧ T" : "Alt ⇧ T", keywords: "reopen", run: () => this.editors.reopenClosed() });
+    if (this.docs.dirty().length) cmds.push({ group: g, label: `全部保存（${this.docs.dirty().length} 个文件）`, icon: "check", hint: keyLabel("⌘ ⌥ S"), keywords: "save all", run: () => this.editors.saveAll() });
+    cmds.push({ group: g, label: "重新打开刚关闭的标签", icon: "undo", hint: keyLabel("⌥ ⇧ T"), keywords: "reopen", run: () => this.editors.reopenClosed() });
     for (const slot of ["bottom", "right"]) for (const p of panelsIn(slot)) cmds.push({ group: g, label: `显示或收起${p.title}`, icon: p.icon, hint: p.shortcut, run: () => this.togglePanel(slot, p.id) });
     for (const p of this.state.get("recent").slice(0, 8)) cmds.push({ group: "最近打开的文件", label: paths.name(p), hint: paths.parent(p), icon: "file", keywords: p, run: () => this.open(p, { focus: true }) });
     return cmds;
