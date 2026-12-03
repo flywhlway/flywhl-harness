@@ -102,3 +102,39 @@ Bridge 不是普通的无状态端点：工具会话有状态，同一把密钥�
 - **放行判定没有改。** [release-readiness.md](../release-readiness.md) 仍是首轮的判定，0.3.0 记录里列的前提（PR #4 的逐行审、Dependabot 安全更新、私密漏洞报告）都没有变化。
 - **站点依赖的 6 个 npm 漏洞。** 和 [0.3.0 的记录](release-gate-0.3.0.md)相同：vite、esbuild、vitepress、vitepress-plugin-mermaid、mermaid、katex，都在文档站的构建工具链里，不进 Python 包。
 - **GitHub 在门禁期间有故障。** 2026-12-02 16:26（UTC）起 Actions 和 Webhooks 降级，后来升到部分宕机：推送后二十多分钟才触发检查，macOS 作业排队 15 分钟被取消。各个 PR 最终都是在头提交上 7 个必需检查全部通过后合入的，没有绕过分支保护。
+
+## 发布结果
+
+真实模型的证据不完整（上面“没有闭环的事”的第 2、3 条），合入前交给维护者定夺：是换一家的密钥补跑完整的 live 和基准回归，还是按现有证据发。维护者选了后者。
+
+发版 PR [#67](https://github.com/flywhlway/flywhl-harness/pull/67) 以 squash 合入 `main`，得到 `20f3945`，它的树和 PR 头 `0d1e318` 相同；`0d1e318` 和候选 `54a63ed` 之间只差文档和覆盖率基线。合入前 PR 上 macOS 的离线套件排了 15 分钟没拿到运行器，被取消，只重跑这一个作业后通过。
+
+标签 `v0.4.0` 指向 `20f3945`，[发布流水线](https://github.com/flywhlway/flywhl-harness/actions/runs/46994318250)第 1 次尝试全部成功。
+
+| 检查 | 环境 | 结果 |
+|---|---|---|
+| 离线套件 | GitHub 运行器，Linux，Python 3.11、3.12、3.13 | 各 2917 passed，4 skipped |
+| 系统沙箱用例 | 同上 | 各 36 passed，12 skipped |
+| 审计不变量 | 同上 | 各 12 passed，1 skipped |
+| 离线套件 | GitHub 运行器，macOS，Python 3.12 | 2920 passed，1 skipped |
+| 系统沙箱用例 | 同上 | 41 passed，7 skipped |
+| 审计不变量 | 同上 | 13 passed |
+| 覆盖率棘轮 | GitHub 运行器，Linux | 通过 |
+| 沙箱验收 | GitHub 运行器，macOS / Linux | 23/23 / 23/23 |
+| wheel 冒烟 | GitHub 运行器，两个平台，Python 3.11～3.13 | 全部通过 |
+| 从 PyPI 干净安装 | macOS（Python 3.11.15、3.12.13、3.13.12）和一次性 Linux 容器（`python:3.x-slim`，3.11.18、3.12.16、3.13.18） | 版本号都是 0.4.0，`flywhl serve` 不带令牌的请求返回 401 |
+
+GitHub 运行器上 Linux 的离线套件比本地一次性容器多过 10 项、少跳过 10 项，两边都没有失败。其中 8 项是 `tests/test_web_js_units.py`：它用 Node 跑 `tests/js` 下的 8 个前端单测文件，本地的 CI 镜像里没有 Node 所以跳过，同一批单测在 Playwright 容器里跑过（上表的 60 条）。另外 2 项和 0.3.0 记录的差异数量相同，没有逐条核对。
+
+PyPI 文件在 2026-12-02 23:54（UTC）上传，维护者所在时区是 12 月 3 日，CHANGELOG 的日期按这个写；`pypi` 环境由维护者批准。摘要和流水线产物、TestPyPI 都一致：
+
+| 文件 | SHA-256 |
+|---|---|
+| `flywhl_harness-0.4.0-py3-none-any.whl` | `867fd04df81f598465e68f9ca9bfefeaaf20d972697227afd0f181ce98d8791b` |
+| `flywhl_harness-0.4.0.tar.gz` | `75d91851029c08f3f956f9d0c2e0ee3c7ea3202590cba15ccdfd415981a374a7` |
+
+两个文件各有一份来源证明，发布者是本仓库 `release.yml` 的 `pypi` 环境。PyPI 页面的说明是英文 README，`Documentation` 指向 `/en/`。[GitHub Release](https://github.com/flywhlway/flywhl-harness/releases/tag/v0.4.0) 不是预发布，附件是这两个文件，说明和 CHANGELOG 对应一节相同。站点由 `20f3945` 部署，中文首页写“已发布 0.4.0”，英文首页写“released 0.4.0”；部署在合入时触发，比 PyPI 上架早约半小时。
+
+合入前补做了一项目视核对：在一次性容器里用发版分支的代码起控制台，给技能页的“插件”“市场”两个标签页截图，标题旁的“实验性”徽标在浅色和深色下都正常。
+
+PR 合入和打标签由 agent 按维护者的授权完成，`pypi` 由维护者在运行页面批准。
