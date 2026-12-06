@@ -7,14 +7,68 @@ English | [简体中文](https://github.com/flywhlway/flywhl-harness/blob/main/R
 
 > **Agent = Model + Harness.** The model does the thinking; the harness does everything else.
 
-flywhl-harness is an Agent Harness written by hand in Python, with no agent framework underneath: about 19,000 lines of Python that implement the
-mechanisms a production harness needs as code you can run, test and replace. It comes with a web console and a 30-chapter tutorial.
+flywhl-harness is an Agent Harness written by hand in Python, with no agent framework underneath: about 33,000 lines of Python that implement the
+mechanisms a production harness needs as code you can run, test and replace. It comes with a web console that includes a workbench, and a 32-chapter tutorial.
 
 It is meant for two kinds of reader: engineers who want to see how a harness works all the way down, and developers who want a local
 coding agent that can open an untrusted repository without being handed the keys to the machine.
 
 **The console, CLI messages, scripted demo and code comments are in Chinese.** The model replies in the language you write in. The
 [English docs](https://flywhlway.github.io/flywhl-harness/en/) summarize every chapter and link to the Chinese full text.
+
+## Demo video
+
+<a href="https://flywhlway.github.io/flywhl-harness/media/promo.mp4"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/media/promo-poster-play.webp" alt="Demo video cover: the approval card and diff preview shown before a file is written. Click to play, 1 min 55 s" width="100%"></a>
+
+Click the cover to play (1 min 55 s, Chinese narration and captions): a one-line task → the approval card and diff preview before a write →
+the workbench → the default-on sandbox and workspace trust → pause, compaction, loop detection, and another process taking over after a
+`kill -9` → long-term memory, skills and the config page. The footage is real console screenshots with camera moves, not a live screen
+recording. It uses the built-in demo model and demo data, and the narration is synthesized speech.
+
+## What the console looks like
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="https://github.com/flywhlway/flywhl-harness/blob/main/docs/public/screenshots/write-approval-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/write-approval-dark.webp"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/write-approval-light.webp" alt="A session stopped at an approval card: a diff preview of hello.py, with Reject, Always allow in this session and Approve buttons; the inspector on the right shows the state transitions"></picture></a>
+<br><b>Stops before it writes</b><br>
+The approval card shows the diff and the actual arguments. Edit them and approve, reject, or allow for the rest of the session. The inspector on the right records every state transition of the run.
+</td>
+<td width="50%" valign="top">
+<a href="https://github.com/flywhlway/flywhl-harness/blob/main/docs/public/screenshots/ide-agent-run-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/ide-agent-run-dark.webp"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/ide-agent-run-light.webp" alt="The workbench: file tree on the left, editor with a Markdown preview in the middle, integrated terminal below, and a session panel on the right where the agent is calling tools"></picture></a>
+<br><b>Workbench</b><br>
+File tree, editor, integrated terminal and the session panel on one page. Files the agent changes are marked in the tree and tabs as it works. The terminal is your own shell, outside the sandbox.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="https://github.com/flywhlway/flywhl-harness/blob/main/docs/public/screenshots/settings-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/settings-dark.webp"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/settings-light.webp" alt="The Environment and security page: a checklist covering the access token, Host check, command sandbox and secret stripping, followed by model, permission, command execution and access control settings"></picture></a>
+<br><b>Environment and security</b><br>
+A checklist of the defences and their current state: access token, Host check, command sandbox, secret stripping, pre-write snapshots. Below it, the effective model, permission and sandbox network settings.
+</td>
+<td width="50%" valign="top">
+<a href="https://github.com/flywhlway/flywhl-harness/blob/main/docs/public/screenshots/s-compact-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/s-compact-dark.webp"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/s-compact-light.webp" alt="The inspector's context tab: a usage bar with the clear-stale-results and compaction thresholds, a breakdown by content type, and the list of messages the model currently sees"></picture></a>
+<br><b>Context usage</b><br>
+Real token usage, the two thresholds for clearing stale results and for compaction, the share of each kind of content, and every message the model sees right now.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="https://github.com/flywhlway/flywhl-harness/blob/main/docs/public/screenshots/memory-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/memory-dark.webp"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/memory-light.webp" alt="The Memory page: user instructions and storage locations at the top, four user-scope and project-scope memories listed below"></picture></a>
+<br><b>Long-term memory</b><br>
+User-scope and project-scope memories, each one viewable, editable and deletable, with a 30-day trash. Only you can edit the user instructions; the model's tools cannot read or write that file.
+</td>
+<td width="50%" valign="top">
+<a href="https://github.com/flywhlway/flywhl-harness/blob/main/docs/public/screenshots/config-saved-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/config-saved-dark.webp"><img src="https://raw.githubusercontent.com/flywhlway/flywhl-harness/main/docs/public/screenshots/config-saved-light.webp" alt="The Config page: grouped settings such as budgets and loop detection, each with its effective value and source, and a notice that the change was saved and applied"></picture></a>
+<br><b>Config page</b><br>
+All 83 settings in groups, each with its effective value and where it comes from. Saving reloads them live: open projects are rebuilt with the new configuration.
+</td>
+</tr>
+</table>
+
+These are real screens from the main branch, and they follow GitHub's light or dark theme; click one for the full-size image. They use the
+built-in demo model; the `shop-api` project is demo data. The git status markers in the workbench file tree were merged after 0.4.0 and are not released yet (see "未发布" in
+the [changelog](https://github.com/flywhlway/flywhl-harness/blob/main/CHANGELOG.md)).
 
 ## What it implements
 
@@ -25,11 +79,14 @@ coding agent that can open an untrusted repository without being handed the keys
 | Tools | Three side-effect levels (read / write / external); concurrent reads, serialized writes, results returned in call order; oversized results moved behind handles; MCP client |
 | Web | `web_search` / `web_fetch`, off by default; each session picks its level before it starts and can only tighten it; DeepSeek, Bocha and SearXNG with failover; fetch scope matched on full URLs (sequential paging is the one relaxation) plus an exfiltration check; a single outbound HTTP path that allows public addresses only and pins the vetted IP; counts and cost go into the budget; optional vendor-side search for Anthropic models |
 | Context | Context usage estimates, clearing of stale tool results, summary compaction that never splits a tool call from its result and always keeps the original task |
+| Memory | Long-term memory across sessions: user-scope preferences and corrections shared by all projects, and project-scope facts, one Markdown file each under `~/.flywhl/memory/`; a snapshot on a session's first run, with later additions appended so the prompt cache stays intact; user-scope writes, deletes and overwrites of entries the session did not write need on-the-spot approval in every mode; the memory directory is protected like a credential location |
 | State | Session / Entry / Run / Step / Event model on SQLite WAL, synced for power-loss durability by default (`durability = "full"`); branching session tree; append-only history |
 | Lifecycle | 14-state run machine with compare-and-swap transitions; cooperative cancellation; pause and resume; heartbeat leases and crash takeover, so a `kill -9` still gives exactly-once external side effects |
 | Policy | Four permission modes; deny > ask > allow rules; bash risk analysis; credential locations denied in every mode; workspace trust and taint tracking; a separate human gate for running outside the sandbox; hooks compatible with the Claude Code protocol; durable human approval with diff previews |
 | Isolation | Default-on OS sandbox with an egress allowlist; path confinement; shadow-git snapshots and rollback; secrets stripped from child processes |
 | Multi-agent | Subagents with isolated context and a structured return contract; DAG scheduling with concurrency quotas |
+| Skills and plugins | Skills, plugins and marketplaces in the Claude Code formats; the model loads a skill on demand with the `skill` tool, or you call `/name args`; skills from a repository follow workspace trust and are never pre-authorized; plugins install disabled and are enabled only after you review a confirmation page, and their hooks and MCP servers run in the sandbox with no network by default. Plugins and marketplaces are **experimental** |
+| Console and workbench | REST + SSE with resumable streams; multiple projects (up to 8 open at once), file tree, editor with ETag checks, three-way merge on conflict and snapshot diff, integrated terminal; a config page that edits all 83 settings and reloads them live; access token, Host allowlist and CSP |
 | Measurement | Trajectory export with OTel GenAI-style spans; deterministic replay and counterfactual forks; evaluation with Wilson intervals and McNemar tests |
 
 ## Quick start
@@ -61,7 +118,7 @@ flywhl chat --model kimi:kimi-k2.6   # also dashscope:qwen3.8-flash, minimax:Min
 For Anthropic's official SDK, install the extra with `pipx install 'flywhl-harness[anthropic]'`, then use
 `--model anthropic:claude-opus-5-5`.
 
-The console also has a workbench: project switcher, file tree, editor and integrated terminal next to the session panel. The terminal and recursive file watching need `pipx install 'flywhl-harness[ide]'`. The terminal is your own shell, outside the sandbox; it is on by default only on loopback, and `--expose` needs an explicit `--terminal`. See the [quickstart](docs/en/guide/quickstart.md).
+The console also has a workbench: project switcher, file tree, editor and integrated terminal next to the session panel. The terminal and recursive file watching need `pipx install 'flywhl-harness[ide]'`. The terminal is your own shell, outside the sandbox; it is on by default only on loopback, and `--expose` needs an explicit `--terminal`. See the [quickstart](https://flywhlway.github.io/flywhl-harness/en/guide/quickstart).
 
 The access token is on by default, even on loopback. It is stored in `~/.flywhl/server_token` and survives restarts.
 The first run in a directory asks once whether you trust the workspace. Saying no still works; writes and external actions after the
@@ -141,7 +198,8 @@ should not be exposed beyond loopback.
 
 - CI runs the offline suite on Linux (Python 3.11–3.13) and macOS, runs the sandbox tests for real on both, and installs the wheel into a
   clean environment to verify the sandbox boundaries end to end.
-- 38 live scenarios against real models live in `tests/live`, including the web tools. They cost money and need keys, so they run outside CI, in a disposable container.
+- 46 live scenarios against real models live in `tests/live`, including the web tools, skills and plugins. They cost money and need keys, so they run outside CI, in a disposable container. The [0.4.0 release gate](https://github.com/flywhlway/flywhl-harness/blob/main/docs/quality-audit/evidence/release-gate-0.4.0.md) ran them through a single local OpenAI-compatible gateway: 25 passed, 7 failed because of gateway behavior or the model not following instructions, and 14 were skipped for lack of other providers' keys.
+- Plugins and marketplaces are experimental: the manifest compatibility range, the `flywhl plugin` commands and the related settings may change in later versions.
 - Open security gaps are listed rather than hidden. In a workspace you have trusted, outside content it holds (an exported issue, say) does
   not count as tainted; trust is bound to the path, not the content; and the OS sandbox shares the host kernel. See the
   [security chapter](https://flywhlway.github.io/flywhl-harness/en/governance/security) and the
@@ -150,8 +208,8 @@ should not be exposed beyond loopback.
 
 ## Documentation
 
-- [English docs](https://flywhlway.github.io/flywhl-harness/en/): quick start, architecture, and a summary of all 30 chapters
-- [Chinese tutorial](https://flywhlway.github.io/flywhl-harness/): the full text
+- [English docs](https://flywhlway.github.io/flywhl-harness/en/): quick start and architecture in full, and a summary of each of the first 30 chapters
+- [Chinese tutorial](https://flywhlway.github.io/flywhl-harness/): the full text, 32 chapters (long-term memory and skills are chapters 31 and 32)
 - [Changelog](https://github.com/flywhlway/flywhl-harness/blob/main/CHANGELOG.md)
 
 To read the code or run the examples and tests, clone the repository. The examples are not in the wheel.
