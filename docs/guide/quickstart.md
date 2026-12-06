@@ -20,7 +20,7 @@ Linux 上还要有 [bubblewrap](https://github.com/containers/bubblewrap)（`sud
 
 ```bash
 git clone https://github.com/flywhlway/flywhl-harness && cd flywhl-harness
-uv sync --all-extras             # 或 python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic]"
+uv sync --all-extras             # 或 python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic,ide]"
 ```
 
 下文的 `playground` 是仓库里的演示工作区；只用 pip 安装时，换成任意一个空目录即可。

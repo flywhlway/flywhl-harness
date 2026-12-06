@@ -20,7 +20,7 @@ To read the code and run the examples, clone the repo instead:
 
 ```bash
 git clone https://github.com/flywhlway/flywhl-harness && cd flywhl-harness
-uv sync --all-extras             # or: python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic]"
+uv sync --all-extras             # or: python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic,ide]"
 ```
 
 In the commands below, `playground` is the demo workspace inside the repo. With a pip install, use any empty directory.

@@ -204,7 +204,7 @@ should not be exposed beyond loopback.
   not count as tainted; trust is bound to the path, not the content; and the OS sandbox shares the host kernel. See the
   [security chapter](https://flywhlway.github.io/flywhl-harness/en/governance/security) and the
   [readiness review](https://github.com/flywhlway/flywhl-harness/blob/main/docs/quality-audit/release-readiness.md).
-- The [first benchmark](https://flywhlway.github.io/flywhl-harness/en/benchmark/) runs 24 mechanism scenarios on each of 5 models, plus 30 small tasks paired with the sandbox on and off, all at one commit. It is evidence for the harness mechanisms, not a claim about task success rates in real work.
+- The [first benchmark](https://flywhlway.github.io/flywhl-harness/en/benchmark/) covers 24 mechanism scenarios across 5 models, plus 30 small tasks paired with the sandbox on and off, all at one commit. It is evidence for the harness mechanisms, not a claim about task success rates in real work.
 
 ## Documentation
 
