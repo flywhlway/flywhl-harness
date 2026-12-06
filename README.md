@@ -34,7 +34,7 @@
 审批卡上有变更预览和实际参数，可以改完再批、直接拒绝，或者本会话始终允许；右侧检查器记着这次运行的每一次状态迁移。
 </td>
 <td width="50%" valign="top">
-<a href="docs/public/screenshots/ide-agent-run-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/screenshots/ide-agent-run-dark.webp"><img src="docs/public/screenshots/ide-agent-run-light.webp" alt="工作台：左侧文件树，中间编辑器与 Markdown 预览，下方集成终端，右侧会话面板里代理正在调用工具"></picture></a>
+<a href="docs/public/screenshots/ide-agent-run-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/screenshots/ide-agent-run-dark.webp"><img src="docs/public/screenshots/ide-agent-run-light.webp" alt="工作台：左侧文件树，中间编辑器与 Markdown 预览，下方集成终端，右侧会话面板里是一次已完成的运行和它的工具调用"></picture></a>
 <br><b>工作台</b><br>
 文件树、编辑器、集成终端和会话面板在同一页；代理改过的文件在树和标签上实时标出。终端是你自己的 shell，不在沙箱里。
 </td>
@@ -60,20 +60,20 @@
 <td width="50%" valign="top">
 <a href="docs/public/screenshots/config-saved-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/public/screenshots/config-saved-dark.webp"><img src="docs/public/screenshots/config-saved-light.webp" alt="配置页：预算与限额、循环检测等分组，每项标着生效值与来源，右上角提示已保存并切换到新配置"></picture></a>
 <br><b>配置页</b><br>
-83 项配置按组列出，每项标出生效值和来源；保存后热更新，已打开的项目按新配置重建。
+93 项配置按组列出，每项标出生效值和来源；保存后热更新，已打开的项目按新配置重建。
 </td>
 </tr>
 </table>
 
 截图是主分支上的真实界面，随 GitHub 的明暗主题切换，点开看原图；跑的是内置演示模型，项目 `shop-api` 是演示数据。
-工作台文件树上的 git 状态标记是 0.4.0 之后合入的，还没有发版（见 [CHANGELOG](CHANGELOG.md) 的“未发布”）。
+工作台文件树上的 git 状态标记是 0.4.0 之后合入的，0.4.0 的安装包里没有（见 [CHANGELOG](CHANGELOG.md)）。
 
 ## 它实现了什么
 
 | 维度 | 机制 | 代码 |
 |---|---|---|
 | **Loop** | async generator 主循环；阶段化（整形→模型→落盘→工具→守卫→续跑）；插话 / 排队；输出被长度上限截断时续写或分步重来，本次运行的输出上限按需提高 | `agent/loop.py` |
-| **模型接入** | 统一消息与流事件；`<供应商>:<模型>` 写法与供应商档案（DeepSeek 默认、百炼、Kimi、智谱、MiniMax、OpenRouter、Ollama、Anthropic 官方 SDK）；思考内容按各家规则回传；错误分类（含余额不足、模型不存在）、重试 + 全抖动、熔断、跨供应商降级链；`flywhl doctor` 接入自检 | `llm/` |
+| **模型接入** | 统一消息与流事件；`<供应商>:<模型>` 写法与供应商档案（DeepSeek 默认、百炼、Kimi、智谱、MiniMax、OpenRouter、Ollama、OpenAI 及任意兼容服务、Anthropic 官方 SDK）；思考内容按各家规则回传；错误分类（含余额不足、模型不存在）、重试 + 全抖动、熔断、跨供应商降级链；`flywhl doctor` 接入自检 | `llm/` |
 | **工具** | 副作用三级（read/write/external）；schema 校验与可操作错误；只读并发、写操作串行、原序回填；大结果外置句柄；MCP 接入 | `tools/`、`agent/executor.py` |
 | **联网** | `web_search` / `web_fetch`，默认关闭；会话开工前选能力、开工后只能收紧；DeepSeek / 博查 / SearXNG 故障转移；读取范围按完整网址匹配（只放宽顺序翻页），外传检查；唯一的出站 HTTP 入口（只放行公网、连接钉在核过的 IP、每跳重新核验）；次数与费用进预算；可选的模型侧联网（Anthropic server tool） | `tools/web.py`、`net/`、`llm/native.py` |
 | **上下文** | 水位估算（真实 usage + 增量估算）；旧结果清理（水位线）；摘要压缩（不切开工具配对、增量更新、确定性保留原始任务）；计划复述 | `agent/context.py`、`agent/compaction.py` |
@@ -84,7 +84,7 @@
 | **执行环境** | 路径约束与逃逸检测；影子 git 快照 / 回滚；密钥不进子进程；端云幂等指令下发 | `runtime/workspace.py`、`runtime/dispatch.py` |
 | **多 Agent** | 子代理（隔离上下文 + 回传契约 + 违约修正）；DAG 调度（并发配额、失败策略、关键路径） | `agent/subagent.py`、`runtime/scheduler.py` |
 | **技能与插件** | 格式与 Claude Code 的技能、插件、插件市场兼容；模型用 `skill` 工具按需加载，人用 `/名字 参数` 直接调用；仓库里的技能跟随工作区信任、永不预授权；插件装上不启用，看过确认页才启用，它的 hook 与 MCP 服务器在系统沙箱里运行、默认禁网（插件与市场是**实验性**的） | `skills/` |
-| **控制台与工作台** | REST + SSE（断线续传）；多项目（同时最多打开 8 个）、文件树、编辑器（ETag 校验、冲突三方合并、快照对比）、集成终端；配置页 83 项可改、保存后热更新；访问令牌、Host 白名单、CSP | `server/`、`web/`、`runtime/{projects,files,terminal}.py` |
+| **控制台与工作台** | REST + SSE（断线续传）；多项目（同时最多打开 8 个）、文件树、编辑器（ETag 校验、冲突三方合并、快照对比）、集成终端；配置页列出全部 93 项配置（工作区与数据目录两项只读，其余可改），保存后热更新；访问令牌、Host 白名单、CSP | `server/`、`web/`、`runtime/{projects,files,terminal}.py` |
 | **度量** | 轨迹导出 + OTel GenAI 风格 span；确定性回放 / 反事实分叉；评测（Wilson 区间、McNemar 检验、过早停止率） | `observe/` |
 
 ## 三分钟上手
@@ -108,7 +108,7 @@ flywhl serve -w agent-demo       # 打开终端打印的带令牌链接
 控制台包含：会话工作区（流式对话、工具调用卡片、带 diff 预览与可编辑参数的审批卡片、暂停 / 停止 / 继续 / 重试、插话与排队）、
 检查器（运行概览与状态流转、上下文水位、事件流与断线续传演示、会话分支与快照回滚）、跨会话的运行记录、审批收件箱、工具目录、
 会话重命名 / 归档 / 导出 Markdown、「记忆」页（编辑用户指令，查看、修改、删除记忆）、「技能」页（技能、插件、市场三个标签）、
-「配置」页（全部配置项在页面上改，保存后热更新）、「环境与安全」页、命令面板（`⌘K` / `Ctrl+K`），以及工作台：多项目切换、文件树、编辑器（冲突三方合并、快照对比）、
+「配置」页（配置项在页面上改，保存后热更新）、「环境与安全」页、命令面板（`⌘K` / `Ctrl+K`），以及工作台：多项目切换、文件树、编辑器（冲突三方合并、快照对比）、
 集成终端，和右侧会话面板联动（`@` 引用文件、选区发到会话、代理改过的文件实时标出）。不依赖任何外部字体或 CDN，离线可用；明暗主题、键盘操作与屏幕阅读器均已适配。
 
 接入真实模型（默认 `deepseek:deepseek-flash`）：
@@ -131,7 +131,7 @@ Anthropic 官方 SDK 是可选依赖：`pipx install 'flywhl-harness[anthropic]'
 
 ```bash
 git clone https://github.com/flywhlway/flywhl-harness && cd flywhl-harness
-uv sync --all-extras                 # 或 python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic]"
+uv sync --all-extras                 # 或 python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic,ide]"
 .venv/bin/flywhl serve -w playground
 ```
 
@@ -261,7 +261,7 @@ FLYWHL_LIVE_MODEL=kimi:kimi-k2.6 .venv/bin/python -m pytest -m live tests/live  
 规则命中后不再受 plan 模式约束，自动审批时能在规划阶段执行写操作。两个都已修复，并补了离线回归测试。
 需要哪些密钥、分类明细见 [tests/live/README.md](tests/live/README.md)。
 
-公开基准的第一次结果见[基准概览](docs/benchmark/index.md)：5 家模型、30 个小任务，绑定一个提交。它是 harness 机制的证据，不代表真实工作中的任务成功率。
+公开基准的第一次结果见[基准概览](docs/benchmark/index.md)：5 家模型上各跑 24 个机制场景，另有 30 个小任务做开沙箱与关沙箱的配对，绑定一个提交。它是 harness 机制的证据，不代表真实工作中的任务成功率。
 
 ## 教程
 
@@ -303,7 +303,7 @@ src/flywhl_harness/
 - **集成终端不在沙箱里。** 它是你自己的登录 shell，代理的工具碰不到它，但你在里面敲的命令没有沙箱兜底。
 - **插件与市场是实验性的。** 清单的兼容范围、`flywhl plugin` 的命令和相关配置，后续版本里可能调整。
 - **1.0 之前，次版本升级可能带破坏性变化**，都写在 [CHANGELOG](CHANGELOG.md) 的“行为变化”里；只支持最新的 0.x 次版本。
-- **控制台界面、命令行提示和代码注释是简体中文**；教程有中文全文和英文摘要。
+- **控制台界面、命令行提示和代码注释是简体中文**；教程有中文全文；英文站有快速上手与架构全文，以及前 30 章的摘要（第 31、32 章只有中文）。
 - **项目由个人维护。** 安全问题的响应时间是目标，不是保证，报告方式见 [SECURITY.md](SECURITY.md)。
 
 ## 设计取舍

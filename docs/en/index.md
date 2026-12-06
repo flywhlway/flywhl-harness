@@ -50,9 +50,10 @@ features:
 
 ## How to read these docs
 
-The full tutorial is written in Chinese: 30 chapters of principles, design trade-offs and source walkthroughs. This English site has the
-[quick start](/en/guide/quickstart) and [architecture overview](/en/guide/architecture) in full, and a summary of every other chapter: the
-problem, the mechanism, and where the key code lives. Each summary links to the Chinese chapter.
+The full tutorial is written in Chinese: 32 chapters of principles, design trade-offs and source walkthroughs. This English site has the
+[quick start](/en/guide/quickstart) and [architecture overview](/en/guide/architecture) in full, and a summary of each of the other chapters up to
+chapter 30: the problem, the mechanism, and where the key code lives. Each summary links to the Chinese chapter. Chapters 31 and 32, on
+long-term memory and on skills and plugins, are in Chinese only for now.
 
 | If you want to | Start here |
 |---|---|
