@@ -20,7 +20,7 @@ Linux 上还要有 [bubblewrap](https://github.com/containers/bubblewrap)（`sud
 
 ```bash
 git clone https://github.com/flywhlway/flywhl-harness && cd flywhl-harness
-uv sync --all-extras             # 或 python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic]"
+uv sync --all-extras             # 或 python -m venv .venv && .venv/bin/pip install -e ".[dev,anthropic,ide]"
 ```
 
 下文的 `playground` 是仓库里的演示工作区；只用 pip 安装时，换成任意一个空目录即可。
@@ -297,7 +297,7 @@ asyncio.run(main())
 ## 跑测试与示例
 
 ```bash
-.venv/bin/python -m pytest -q                       # 约 1700 个离线测试，在系统沙箱里分两段运行（不含 tests/live）
+.venv/bin/python -m pytest -q                       # 约 2900 个离线测试，在系统沙箱里分两段运行（不含 tests/live）
 .venv/bin/python examples/02_crash_resume.py        # 真实 kill -9 后恢复，副作用恰好一次
 .venv/bin/python examples/11_kill9_cli_recover.py   # 同一件事换成两个 CLI 进程，并打印状态迁移轨迹
 ```
