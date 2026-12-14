@@ -174,7 +174,7 @@ def confirm_trust(args: argparse.Namespace) -> Callable[[TrustRequest], bool]:
               file=sys.stderr)
         for item in req.risky:
             print(f"    {item}", file=sys.stderr)
-        if sys.stdin.isatty() and not getattr(args, "json", False) and getattr(args, "mode", None) != "autonomous":
+        if sys.stdin.isatty() and not getattr(args, "json", False) and not _autonomy_requested(args):
             print(f"  信任这份配置吗？确认后记入 {flywhl_home() / 'trusted.json'}，文件内容变化后会再次询问 [y/N] > ",
                   end="", file=sys.stderr, flush=True)
             try:
@@ -209,6 +209,27 @@ def confirm_workspace(args: argparse.Namespace, cfg: HarnessConfig) -> None:
             record_workspace_trust(ws)
     except EOFError:
         pass
+
+
+def _autonomy_requested(args: argparse.Namespace) -> bool:
+    """这次是不是全自主：信任确认在加载配置的过程中弹出，那时还没有加载结果，按同样的先后自己看一遍——
+    命令行 > ``FLYWHL_PERMISSION_MODE`` > ``-c`` 文件 > 用户配置。项目配置选不了全自主，不用看。"""
+    if getattr(args, "mode", None):
+        return args.mode == "autonomous"
+    if os.environ.get("FLYWHL_PERMISSION_MODE"):
+        return os.environ["FLYWHL_PERMISSION_MODE"] == "autonomous"
+    import tomllib
+
+    for f in (getattr(args, "config", None), flywhl_home() / "config.toml"):
+        if not f or not Path(f).is_file():
+            continue
+        try:
+            perms = tomllib.loads(Path(f).read_text(encoding="utf-8")).get("permissions")
+        except (OSError, ValueError):
+            continue
+        if isinstance(perms, dict) and perms.get("mode"):
+            return perms["mode"] == "autonomous"
+    return False
 
 
 def _config(args: argparse.Namespace, *, declined: list[TrustRequest] | None = None) -> HarnessConfig:

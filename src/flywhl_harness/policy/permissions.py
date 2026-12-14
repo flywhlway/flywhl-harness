@@ -441,7 +441,8 @@ class PermissionPolicy:
                 return True, f"命中自动批准规则 {rule}", rule
             return False, f"规则 {perm.rule} 要求人工确认", None
         if self._outside(tool, args):
-            return False, "文件工具在进程里运行、不在沙箱里：工作区之外的路径（读也一样）要人确认", None
+            return False, ("文件工具在进程里运行、不在沙箱里：工作区之外的路径（读也一样）要人确认。"
+                           "要读命令写到临时目录里的文件，用 bash（cat、head）在沙箱里读"), None
         if perm.risk == "critical":
             return False, "命令分析为高危，沙箱里也可能造成难以恢复的损失，要人确认", None
         if perm.effect != Effect.READ and (why := tool.unconfined(args)):
@@ -455,7 +456,12 @@ class PermissionPolicy:
         if tainted and tool.name == "bash" and perm.effect != Effect.READ and not self.boundary.closed_network:
             # 写级命令一样能执行任意代码（python3 x.py），沙箱网络白名单里有主机时就能把数据带出去
             return False, "会话读取过不可信内容，沙箱网络没有完全关闭，执行代码的命令要人确认（防止提示注入把数据带出去）", None
-        if tainted and perm.effect != Effect.READ and _touches_autorun(tool.permission_target(args) or ""):
+        # 文件工具按写的路径和实际落点（工作区相对路径，软链接解析过）各认一次：先 ln -s .envrc notes.txt 再写 notes.txt
+        # 一样落进 .envrc。不拿绝对路径认：工作区所在的目录名（如 ~/.idea-projects/）会让每一次写入都命中
+        names = [tool.permission_target(args) or ""]
+        if tool.name in _FILE_TOOLS:
+            names += self._targets(tool, args)[2:]
+        if tainted and perm.effect != Effect.READ and any(_touches_autorun(n) for n in names):
             return False, ("会话读取过不可信内容，改会被工具自动执行的文件（.envrc、编辑器任务、CI、提交钩子……）要人确认"
                            "（防止提示注入留下在沙箱外运行的东西）"), None
         return True, "系统沙箱兜得住：写入只到工作区与临时目录，网络按白名单", None

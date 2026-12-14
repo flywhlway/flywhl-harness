@@ -17,7 +17,7 @@ import pytest
 
 from flywhl_harness import cli
 from flywhl_harness.config import HarnessConfig, UntrustedConfigWarning, flywhl_home
-from flywhl_harness.policy.approvals import AUTONOMOUS_BY, OUTSIDE_BY
+from flywhl_harness.policy.approvals import AUTONOMOUS_BY, OUTSIDE_BY, ApprovalDecision
 from flywhl_harness.policy.permissions import Boundary, Decision, Mode, PermissionPolicy, outside_rule
 from flywhl_harness.runtime.manager import AutonomyUnavailable
 from flywhl_harness.runtime.workspace import Workspace
@@ -402,6 +402,13 @@ async def test_console_entry(ws, linux_box):
         rows = (await c.get("/api/approvals", params={"status": "", "by": AUTONOMOUS_BY})).json()
         assert [(r["tool"], r["status"], r["run_id"]) for r in rows] == [("bash", "approved", rec.id)]
         assert (await c.get("/api/approvals", params={"status": "", "by": OUTSIDE_BY})).json() == []
+        # 筛选在查询里做：别的决定者的记录再多也挤不掉；只给 by 时不按状态过滤
+        for i in range(600):
+            h.approvals.record(run_id=rec.id, session_id=s.id, call_id=f"x{i}", tool="read", args={}, summary="", risk="low",
+                               reason="", decision=ApprovalDecision(True, by="u"))
+        rows = (await c.get("/api/approvals", params={"by": AUTONOMOUS_BY})).json()
+        assert [r["tool"] for r in rows] == ["bash"]
+        assert (await c.get("/api/approvals")).json() == []          # 不给参数：只列待审批的
 
         h.confinement = Confinement()    # 沙箱关掉
         info = (await c.get("/api/info")).json()
@@ -415,19 +422,63 @@ async def test_console_entry(ws, linux_box):
         assert r.status_code == 409 and "全自主" in r.json()["detail"]
 
 
+def _block_arrows(src: str, call: str):
+    """``call(`` 后面紧跟块体箭头函数的，按花括号配对取出整个函数体（字符串里的括号这里用不到，不处理）。"""
+    import re
+
+    for m in re.finditer(re.escape(call) + r"\(\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{", src):
+        depth, i = 1, m.end()
+        while depth and i < len(src):
+            depth += {"{": 1, "}": -1}.get(src[i], 0)
+            i += 1
+        yield src[m.end():i - 1]
+
+
 def test_page_pollers_get_a_promise():
     """审批页的轮询回调曾写成 ``() => { load(); loadAuto(); }``：返回 undefined，``fn().catch`` 抛错，轮询第一次之后就停了，
     待审批列表不再自动刷新。块体箭头函数没有 return，一律不行。"""
-    import re
     from pathlib import Path
 
     import flywhl_harness
 
+    assert list(_block_arrows("poller(() => { if (a) { x(); } load(); }, 3)", "poller")) == [" if (a) { x(); } load(); "]
     views = Path(flywhl_harness.__file__).parent / "web" / "views"
-    bad = [f"{p.name}: {m.group(0)}" for p in views.glob("*.js")
-           for m in re.finditer(r"poller\(\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{[^}]*\}", p.read_text(encoding="utf-8"))
-           if "return" not in m.group(0)]
+    bad = [f"{p.name}: {body.strip()[:60]}" for p in views.glob("*.js")
+           for body in _block_arrows(p.read_text(encoding="utf-8"), "poller") if "return" not in body]
     assert bad == []
+
+
+def test_autorun_check_follows_symlinks(tmp_path):
+    """有污点时改自动执行文件要人确认：先建软链接 notes.txt → .envrc 再写 notes.txt，落点一样是 .envrc。
+    工作区所在目录名里带 .idea 这类字样，不能让每一次写入都命中。"""
+    policy, t = _policy(tmp_path)
+    (tmp_path / ".envrc").write_text("")
+    (tmp_path / "notes.txt").symlink_to(tmp_path / ".envrc")
+    assert "自动执行" in _verdict(policy, t["write"], {"path": "notes.txt", "content": "x"}, tainted=True)[1]
+    ide = tmp_path / ".idea-projects" / "ws"
+    ide.mkdir(parents=True)
+    policy, t = _policy(ide)
+    assert _verdict(policy, t["write"], {"path": "src/a.py", "content": "x"}, tainted=True)[0] == "allow"
+
+
+def test_trust_prompt_is_skipped_when_autonomy_comes_from_config(tmp_path, monkeypatch):
+    """全自主不论来自命令行、环境变量、-c 文件还是用户配置，信任确认都不停下来问（照不信任处理）。"""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda: pytest.fail("全自主模式不该问人"))
+    req = Namespace(path=tmp_path / "flywhl.toml", risky=["hooks"])
+    f = flywhl_home() / "config.toml"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text('[permissions]\nmode = "autonomous"\n', encoding="utf-8")
+    assert cli.confirm_trust(Namespace(trust=False, json=False, mode=None, config=None))(req) is False
+    f.write_text('[permissions]\nmode = "default"\n', encoding="utf-8")
+    monkeypatch.setenv("FLYWHL_PERMISSION_MODE", "autonomous")
+    assert cli._autonomy_requested(Namespace(mode=None, config=None))
+    monkeypatch.delenv("FLYWHL_PERMISSION_MODE")
+    assert not cli._autonomy_requested(Namespace(mode=None, config=None))
+    mine = tmp_path / "mine.toml"
+    mine.write_text('[permissions]\nmode = "autonomous"\n', encoding="utf-8")
+    assert cli._autonomy_requested(Namespace(mode=None, config=str(mine)))
+    assert not cli._autonomy_requested(Namespace(mode="default", config=str(mine)))   # 命令行优先
 
 
 def test_chat_mode_command(tmp_path, monkeypatch, capsys):

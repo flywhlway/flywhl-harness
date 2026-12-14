@@ -703,15 +703,15 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
 
     # ------------------------------------------------------------------ 审批
     @r.get("/approvals")
-    async def approvals(status: str = "pending", by: str | None = None, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
-        """``by`` 按决定者筛选，如 ``policy:autonomous``（全自主模式的裁决）：只看最近 500 条里的，不现算预览（已经定了的不用再审）。"""
+    async def approvals(status: str | None = None, by: str | None = None, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        """不给参数时列待审批的。``by`` 按决定者筛选，如 ``policy:autonomous``（全自主模式的裁决）：这时 ``status`` 默认
+        不限，取这个决定者最近的 500 条，不现算预览（已经定了的不用再审）。"""
         if by is None:
-            return [_approval_dict(h, a) for a in h.store.list_approvals(status or None)]
+            return [_approval_dict(h, a) for a in h.store.list_approvals("pending" if status is None else (status or None))]
         out = []
-        for a in h.store.list_approvals(status or None, limit=500):
-            if a.decided_by == by:
-                s = h.store.get_session(a.session_id)
-                out.append({**a.to_dict(), "session_title": s.title if s else None})
+        for a in h.store.list_approvals(status or None, limit=500, decided_by=by):
+            s = h.store.get_session(a.session_id)
+            out.append({**a.to_dict(), "session_title": s.title if s else None})
         return out
 
     @r.get("/approvals/stats")
