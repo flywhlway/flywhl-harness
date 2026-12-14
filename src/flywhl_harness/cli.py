@@ -39,7 +39,7 @@ from .events import E, Event
 from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
 from .policy.permissions import outside_rule
-from .runtime.manager import ForeignWorkspace, Harness
+from .runtime.manager import AutonomyUnavailable, ForeignWorkspace, Harness
 from .runtime.projects import HarnessPool, ServeOverrides
 from .tools.confine import OFF_HINT, Confinement
 from .tools.mcp import MCPError
@@ -174,7 +174,7 @@ def confirm_trust(args: argparse.Namespace) -> Callable[[TrustRequest], bool]:
               file=sys.stderr)
         for item in req.risky:
             print(f"    {item}", file=sys.stderr)
-        if sys.stdin.isatty() and not getattr(args, "json", False):
+        if sys.stdin.isatty() and not getattr(args, "json", False) and getattr(args, "mode", None) != "autonomous":
             print(f"  信任这份配置吗？确认后记入 {flywhl_home() / 'trusted.json'}，文件内容变化后会再次询问 [y/N] > ",
                   end="", file=sys.stderr, flush=True)
             try:
@@ -195,6 +195,8 @@ def confirm_workspace(args: argparse.Namespace, cfg: HarnessConfig) -> None:
         return
     if getattr(args, "trust", False):
         record_workspace_trust(ws)
+        return
+    if cfg.permissions.mode == "autonomous":   # 全自主不停下来问：照不信任处理，横幅里说明
         return
     if not sys.stdin.isatty() or getattr(args, "json", False):
         return
@@ -250,6 +252,27 @@ def _print_sandbox(h: Harness) -> None:
         print(_c("yellow", "工作区没有信任过：读到的文件算不可信内容，写操作和外部操作都要人确认。确认可信后加 --trust"))
 
 
+def autonomy_gate(cfg: HarnessConfig) -> str:
+    """配置要全自主模式时，系统沙箱必须实际生效：不满足就返回原因，调用方不建 Harness、不连模型，直接退出。"""
+    if cfg.permissions.mode != "autonomous":
+        return ""
+    why = Confinement.from_config(cfg.permissions).unenforced()
+    return f"全自主模式启动不了：{why}" if why else ""
+
+
+def _print_autonomy(h: Harness, session_mode: str | None = None) -> None:
+    """全自主模式的横幅：写到 stderr（``flywhl run --json`` 的标准输出只能是事件）。"""
+    if (session_mode or h.config.permissions.mode) != "autonomous":
+        return
+    print(_c("yellow", f"全自主模式（{h.confinement.describe()}）：需要确认的操作不再停下来问——沙箱兜得住的放行、"
+                       "兜不住的拒绝，每次都记入审批记录"), file=sys.stderr)
+    for w in h.autonomy_warnings():
+        print(_c("yellow", f"  ! {w}"), file=sys.stderr)
+    if not h.workspace_trusted(h.workspace_root):
+        print(_c("yellow", "  ! 工作区没有信任过：读到的文件算不可信内容，之后的外部操作、长期记忆写入会被拒绝。确认可信后加 --trust"),
+              file=sys.stderr)
+
+
 def _print_data_warning(h: Harness) -> None:
     """数据目录看起来是随仓库带进来的（被 git 跟踪、会话库不是本机建的）：启动时说清楚，给出隔离办法。只提示，不动文件。
     写到 stderr：``flywhl run --json`` 的标准输出只能是事件。"""
@@ -302,6 +325,9 @@ class _sigint:
 # ====================================================================== 子命令
 async def cmd_run(args: argparse.Namespace) -> int:
     cfg = _config(args)
+    if refused := autonomy_gate(cfg):
+        print(_c("red", refused), file=sys.stderr)
+        return 2
     confirm_workspace(args, cfg)
     if args.json and cfg.permissions.on_ask == "wait":
         cfg.permissions.on_ask = "deny"  # 无人值守：需要审批的操作一律拒绝（可用 --yes 改为放行）
@@ -312,9 +338,10 @@ async def cmd_run(args: argparse.Namespace) -> int:
         rules = [outside_rule(p) for p in outside]
     except ValueError as e:
         raise SystemExit(f"--approve-outside：{e}") from None
-    if rules and cfg.permissions.on_ask == "wait":
+    if rules and cfg.permissions.on_ask == "wait" and cfg.permissions.mode != "autonomous":
         print(_c("yellow", "--approve-outside 只在无人值守时生效，这次有人在场，沙箱外命令照样问你"), file=sys.stderr)
     async with Harness(cfg, approval_resolver=None if args.json else terminal_approval, approve_outside=outside) as h:
+        _print_autonomy(h)
         _print_data_warning(h)
         s = h.create_session(args.prompt[:30])
         status = await _stream_run(h, s.id, args.prompt, args.json, args.thinking)
@@ -323,12 +350,16 @@ async def cmd_run(args: argparse.Namespace) -> int:
 
 async def cmd_chat(args: argparse.Namespace) -> int:
     cfg = _config(args)
+    if refused := autonomy_gate(cfg):
+        print(_c("red", refused), file=sys.stderr)
+        return 2
     confirm_workspace(args, cfg)
     async with Harness(cfg, approval_resolver=terminal_approval) as h:
         s = h.create_session("终端会话")
         print(_c("bold", f"flywhl-harness {__version__}") + _c("dim", f"  {h.provider.name}/{h.model} · 模式 "
               f"{cfg.permissions.mode} · 工作区 {h.workspace_root}"))
         _print_sandbox(h)
+        _print_autonomy(h)
         _print_data_warning(h)
         print(_c("dim", "输入任务开始；/help 查看命令；Ctrl-D 退出"))
         while True:
@@ -344,14 +375,19 @@ async def cmd_chat(args: argparse.Namespace) -> int:
                 if cmd in ("/exit", "/quit"):
                     return 0
                 if cmd == "/help":
-                    print("/new 新会话  /mode <default|accept_edits|plan|bypass>  /compact 压缩上下文  "
+                    print("/new 新会话  /mode <default|accept_edits|plan|bypass|autonomous>  /compact 压缩上下文  "
                           "/tree 会话树  /branch <entry_id> 切换分支  /exit 退出")
                 elif cmd == "/new":
                     s = h.create_session("终端会话")
                     print(_c("dim", f"新会话 {s.id}"))
                 elif cmd == "/mode":
-                    h.set_mode(s.id, rest.strip())
+                    try:
+                        h.set_mode(s.id, rest.strip())
+                    except ValueError as e:
+                        print(_c("red", str(e)))
+                        continue
                     print(_c("dim", f"权限模式：{rest.strip()}"))
+                    _print_autonomy(h, rest.strip())
                 elif cmd == "/compact":
                     res = await h.compact(s.id)
                     print(_c("dim", f"压缩：{res['tokens_before']} → {res['tokens_after']} tokens" if res else "没有可压缩的历史"))
@@ -384,6 +420,9 @@ async def cmd_serve(args: argparse.Namespace) -> int:
         return 2
     declined: list[TrustRequest] = []   # 没信任的项目配置：控制台的项目信息里给出，可以在页面上确认
     cfg = _config(args, declined=declined)
+    if refused := autonomy_gate(cfg):
+        print(_c("red", refused), file=sys.stderr)
+        return 2
     confirm_workspace(args, cfg)
     h = Harness(cfg)
     reachers = console_reachers(h.confinement, args.port, cfg.hooks, cfg.mcp_servers) if args.no_token else []
@@ -408,6 +447,7 @@ async def cmd_serve(args: argparse.Namespace) -> int:
     print(_c("bold", f"flywhl-harness {__version__}") + f"  {url}  "
           + _c("dim", f"({h.provider.name}/{h.model}，工作区 {h.workspace_root})"))
     _print_sandbox(h)
+    _print_autonomy(h)
     _print_data_warning(h)
     if is_wildcard(args.host) and not allow:
         print(_c("yellow", "从别的机器访问要加 --allow-host <主机名或IP>"))
@@ -674,7 +714,10 @@ def main(argv: list[str] | None = None) -> None:
     common.add_argument("--provider", choices=["auto", *PROFILES])
     common.add_argument("--model", help="模型，写成 <供应商>:<模型>（如 deepseek:deepseek-flash）或只写模型名")
     common.add_argument("--env-file", help="启动前加载的 .env 文件（默认当前目录的 .env）")
-    common.add_argument("--mode", choices=["default", "accept_edits", "plan", "bypass"], help="权限模式")
+    common.add_argument("--mode", choices=["default", "accept_edits", "plan", "bypass", "autonomous"], help="权限模式")
+    common.add_argument("--autonomous", action="store_true",
+                        help="全自主（等于 --mode autonomous）：不再停下来问，系统沙箱兜得住的操作放行、兜不住的拒绝，"
+                             "每次都记入审批记录。系统沙箱没有实际生效时拒绝启动")
     common.add_argument("-y", "--yes", action="store_true", help="需要审批的操作自动放行（仅限可信环境）")
     common.add_argument("--sandbox", choices=["auto", "off", "macos", "linux"],
                         help="系统沙箱，默认 auto（探测，用不了时拒绝执行）；macos：sandbox-exec；linux：bubblewrap")
@@ -756,6 +799,12 @@ def main(argv: list[str] | None = None) -> None:
     if not getattr(args, "fn", None):
         p.print_help()
         return
+    if getattr(args, "autonomous", False):
+        if args.mode not in (None, "autonomous"):
+            p.error(f"--autonomous 与 --mode {args.mode} 矛盾")
+        args.mode = "autonomous"
+    if getattr(args, "mode", None) == "autonomous" and getattr(args, "yes", False):
+        p.error("--yes 不能和全自主模式一起用：全自主不放行沙箱兜不住的操作，--yes 却要全部放行")
     if args.env_file and not Path(args.env_file).is_file():
         p.error(f"找不到 --env-file 指定的文件：{args.env_file}")
     _, ignored = load_env(args.env_file)
@@ -766,7 +815,7 @@ def main(argv: list[str] | None = None) -> None:
         code = asyncio.run(args.fn(args))
     except KeyboardInterrupt:
         code = 130
-    except (MCPError, ForeignWorkspace) as e:   # 原因和办法都写在消息里，不用打调用栈
+    except (MCPError, ForeignWorkspace, AutonomyUnavailable) as e:   # 原因和办法都写在消息里，不用打调用栈
         print(_c("red", f"✗ {e}"), file=sys.stderr)
         code = 1
     sys.exit(code)

@@ -175,7 +175,8 @@ FIELDS: tuple[dict[str, Any], ...] = (
     _f("loop_guard.same_file_edit_warn", "loop_guard", "同一文件编辑几次提醒", lo=1),
     # ---- 权限 ----
     _f("permissions.mode", "permissions", "权限模式",
-       "default：写和外部操作要确认；accept_edits：工作区内的编辑自动放行；plan：只读；bypass：全部放行（托管基线仍生效）",
+       "default：写和外部操作要确认；accept_edits：工作区内的编辑自动放行；plan：只读；bypass：全部放行（托管基线仍生效）；"
+       "autonomous：全自主，不停下来问，沙箱兜得住的放行、兜不住的拒绝，每次都记入审批记录（要求系统沙箱实际生效）",
        kind="enum", scope="session"),
     _f("permissions.rules", "permissions", "规则", "写成 allow:工具(模式)、ask:…、deny:…，如 allow:bash(git status*)"),
     _f("permissions.on_ask", "permissions", "无人审批时",
@@ -224,7 +225,8 @@ FIELDS: tuple[dict[str, Any], ...] = (
 _ENUMS = {
     "profile": PROFILE_NAMES,
     "thinking": (None, "enabled", "disabled"), "durability": DURABILITY_LEVELS,
-    "permissions.mode": ("default", "accept_edits", "plan", "bypass"), "permissions.on_ask": ("wait", "allow", "deny"),
+    "permissions.mode": ("default", "accept_edits", "plan", "bypass", "autonomous"),
+    "permissions.on_ask": ("wait", "allow", "deny"),
     "permissions.sandbox": ("auto", "off", "macos", "linux"),
     "permissions.sandbox_network": ("auto", "allow", "deny", "allowlist"),
     "web.default": WEB_LEVELS, "web.fetch_backend": FETCH_BACKENDS, "web.fetch_scope": FETCH_SCOPES,
@@ -425,7 +427,7 @@ def _spec(spec: str | None) -> str | None:
 
 
 # ====================================================================== 放宽判定
-_MODE_RANK = {"plan": 0, "default": 1, "accept_edits": 2, "bypass": 3}
+_MODE_RANK = {"plan": 0, "default": 1, "accept_edits": 2, "bypass": 3, "autonomous": 3}
 _NET_RANK = {"deny": 0, "allowlist": 1, "auto": 1, "allow": 2}
 
 
@@ -464,7 +466,9 @@ def loosened(a: HarnessConfig, b: HarnessConfig) -> list[str]:
     if b.profile != a.profile and b.profile == "productivity":
         out.append(f"档位：{a.profile} → {b.profile}（下面列出它改变的默认值里放宽的部分）")
     pa_, pb_ = a.permissions, b.permissions
-    if _MODE_RANK.get(pb_.mode, 0) > _MODE_RANK.get(pa_.mode, 0) and pb_.mode in ("accept_edits", "bypass"):
+    # bypass 与 autonomous 互相切换也算放宽：一个不要求沙箱，一个不再等人
+    if pb_.mode != pa_.mode and pb_.mode in ("accept_edits", "bypass", "autonomous") \
+            and (_MODE_RANK.get(pb_.mode, 0) > _MODE_RANK.get(pa_.mode, 0) or pb_.mode in ("bypass", "autonomous")):
         out.append(f"权限模式：{pa_.mode} → {pb_.mode}")
     if pb_.on_ask == "allow" and pa_.on_ask != "allow":
         out.append("无人审批时全部放行（on_ask = allow）")

@@ -24,7 +24,7 @@ from typing import Any, AsyncIterator
 from .._utils import clip, now, short_hash
 from ..cancel import RunCancelled
 from ..events import E, Event
-from ..policy.approvals import OUTSIDE_BY
+from ..policy.approvals import AUTONOMOUS_BY, OUTSIDE_BY, ApprovalDecision
 from ..policy.hooks import HookEvent, HookInput
 from ..policy.permissions import Decision, Mode, PermissionResult, grant_for, strictest
 from ..runtime.workspace import CredentialPath, PathEscape
@@ -233,7 +233,12 @@ class ToolExecutor:
 
         if decision == Decision.DENY:
             return done(ToolResult.error(f"权限拒绝：{reason}。请换一种不需要该权限的方式完成，或向用户说明需要什么权限。"), "denied")
-        if decision == Decision.ASK:
+        if decision == Decision.ASK and rc.permissions.mode == Mode.AUTONOMOUS:
+            # 全自主：不挂起等人。沙箱兜得住的放行、兜不住的拒绝，每次都留一条审批记录
+            refused = self._autonomous(call, tool, args, perm, reason, hook_asked, ctx, publish)
+            if refused is not None:
+                return done(refused, "denied")
+        elif decision == Decision.ASK:
             on_ask = getattr(rc.approvals, "on_ask", "wait")
             outside_rule, outside_why = None, ""
             if perm.human_only and on_ask != "wait":
@@ -339,6 +344,28 @@ class ToolExecutor:
         if decision == Decision.ASK:
             msg.details["approval_wait_ms"] = approval_wait_ms  # type: ignore[index]
         return msg
+
+    def _autonomous(self, call: ToolCall, tool: Tool, args: dict[str, Any], perm: PermissionResult, reason: str,
+                    hook_asked: bool, ctx: ToolContext, publish) -> ToolResult | None:
+        """全自主模式的无人裁决（``PermissionPolicy.autonomous_verdict``）。放行返回 None；拒绝返回给模型的错误结果。"""
+        rc = self.rc
+        ok, why, rule = rc.permissions.autonomous_verdict(tool, args, perm, tainted=rc.tainted, hook_asked=hook_asked)
+        by = OUTSIDE_BY if ok and rule is not None and rule.source == "approve_outside" else AUTONOMOUS_BY
+        rec = rc.approvals.record(run_id=rc.run_id, session_id=rc.session_id, call_id=call.id, tool=tool.name, args=args,
+                                  summary=tool.describe_call(args), risk=perm.risk, reason=reason,
+                                  decision=ApprovalDecision(ok, by=by, reason=why))
+        publish(E.APPROVAL_RESOLVED, {"call_id": call.id, "approved": ok, "by": by, "reason": why, "remember": False,
+                                      "approval_id": rec.id, "autonomous": True})
+        if not ok:
+            publish(E.NOTICE, {"level": "warn", "code": "autonomous_denied",
+                               "text": f"全自主模式拒绝了 {tool.describe_call(args)}：{why}"})
+            return ToolResult.error(f"权限拒绝：{reason}。全自主模式下没有人能当场确认这类操作（{why}）。"
+                                    "请换一种在沙箱里能完成的方式；确实需要的话，在最后的汇报里写明需要用户做什么。")
+        if by == OUTSIDE_BY:
+            publish(E.NOTICE, {"level": "warn", "code": "approve_outside",
+                               "text": f"沙箱外执行：{tool.describe_call(args)}（--approve-outside {rule.pattern}）"})
+        ctx.human_approved = perm.human_only   # 过了人工门的只有 --approve-outside 提前写明的
+        return None
 
     async def _post_process(self, call: ToolCall, tool: Tool, args: dict[str, Any], ctx: ToolContext,
                             result: ToolResult, publish) -> ToolResult:
@@ -487,6 +514,11 @@ class ToolExecutor:
             # 自动批准就等于 fetch_scope = public；没读过不可信内容时照常按 --yes 放行
             return replace(perm, decision=Decision.DENY,
                            reason=f"{why}。会话读取过不可信内容，--yes 不自动批准这类读取：请先 web_search 找到它，或请用户把网址发过来")
+        if rc.permissions.mode == Mode.AUTONOMOUS and rc.tainted:
+            # 全自主与完全放行同一口径：读过不可信内容之后，没出现过的网址不自动读，拒绝并给出路，长任务不卡在审批上
+            return replace(perm, decision=Decision.DENY,
+                           reason=f"{why}。会话读取过不可信内容，全自主模式不自动放行这类读取（防止提示注入借网址把数据带出去）："
+                                  "请先 web_search 找到它，或请用户把网址发过来")
         if rc.permissions.mode == Mode.BYPASS and perm.decision == Decision.ALLOW:
             # 完全放行：用户选了“不要停下来问我”，这里和 --yes 同一个口径，自己定、不挂起等人。
             # 没读过不可信内容时没有注入来源，照常放行；读过之后拒绝并给出路（先搜索），长任务不会卡在一张审批卡上。

@@ -172,6 +172,12 @@ class Tool:
         ``auto_approve`` 都越不过这道门，无人值守时直接拒绝。"""
         return None
 
+    def unconfined(self, args: dict[str, Any]) -> str | None:
+        """这次调用的副作用不受系统沙箱约束时返回原因。只在全自主模式的无人裁决里用（见
+        ``PermissionPolicy.autonomous_verdict``）：沙箱兜不住的，没人看就不做。默认 None：harness 自带的进程内工具
+        各有自己的边界（文件工具限工作区，联网工具有读取范围）。"""
+        return None
+
     def preview(self, args: dict[str, Any], ctx: "ToolContext") -> str | None:
         """审批前的变更预览（例如 diff）：让审批人看到“会改成什么样”，而不只是一行摘要。"""
         return None

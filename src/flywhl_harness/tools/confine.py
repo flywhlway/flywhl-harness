@@ -147,6 +147,20 @@ class Confinement:
                            state_dir=flywhl_home() / "sandbox" / f"{kind}-{safe}" if self.level != "off" else None,
                            protected=self.protected, readable=[*self.readable, *(readable or [])])
 
+    def unenforced(self) -> str:
+        """全自主模式要求“系统沙箱实际生效”：不满足时返回原因（给人看，带修法），满足时返回空串。
+        配置写的是 auto 时 ``resolve`` 已经真跑过一次探测；写死 macos / linux 时这里再探测一次，结果要对得上。"""
+        if self.problem:
+            return f"系统沙箱不可用：{self.problem}"
+        if self.level == "off":
+            return ("系统沙箱已关闭（sandbox = \"off\" 或 --sandbox off）。全自主模式要靠沙箱兜底，"
+                    "请去掉这项设置，或者改用有人值守的模式")
+        found = detect()
+        if found.level != self.level:
+            return (f"配置的系统沙箱是 {self.level}，这台机器上探测到的是 {found.level or '没有可用的沙箱'}"
+                    + (f"（{found.reason}）" if found.reason else ""))
+        return ""
+
     def status(self) -> dict[str, Any]:
         """给 doctor、启动横幅、「环境与安全」页看的：实际生效的状态，不是配置里写的。"""
         return {"level": self.level, "requested": self.requested, "network": self.network,

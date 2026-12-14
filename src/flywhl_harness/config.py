@@ -80,7 +80,7 @@ class LoopGuardConfig:
 
 @dataclass
 class PermissionConfig:
-    mode: str = "default"                  # default | accept_edits | plan | bypass
+    mode: str = "default"                  # default | accept_edits | plan | bypass | autonomous（全自主，要求系统沙箱实际生效）
     rules: list[str] = field(default_factory=list)
     on_ask: str = "wait"                   # wait（等待人审）| allow | deny（无人值守时）
     approval_timeout: float = 600.0        # 审批超时，超时默认拒绝
@@ -430,7 +430,7 @@ class HarnessConfig:
         trace["user"] = user_data or {}
         if data is not None and raw is not None and project is not None:
             if not path:
-                data = _no_project_profile(data, project.resolve())
+                data = _no_project_autonomy(_no_project_profile(data, project.resolve()), project.resolve())
                 data = _no_self_trust(_only_turn_off(_keep_sandbox_on(data, project.resolve())), project.resolve())
                 data = _keep_web_tight(data, cfg.web, project.resolve())
                 data = _keep_memory_off(data, cfg.memory, project.resolve())
@@ -734,6 +734,16 @@ def _no_project_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
     warnings.warn(f"{path} 里的 profile = {data['profile']!r} 不生效：档位只认用户配置 {flywhl_home() / 'config.toml'}、"
                   "-c 指定的文件、环境变量 FLYWHL_PROFILE 和 --profile", UntrustedConfigWarning, stacklevel=3)
     return {k: v for k, v in data.items() if k != "profile"}
+
+
+def _no_project_autonomy(data: dict[str, Any], path: Path) -> dict[str, Any]:
+    """项目配置打不开全自主模式，信任过也一样：没人看着运行是使用者的决定，和关沙箱同一处理。"""
+    perms = data.get("permissions")
+    if not isinstance(perms, dict) or perms.get("mode") != "autonomous":
+        return data
+    warnings.warn(f"{path} 里的 permissions.mode = 'autonomous' 不生效：项目配置不能打开全自主模式。确实要用，启动时加 "
+                  f"--autonomous，或者写在用户配置 {flywhl_home() / 'config.toml'} 里", UntrustedConfigWarning, stacklevel=3)
+    return {**data, "permissions": {k: v for k, v in perms.items() if k != "mode"}}
 
 
 def _no_self_trust(data: dict[str, Any], path: Path) -> dict[str, Any]:

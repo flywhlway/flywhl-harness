@@ -201,6 +201,12 @@ class MCPTool(Tool):
         self.idempotent = read_only or hints.get("idempotentHint") is True
         self.interruptible = read_only
 
+    def unconfined(self, args: dict[str, Any]) -> str | None:
+        box = getattr(self.client, "confinement", None)
+        if self.effect != Effect.READ and (box is None or box.level == "off"):
+            return f"MCP 服务器 {self.client.name} 不在系统沙箱里运行（sandbox = \"off\"），它的操作沙箱兜不住"
+        return None
+
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         res = await self.client.call_tool(self.remote_name, args)
         parts = []

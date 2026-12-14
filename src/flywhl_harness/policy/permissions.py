@@ -48,6 +48,8 @@ default         只读放行；写文件、执行命令、外部操作都需确�
 accept_edits    额外放行工作区内的文件编辑；命令与外部操作仍需确认
 plan            只允许只读工具；其它一律拒绝（工具定义仍然保留，只在执行层拒绝）
 bypass          全部放行（deny 规则、灾难性命令、凭证位置仍然拒绝）——只应在隔离沙箱中使用
+autonomous      全自主：按 default 判定，判成 ask 的不挂起等人，由 ``autonomous_verdict`` 按沙箱能否兜住
+                自动放行或拒绝，每次都留审批记录。只在系统沙箱实际生效时可用（见 ``runtime/manager.py``）
 ==============  ===================================================
 
 规则语法：``决策:工具(模式)``，模式为 glob，例如::
@@ -89,6 +91,7 @@ class Mode(StrEnum):
     ACCEPT_EDITS = "accept_edits"
     PLAN = "plan"
     BYPASS = "bypass"
+    AUTONOMOUS = "autonomous"
 
 
 _RULE_RE = re.compile(r"^\s*(allow|ask|deny)\s*:\s*([\w*?\-\[\]]+)\s*(?:\((.*)\))?\s*$")
@@ -388,6 +391,46 @@ class PermissionPolicy:
             return None, "会话读取过不可信内容，外部副作用操作不自动批准"
         r = self._allowed_by(tool, self._targets(tool, args), self.auto_rules)
         return (r, "") if r else (None, "没有匹配的 auto_approve 规则")
+
+    def autonomous_verdict(self, tool: Tool, args: dict[str, Any], perm: PermissionResult, *, tainted: bool = False,
+                           hook_asked: bool = False) -> tuple[bool, str, Rule | None]:
+        """全自主模式下，这次判成 ask 的调用怎么办：返回 (放不放行, 依据, 命中的 --approve-outside / auto_approve 规则)。
+
+        没有人可问，所以只放行系统沙箱兜得住的；下面这些照旧需要人，一律拒绝（顺序即优先级）：
+
+        1. 人工门（离开沙箱、写沙箱里只读的位置、长期记忆）：只认 ``--approve-outside`` 提前写明的模式；
+        2. PreToolUse hook 要求人确认；
+        3. 托管基线要求确认（密钥线索、.git 内部、flywhl 配置、技能目录）；
+        4. 用户、项目写的 ask 规则：用户明确要问他，``auto_approve`` 规则命中的除外；
+        5. 文件工具写工作区之外：文件工具在进程里运行，不在沙箱里；
+        6. 工具声明自己不在沙箱里（``Tool.unconfined``，如 ``sandbox = "off"`` 的 MCP 服务器）；
+        7. 会话读过不可信内容之后的外部操作：提示注入要把数据送出去，走的就是这条路。
+
+        其余的放行：写入受沙箱与快照约束，外部级 bash 受沙箱网络白名单约束。"""
+        if perm.human_only:
+            rule, why = self.outside_approval(tool, args, perm, tainted=tainted)
+            if rule is not None:
+                return True, f"命中 --approve-outside {rule.pattern}", rule
+            return False, "要离开沙箱或写沙箱外的位置，只能由人当场确认" + (f"（{why}）" if why else ""), None
+        if hook_asked:
+            return False, "PreToolUse hook 要求人工确认", None
+        if perm.source == "managed":
+            return False, f"托管基线要求人工确认（{perm.rule}）", None
+        if perm.rule and perm.rule.startswith("ask:") and perm.source not in ("session", "skill"):
+            rule, why = self.auto_approval(tool, args, perm, tainted=tainted)
+            if rule is not None:
+                return True, f"命中自动批准规则 {rule}", rule
+            return False, f"规则 {perm.rule} 要求人工确认", None
+        if tool.name in _FILE_TOOLS and perm.effect != Effect.READ and self._outside(tool, args):
+            return False, "文件工具不在沙箱里运行，写工作区之外的路径要人确认", None
+        if perm.effect != Effect.READ and (why := tool.unconfined(args)):
+            return False, why, None
+        if tainted and perm.effect == Effect.EXTERNAL:
+            return False, "会话读取过不可信内容，外部操作要人确认（防止提示注入把数据带出去）", None
+        if tainted and tool.name == "bash" and perm.effect != Effect.READ and not self.boundary.closed_network:
+            # 写级命令一样能执行任意代码（python3 x.py），沙箱网络白名单里有主机时就能把数据带出去
+            return False, "会话读取过不可信内容，沙箱网络没有完全关闭，执行代码的命令要人确认（防止提示注入把数据带出去）", None
+        return True, "系统沙箱兜得住：写入只到工作区与临时目录，网络按白名单", None
 
     def outside_approval(self, tool: Tool, args: dict[str, Any], perm: PermissionResult, *,
                          tainted: bool = False) -> tuple[Rule | None, str]:

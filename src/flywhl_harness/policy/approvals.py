@@ -37,6 +37,7 @@ Resolver = Callable[[ApprovalRecord], Awaitable[ApprovalDecision]]
 
 
 OUTSIDE_BY = "policy:approve_outside"
+AUTONOMOUS_BY = "policy:autonomous"     # 全自主模式的无人裁决
 
 
 class ApprovalBroker:
@@ -98,6 +99,15 @@ class ApprovalBroker:
             self._waiters.pop(rec.id, None)
             if resolver_task is not None and not resolver_task.done():
                 resolver_task.cancel()
+
+    def record(self, *, run_id: str, session_id: str, call_id: str, tool: str, args: dict[str, Any], summary: str,
+               risk: str, reason: str, decision: ApprovalDecision) -> ApprovalRecord:
+        """不等人、当场定下的审批（全自主模式的裁决）：照样建一条审批记录再立即定案，审批页和审计看得到每一次。"""
+        rec = self.store.create_approval(ApprovalRecord(
+            id=new_id("ap_"), run_id=run_id, session_id=session_id, call_id=call_id, tool=tool, args=args,
+            summary=summary, risk=risk, reason=reason, status="pending", expires_at=now()))
+        self.resolve(rec.id, decision)
+        return self.store.get_approval(rec.id) or rec
 
     def resolve(self, approval_id: str, decision: ApprovalDecision) -> bool:
         """外部（Web UI / CLI）提交审批决定。返回 False 表示已被处理过（CAS 失败）。"""
