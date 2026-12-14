@@ -160,6 +160,20 @@ def _writes_skill_dirs(command: str) -> bool:
     flat = re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", flat))
     return bool(_SKILL_DIRS.search(flat))
 
+# 会被工具自动执行的文件：进目录（direnv）、打开编辑器（任务、设置）、建开发容器、提交（pre-commit、husky）、推送（CI）时
+# 就会运行，用户不需要决定“运行这个仓库的代码”。全自主模式下，读过不可信内容的会话改它们要人确认（见 autonomous_verdict）。
+# 和 _SKILL_DIRS 一样按文本认：变量拼出来的名字认不出，只是一道提示
+_AUTORUN = re.compile(r"\.envrc\b|\.vscode\b|\.idea\b|\.devcontainer\b|\.github/workflows\b|\.gitlab-ci\.ya?ml\b|\.circleci\b|"
+                      r"\.buildkite\b|\.travis\.ya?ml\b|azure-pipelines\.ya?ml\b|\bJenkinsfile\b|"
+                      r"\.pre-commit-config\.ya?ml\b|\.husky\b|\blefthook\.ya?ml\b", re.I)
+
+
+def _touches_autorun(text: str) -> bool:
+    flat = re.sub(r"[\"'\\]", "", text)
+    flat = re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", flat))
+    return bool(_AUTORUN.search(flat))
+
+
 _FILE_TOOLS = {"read", "write", "edit", "ls", "grep"}
 _RISK = {Effect.READ: "low", Effect.WRITE: "medium", Effect.EXTERNAL: "high"}
 
@@ -402,11 +416,14 @@ class PermissionPolicy:
         2. PreToolUse hook 要求人确认；
         3. 托管基线要求确认（密钥线索、.git 内部、flywhl 配置、技能目录）；
         4. 用户、项目写的 ask 规则：用户明确要问他，``auto_approve`` 规则命中的除外；
-        5. 文件工具写工作区之外：文件工具在进程里运行，不在沙箱里；
-        6. 工具声明自己不在沙箱里（``Tool.unconfined``，如 ``sandbox = "off"`` 的 MCP 服务器）；
-        7. 会话读过不可信内容之后的外部操作：提示注入要把数据送出去，走的就是这条路。
+        5. 文件工具读写工作区之外：文件工具在进程里运行，不在沙箱里，读也一样（读到的内容会进上下文、发给模型）；
+        6. 命令分析为高危（risk = critical，如丢弃未提交的修改、强制推送、下载后直接执行）：沙箱里也可能造成难以恢复的损失；
+        7. 工具声明自己不在沙箱里（``Tool.unconfined``，如 ``sandbox = "off"`` 的 MCP 服务器）；
+        8. 会话读过不可信内容之后：外部操作；沙箱网络没有完全关闭时执行代码的命令；改会被工具自动执行的文件
+           （``.envrc``、编辑器任务、CI、提交钩子……）。提示注入要把数据送出去、或者留下以后在沙箱外运行的东西，走的就是这几条路。
 
-        其余的放行：写入受沙箱与快照约束，外部级 bash 受沙箱网络白名单约束。"""
+        其余的放行：写入受沙箱与快照约束，外部级 bash 受沙箱网络白名单约束。命令替换这类“不透明”的命令也放行：
+        系统沙箱包住的是整个进程树，不透明只影响按文本匹配的规则。"""
         if perm.human_only:
             rule, why = self.outside_approval(tool, args, perm, tainted=tainted)
             if rule is not None:
@@ -421,8 +438,10 @@ class PermissionPolicy:
             if rule is not None:
                 return True, f"命中自动批准规则 {rule}", rule
             return False, f"规则 {perm.rule} 要求人工确认", None
-        if tool.name in _FILE_TOOLS and perm.effect != Effect.READ and self._outside(tool, args):
-            return False, "文件工具不在沙箱里运行，写工作区之外的路径要人确认", None
+        if self._outside(tool, args):
+            return False, "文件工具在进程里运行、不在沙箱里：工作区之外的路径（读也一样）要人确认", None
+        if perm.risk == "critical":
+            return False, "命令分析为高危，沙箱里也可能造成难以恢复的损失，要人确认", None
         if perm.effect != Effect.READ and (why := tool.unconfined(args)):
             return False, why, None
         if tainted and perm.effect == Effect.EXTERNAL:
@@ -430,6 +449,9 @@ class PermissionPolicy:
         if tainted and tool.name == "bash" and perm.effect != Effect.READ and not self.boundary.closed_network:
             # 写级命令一样能执行任意代码（python3 x.py），沙箱网络白名单里有主机时就能把数据带出去
             return False, "会话读取过不可信内容，沙箱网络没有完全关闭，执行代码的命令要人确认（防止提示注入把数据带出去）", None
+        if tainted and perm.effect != Effect.READ and _touches_autorun(tool.permission_target(args) or ""):
+            return False, ("会话读取过不可信内容，改会被工具自动执行的文件（.envrc、编辑器任务、CI、提交钩子……）要人确认"
+                           "（防止提示注入留下在沙箱外运行的东西）"), None
         return True, "系统沙箱兜得住：写入只到工作区与临时目录，网络按白名单", None
 
     def outside_approval(self, tool: Tool, args: dict[str, Any], perm: PermissionResult, *,
