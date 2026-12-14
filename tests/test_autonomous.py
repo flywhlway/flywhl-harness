@@ -397,3 +397,18 @@ async def test_console_entry(ws, linux_box):
         assert r.status_code == 400 and "全自主" in r.json()["detail"]
         r = await c.post(f"/api/sessions/{s.id}/runs", json={"prompt": "再做一次"})
         assert r.status_code == 409 and "全自主" in r.json()["detail"]
+
+
+def test_page_pollers_get_a_promise():
+    """审批页的轮询回调曾写成 ``() => { load(); loadAuto(); }``：返回 undefined，``fn().catch`` 抛错，轮询第一次之后就停了，
+    待审批列表不再自动刷新。块体箭头函数没有 return，一律不行。"""
+    import re
+    from pathlib import Path
+
+    import flywhl_harness
+
+    views = Path(flywhl_harness.__file__).parent / "web" / "views"
+    bad = [f"{p.name}: {m.group(0)}" for p in views.glob("*.js")
+           for m in re.finditer(r"poller\(\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{[^}]*\}", p.read_text(encoding="utf-8"))
+           if "return" not in m.group(0)]
+    assert bad == []

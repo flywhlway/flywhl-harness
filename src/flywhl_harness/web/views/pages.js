@@ -227,7 +227,7 @@ export function mountApprovals(root, app) {
   load(true);
   loadStats();
   loadAuto();
-  const stop = poller(() => { load(); loadAuto(); }, 3000);
+  const stop = poller(() => Promise.all([load(), loadAuto()]), 3000);   // poller 要的是 Promise：返回 undefined 会让轮询停掉
   return { dispose: stop };
 }
 

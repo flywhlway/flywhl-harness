@@ -294,10 +294,11 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
     const cur = V.detail?.session?.meta?.mode || app.info.mode;
     const auto = app.info.autonomy || { available: false, reason: "当前版本的服务端不支持全自主模式" };
     openMenu(anchor, [{ head: "权限模式（下一次运行生效）" }, ...MODES.map((m) => {
-      // 全自主要求系统沙箱实际生效：用不了时置灰，说明写原因（当前就是全自主的会话照常显示勾选）
-      const off = m.id === "autonomous" && !auto.available && m.id !== cur;
+      // 全自主要求系统沙箱实际生效：用不了时写明原因并置灰；当前就是全自主的会话照常勾选，原因同样写出来（开跑会被拒绝）
+      const unusable = m.id === "autonomous" && !auto.available;
+      const off = unusable && m.id !== cur;
       return {
-        label: m.label, desc: off ? `用不了：${auto.reason}` : m.desc, icon: m.icon, checked: m.id === cur, danger: m.danger,
+        label: m.label, desc: unusable ? `用不了：${auto.reason}` : m.desc, icon: m.icon, checked: m.id === cur, danger: m.danger,
         disabled: off, onSelect: () => setMode(m),
       };
     })], { label: "权限模式" });
