@@ -372,7 +372,7 @@ function eventDesc(ev) {
     case "usage": return `第 ${d.turns} 轮 · 工具 ${d.tool_calls}`;
     case "notice": return d.text || d.code || "";
     case "approval_request": return `${d.tool} · ${d.summary || ""}`;
-    case "approval_resolved": return d.approved ? "已批准" : "已拒绝";
+    case "approval_resolved": return d.autonomous ? (d.approved ? "全自主放行" : "全自主拒绝") : d.approved ? "已批准" : "已拒绝";
     default: return Object.keys(d).slice(0, 4).join(", ");
   }
 }

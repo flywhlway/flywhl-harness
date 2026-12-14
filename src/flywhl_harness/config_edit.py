@@ -23,8 +23,9 @@ from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from .config import (DURABILITY_LEVELS, FETCH_BACKENDS, FETCH_SCOPES, WEB_BACKENDS, WEB_LEVELS, HarnessConfig,
-                     HookConfig, _merge, check_mcp_server, check_web, flywhl_home, native_web_search, web_rank)
+from .config import (DURABILITY_LEVELS, FETCH_BACKENDS, FETCH_SCOPES, PROFILE_NAMES, WEB_BACKENDS, WEB_LEVELS, HarnessConfig,
+                     HookConfig, _merge, apply_profile, check_mcp_server, check_web, flywhl_home, native_web_search,
+                     web_rank)
 
 MASK = "<已隐藏>"
 POLICIES = ("full", "safe", "readonly")
@@ -40,7 +41,7 @@ class ConfigConflict(Exception):
 
 # ====================================================================== 字段表
 GROUPS = (
-    ("model", "模型与供应商"), ("prompt", "提示词与项目指令"), ("memory", "长期记忆"), ("skills", "技能与插件"), ("runtime", "运行时"), ("context", "上下文管理"),
+    ("profile", "档位"), ("model", "模型与供应商"), ("prompt", "提示词与项目指令"), ("memory", "长期记忆"), ("skills", "技能与插件"), ("runtime", "运行时"), ("context", "上下文管理"),
     ("budget", "预算与限额"), ("loop_guard", "循环检测"), ("permissions", "权限与审批"), ("sandbox", "沙箱与网络"),
     ("web", "联网"), ("extensions", "hook 与 MCP"),
 )
@@ -83,6 +84,10 @@ _RATIO = {"lo": 0, "hi": 1, "lo_open": True}
 _RO_PATH = "改了会换会话库和工作区的位置：用启动参数 -w 或在项目列表里添加项目"
 
 FIELDS: tuple[dict[str, Any], ...] = (
+    # ---- 档位 ----
+    _f("profile", "profile", "档位",
+       "teaching：教学演示的默认值（默认）；productivity：日常使用——自动接受工作区内的编辑，系统沙箱生效且网络关闭时沙箱里的命令免确认，"
+       "预算放宽到 200 轮、1000 次工具调用，去掉演示工具。只改默认值：下面显式写了的项不受影响", kind="enum"),
     # ---- 模型 ----
     _f("provider", "model", "供应商", "auto：按 DeepSeek、Anthropic、OpenAI……的顺序找第一个有密钥的供应商，都没有就用内置演示模型",
        kind="enum"),
@@ -170,12 +175,16 @@ FIELDS: tuple[dict[str, Any], ...] = (
     _f("loop_guard.same_file_edit_warn", "loop_guard", "同一文件编辑几次提醒", lo=1),
     # ---- 权限 ----
     _f("permissions.mode", "permissions", "权限模式",
-       "default：写和外部操作要确认；accept_edits：工作区内的编辑自动放行；plan：只读；bypass：全部放行（托管基线仍生效）",
+       "default：写和外部操作要确认；accept_edits：工作区内的编辑自动放行；plan：只读；bypass：全部放行（托管基线仍生效）；"
+       "autonomous：全自主，不停下来问，沙箱兜得住的放行、兜不住的拒绝，每次都记入审批记录（要求系统沙箱实际生效）",
        kind="enum", scope="session"),
     _f("permissions.rules", "permissions", "规则", "写成 allow:工具(模式)、ask:…、deny:…，如 allow:bash(git status*)"),
     _f("permissions.on_ask", "permissions", "无人审批时",
        "wait：等人审；allow：全部放行；deny：拒绝（自动批准规则命中的照常放行）", kind="enum"),
     _f("permissions.approval_timeout", "permissions", "审批超时（秒）", "超时按拒绝处理", **_POS),
+    _f("permissions.auto_allow_sandboxed", "permissions", "沙箱里的命令免确认",
+       "系统沙箱实际生效、沙箱网络完全关闭（出站白名单为空）时，bash 命令（跑测试、运行脚本、装依赖）不再确认。"
+       "白名单里有主机时照常确认；高危命令、读过不可信内容之后的操作照常确认"),
     _f("permissions.auto_approve", "permissions", "自动批准规则",
        "无人审批（deny）时仍自动批准的操作，写成 工具(模式)：bash(npm test*)、write(src/**)"),
     _f("permissions.strip_secret_env", "sandbox", "子进程剥离密钥变量", "bash、hook、MCP 拿不到 *KEY*、*TOKEN*、*SECRET* 这类环境变量"),
@@ -214,8 +223,10 @@ FIELDS: tuple[dict[str, Any], ...] = (
 )
 
 _ENUMS = {
+    "profile": PROFILE_NAMES,
     "thinking": (None, "enabled", "disabled"), "durability": DURABILITY_LEVELS,
-    "permissions.mode": ("default", "accept_edits", "plan", "bypass"), "permissions.on_ask": ("wait", "allow", "deny"),
+    "permissions.mode": ("default", "accept_edits", "plan", "bypass", "autonomous"),
+    "permissions.on_ask": ("wait", "allow", "deny"),
     "permissions.sandbox": ("auto", "off", "macos", "linux"),
     "permissions.sandbox_network": ("auto", "allow", "deny", "allowlist"),
     "web.default": WEB_LEVELS, "web.fetch_backend": FETCH_BACKENDS, "web.fetch_scope": FETCH_SCOPES,
@@ -337,8 +348,9 @@ def _type_error(f: Field, v: Any) -> str | None:
 
 
 def user_config(nested: dict[str, Any]) -> HarnessConfig:
-    """只叠加用户配置的 HarnessConfig（不读文件、不看环境变量与项目配置）：放宽判定在这一层比较。"""
-    cfg = HarnessConfig()
+    """只叠加用户配置的 HarnessConfig（不读文件、不看环境变量与项目配置）：放宽判定在这一层比较。
+    默认值按用户配置里写的档位取，和 ``HarnessConfig.load`` 一致。"""
+    cfg = apply_profile(HarnessConfig(), nested.get("profile") or "teaching")
     _merge(cfg, copy.deepcopy(nested), layer=True)
     check_web(cfg.web)
     return cfg
@@ -415,7 +427,7 @@ def _spec(spec: str | None) -> str | None:
 
 
 # ====================================================================== 放宽判定
-_MODE_RANK = {"plan": 0, "default": 1, "accept_edits": 2, "bypass": 3}
+_MODE_RANK = {"plan": 0, "default": 1, "accept_edits": 2, "bypass": 3, "autonomous": 3}
 _NET_RANK = {"deny": 0, "allowlist": 1, "auto": 1, "allow": 2}
 
 
@@ -451,8 +463,12 @@ def loosened(a: HarnessConfig, b: HarnessConfig) -> list[str]:
     out += [f"附加请求字段打开了供应商侧联网：{k}" for k in native_web_search(b.extra_body)
             if k not in native_web_search(a.extra_body)]
     # ---- 权限 ----
+    if b.profile != a.profile and b.profile == "productivity":
+        out.append(f"档位：{a.profile} → {b.profile}（下面列出它改变的默认值里放宽的部分）")
     pa_, pb_ = a.permissions, b.permissions
-    if _MODE_RANK.get(pb_.mode, 0) > _MODE_RANK.get(pa_.mode, 0) and pb_.mode in ("accept_edits", "bypass"):
+    # bypass 与 autonomous 互相切换也算放宽：一个不要求沙箱，一个不再等人
+    if pb_.mode != pa_.mode and pb_.mode in ("accept_edits", "bypass", "autonomous") \
+            and (_MODE_RANK.get(pb_.mode, 0) > _MODE_RANK.get(pa_.mode, 0) or pb_.mode in ("bypass", "autonomous")):
         out.append(f"权限模式：{pa_.mode} → {pb_.mode}")
     if pb_.on_ask == "allow" and pa_.on_ask != "allow":
         out.append("无人审批时全部放行（on_ask = allow）")
@@ -461,6 +477,8 @@ def loosened(a: HarnessConfig, b: HarnessConfig) -> list[str]:
     out += [f"新增放行规则：{r}" for r in pb_.rules if r not in pa_.rules and not _TIGHTENING_RULE.match(r)]
     out += [f"删除限制规则：{r}" for r in pa_.rules if r not in pb_.rules and _TIGHTENING_RULE.match(r)]
     out += [f"新增自动批准规则：{r}" for r in pb_.auto_approve if r not in pa_.auto_approve]
+    if pb_.auto_allow_sandboxed and not pa_.auto_allow_sandboxed:
+        out.append("沙箱里的命令免确认（auto_allow_sandboxed）")
     if pa_.strip_secret_env and not pb_.strip_secret_env:
         out.append("子进程不再剥离密钥类环境变量")
     if pa_.require_pinned and not pb_.require_pinned:

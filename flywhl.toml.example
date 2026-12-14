@@ -5,6 +5,11 @@
 # 工作区信任另外算：没信任过的工作区里，AGENTS.md 和读到的文件都算不可信内容，之后的写操作要人确认。
 # trust_workspace = true 信任所有工作区，只能写在用户配置或 -c 文件里，这个文件里写的会被丢弃。
 
+# 档位：teaching（默认，教学演示用的默认值）| productivity（日常干活：accept_edits、沙箱里的命令免确认、预算放宽到
+# 200 轮 / 1000 次工具调用、工具超时 300 秒、不加载演示工具、联网只读出现过的网址）。档位只换默认值，下面显式写的字段照样覆盖。
+# 只认 ~/.flywhl/config.toml、-c 文件、FLYWHL_PROFILE 和 --profile，这个文件里写的会被丢弃
+# profile = "productivity"
+
 # 模型写成 "<供应商>:<模型>"。供应商：deepseek | dashscope | kimi | zhipu | minimax | openrouter | openai | ollama | anthropic | mock
 # 不填 model 时按 provider 选择；provider = "auto" 按 DeepSeek → Anthropic → OpenAI → 百炼 → Kimi → 智谱 → MiniMax → OpenRouter
 # 选第一个配置了密钥的供应商（密钥放在环境变量或启动目录的 .env 中，见 .env.example）
@@ -92,7 +97,10 @@ max_consecutive_errors = 6
 same_file_edit_warn = 6
 
 [permissions]
-mode = "default"                  # default | accept_edits | plan | bypass
+mode = "default"                  # default | accept_edits | plan | bypass | autonomous
+                                  # autonomous（全自主）：不再停下来问，沙箱兜得住的放行、兜不住的拒绝，每次都记入审批记录；
+                                  # 要求系统沙箱实际生效，否则启动不了。只认用户配置、-c 文件、环境变量和 --autonomous，这里写的会被丢弃
+# auto_allow_sandboxed = true    # 系统沙箱生效且网络完全关闭时，写级与外部级命令不再确认；高危、不透明、有污点的照常确认。这里写的要先信任
 on_ask = "wait"                   # wait（等待人审）| allow | deny（无人值守）
 approval_timeout = 600
 strip_secret_env = true

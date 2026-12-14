@@ -48,6 +48,8 @@ default         只读放行；写文件、执行命令、外部操作都需确�
 accept_edits    额外放行工作区内的文件编辑；命令与外部操作仍需确认
 plan            只允许只读工具；其它一律拒绝（工具定义仍然保留，只在执行层拒绝）
 bypass          全部放行（deny 规则、灾难性命令、凭证位置仍然拒绝）——只应在隔离沙箱中使用
+autonomous      全自主：按 default 判定，判成 ask 的不挂起等人，由 ``autonomous_verdict`` 按沙箱能否兜住
+                自动放行或拒绝，每次都留审批记录。只在系统沙箱实际生效时可用（见 ``runtime/manager.py``）
 ==============  ===================================================
 
 规则语法：``决策:工具(模式)``，模式为 glob，例如::
@@ -89,6 +91,7 @@ class Mode(StrEnum):
     ACCEPT_EDITS = "accept_edits"
     PLAN = "plan"
     BYPASS = "bypass"
+    AUTONOMOUS = "autonomous"
 
 
 _RULE_RE = re.compile(r"^\s*(allow|ask|deny)\s*:\s*([\w*?\-\[\]]+)\s*(?:\((.*)\))?\s*$")
@@ -157,6 +160,20 @@ def _writes_skill_dirs(command: str) -> bool:
     flat = re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", flat))
     return bool(_SKILL_DIRS.search(flat))
 
+# 会被工具自动执行的文件：进目录（direnv）、打开编辑器（任务、设置）、建开发容器、提交（pre-commit、husky）、推送（CI）时
+# 就会运行，用户不需要决定“运行这个仓库的代码”。全自主模式下，读过不可信内容的会话改它们要人确认（见 autonomous_verdict）。
+# 和 _SKILL_DIRS 一样按文本认：变量拼出来的名字认不出，只是一道提示
+_AUTORUN = re.compile(r"\.envrc\b|\.vscode\b|\.idea\b|\.devcontainer\b|\.github/workflows\b|\.gitlab-ci\.ya?ml\b|\.circleci\b|"
+                      r"\.buildkite\b|\.travis\.ya?ml\b|azure-pipelines\.ya?ml\b|\bJenkinsfile\b|"
+                      r"\.pre-commit-config\.ya?ml\b|\.husky\b|\blefthook\.ya?ml\b", re.I)
+
+
+def _touches_autorun(text: str) -> bool:
+    flat = re.sub(r"[\"'\\]", "", text)
+    flat = re.sub(r"/(?:\./)+", "/", re.sub(r"/{2,}", "/", flat))
+    return bool(_AUTORUN.search(flat))
+
+
 _FILE_TOOLS = {"read", "write", "edit", "ls", "grep"}
 _RISK = {Effect.READ: "low", Effect.WRITE: "medium", Effect.EXTERNAL: "high"}
 
@@ -199,12 +216,34 @@ def auto_approve_rule(text: str) -> Rule:
         raise ValueError(f"无法解析自动批准规则：{text!r}（格式：工具(模式)，如 bash(npm test*)、write(src/**)）") from None
 
 
+@dataclass(frozen=True)
+class Boundary:
+    """系统沙箱实际生效的状态（不是配置里写的）：权限层据此判断哪些调用沙箱兜得住。"""
+
+    active: bool = False            # bash 等子进程实际跑在沙箱里
+    closed_network: bool = False    # 沙箱生效且完全连不出去：网络 deny，或白名单为空，且没放行 Unix 套接字
+    level: str = "off"
+    problem: str = ""               # 配置要沙箱却用不了时的原因
+
+    @classmethod
+    def of(cls, box: Any) -> "Boundary":
+        """从 ``tools.confine.Confinement`` 算出来。"""
+        if box is None:
+            return cls()
+        active = box.level != "off" and not box.problem
+        closed = active and not box.sockets and (box.network == "deny" or (box.network == "allowlist" and not box.rules))
+        return cls(active, closed, box.level, box.problem)
+
+
 class PermissionPolicy:
     def __init__(self, mode: str | Mode = Mode.DEFAULT, rules: Iterable[str | Rule] = (), *, workspace: Any = None,
-                 baseline: bool = True, auto_approve: Iterable[str | Rule] = (), approve_outside: Iterable[Rule] = ()):
+                 baseline: bool = True, auto_approve: Iterable[str | Rule] = (), approve_outside: Iterable[Rule] = (),
+                 auto_allow_sandboxed: bool = False, boundary: Boundary | None = None):
         self.mode = Mode(mode)
         self.workspace = workspace
         self.baseline = baseline
+        self.auto_allow_sandboxed = auto_allow_sandboxed
+        self.boundary = boundary or Boundary()
         parsed = [r if isinstance(r, Rule) else Rule.parse(r) for r in rules]
         # FLYWHL_HOME 在别处时，令牌与密钥文件不在 */.flywhl/ 下：按实际目录补上同样的拒绝
         # flywhl 自己的令牌、密钥文件，长期记忆目录与用户指令文件（只能经 memory 工具或控制台读写，见 sensitive.py）
@@ -275,7 +314,7 @@ class PermissionPolicy:
 
         # 2) 模式默认姿态
         if decision is None:
-            decision, reason = self._mode_default(tool, args, effect, session)
+            decision, reason = self._mode_default(tool, args, effect, session, analysis)
         elif self.mode == Mode.PLAN and effect != Effect.READ and decision != Decision.DENY:
             # plan 模式是只读的硬上限：allow 规则、会话授权放行不了副作用，托管基线的 ask 也不能变成“批准后执行”——
             # 模型常写 find . -not -path './.flywhl/*' -exec ...，命中 ask:bash(*.flywhl*) 后经自动审批就在规划阶段跑了写操作
@@ -367,6 +406,66 @@ class PermissionPolicy:
         r = self._allowed_by(tool, self._targets(tool, args), self.auto_rules)
         return (r, "") if r else (None, "没有匹配的 auto_approve 规则")
 
+    def autonomous_verdict(self, tool: Tool, args: dict[str, Any], perm: PermissionResult, *, tainted: bool = False,
+                           hook_asked: bool = False) -> tuple[bool, str, Rule | None]:
+        """全自主模式下，这次判成 ask 的调用怎么办：返回 (放不放行, 依据, 命中的 --approve-outside / auto_approve 规则)。
+
+        没有人可问，所以只放行系统沙箱兜得住的；下面这些照旧需要人，一律拒绝（顺序即优先级）：
+
+        1. 人工门（离开沙箱、写沙箱里只读的位置、长期记忆）：只认 ``--approve-outside`` 提前写明的模式；
+        2. PreToolUse hook 要求人确认；
+        3. 托管基线要求确认（密钥线索、.git 内部、flywhl 配置、技能目录）；
+        4. 用户、项目写的 ask 规则：用户明确要问他，``auto_approve`` 规则命中的除外；
+        5. 文件工具读写工作区之外：文件工具在进程里运行，不在沙箱里，读也一样（读到的内容会进上下文、发给模型）；
+        6. 命令分析为高危（risk = critical，如丢弃未提交的修改、强制推送、下载后直接执行）：沙箱里也可能造成难以恢复的损失；
+        7. 工具声明自己不在沙箱里（``Tool.unconfined``，如 ``sandbox = "off"`` 的 MCP 服务器）；
+        8. 会话读过不可信内容之后：外部操作；沙箱网络没有完全关闭时执行代码的命令；实际执行的程序不在命令文本里的命令；
+           改会被工具自动执行的文件（``.envrc``、编辑器任务、CI、提交钩子……）。提示注入要把数据送出去、或者留下以后在
+           沙箱外运行的东西，走的就是这几条路。
+
+        其余的放行：写入受沙箱与快照约束，外部级 bash 受沙箱网络白名单约束。没有污点时，命令替换这类“不透明”的命令
+        也放行：系统沙箱包住的是整个进程树，``.flywhl/``、``.git/config`` 这些位置在内核层只读；技能目录与自动执行文件
+        只有文本检查，但没有污点就没有注入来源。有污点时，按文本认的检查看不见脚本里写的文件，见文档的残余风险。"""
+        if perm.human_only:
+            rule, why = self.outside_approval(tool, args, perm, tainted=tainted)
+            if rule is not None:
+                return True, f"命中 --approve-outside {rule.pattern}", rule
+            return False, "要离开沙箱或写沙箱外的位置，只能由人当场确认" + (f"（{why}）" if why else ""), None
+        if hook_asked:
+            return False, "PreToolUse hook 要求人工确认", None
+        if perm.source == "managed":
+            return False, f"托管基线要求人工确认（{perm.rule}）", None
+        if perm.rule and perm.rule.startswith("ask:") and perm.source not in ("session", "skill"):
+            rule, why = self.auto_approval(tool, args, perm, tainted=tainted)
+            if rule is not None:
+                return True, f"命中自动批准规则 {rule}", rule
+            return False, f"规则 {perm.rule} 要求人工确认", None
+        if self._outside(tool, args):
+            return False, ("文件工具在进程里运行、不在沙箱里：工作区之外的路径（读也一样）要人确认。"
+                           "要读命令写到临时目录里的文件，用 bash（cat、head）在沙箱里读"), None
+        if perm.risk == "critical":
+            return False, "命令分析为高危，沙箱里也可能造成难以恢复的损失，要人确认", None
+        if perm.effect != Effect.READ and (why := tool.unconfined(args)):
+            return False, why, None
+        if tainted and tool.name == "bash" and analyze(tool.permission_target(args), self._root()).opaque:
+            # 技能目录、自动执行文件只有按文本的检查，命令替换拼出来的路径看不见。命令分析眼下把它们定为外部级，
+            # 下一条也会拒绝；单列出来是为了理由说得准，也不依赖分级
+            return False, "会话读取过不可信内容，实际执行的程序不在命令文本里的命令要人确认（防止提示注入借它绕过按文本的检查）", None
+        if tainted and perm.effect == Effect.EXTERNAL:
+            return False, "会话读取过不可信内容，外部操作要人确认（防止提示注入把数据带出去）", None
+        if tainted and tool.name == "bash" and perm.effect != Effect.READ and not self.boundary.closed_network:
+            # 写级命令一样能执行任意代码（python3 x.py），沙箱网络白名单里有主机时就能把数据带出去
+            return False, "会话读取过不可信内容，沙箱网络没有完全关闭，执行代码的命令要人确认（防止提示注入把数据带出去）", None
+        # 文件工具按写的路径和实际落点（工作区相对路径，软链接解析过）各认一次：先 ln -s .envrc notes.txt 再写 notes.txt
+        # 一样落进 .envrc。不拿绝对路径认：工作区所在的目录名（如 ~/.idea-projects/）会让每一次写入都命中
+        names = [tool.permission_target(args) or ""]
+        if tool.name in _FILE_TOOLS:
+            names += self._targets(tool, args)[2:]
+        if tainted and perm.effect != Effect.READ and any(_touches_autorun(n) for n in names):
+            return False, ("会话读取过不可信内容，改会被工具自动执行的文件（.envrc、编辑器任务、CI、提交钩子……）要人确认"
+                           "（防止提示注入留下在沙箱外运行的东西）"), None
+        return True, "系统沙箱兜得住：写入只到工作区与临时目录，网络按白名单", None
+
     def outside_approval(self, tool: Tool, args: dict[str, Any], perm: PermissionResult, *,
                          tainted: bool = False) -> tuple[Rule | None, str]:
         """无人值守时，这条过人工门的 bash 命令能否按 ``--approve-outside`` 放行：返回 (命中的规则, "")，或者
@@ -397,7 +496,7 @@ class PermissionPolicy:
         return (r, "") if r else (None, "没有匹配的 --approve-outside 模式")
 
     def _mode_default(self, tool: Tool, args: dict[str, Any], effect: Effect,
-                      session: str | None = None) -> tuple[Decision, str]:
+                      session: str | None = None, analysis: Any = None) -> tuple[Decision, str]:
         if self.mode == Mode.BYPASS:
             return Decision.ALLOW, "bypass 模式：全部放行"
         if self.mode == Mode.PLAN:
@@ -413,7 +512,25 @@ class PermissionPolicy:
             return Decision.ALLOW, "accept_edits 模式：自动接受工作区内的文件编辑"
         if (auto := getattr(tool, "auto_allow", None)) is not None and (why := auto(args, session)):
             return Decision.ALLOW, why   # 工具自己声明的低风险写入（项目范围的记忆）；污点、人工门照样在后面升级
+        if (why := self._sandboxed_allow(tool, args, analysis)) is not None:
+            return Decision.ALLOW, why   # 高危、不透明、写技能目录、污点、人工门照样在后面升级
         return Decision.ASK, {Effect.WRITE: "写操作需要确认", Effect.EXTERNAL: "外部副作用操作需要确认"}[effect]
+
+    def _sandboxed_allow(self, tool: Tool, args: dict[str, Any], analysis: Any) -> str | None:
+        """``auto_allow_sandboxed``：系统沙箱实际生效、而且沙箱里完全连不出去时（``Boundary.closed_network``），
+        写级与外部级 bash 命令不再确认，返回放行理由。
+
+        - 只看网络关没关，不看命令分级：``python3 x.py`` 判为写级，脚本里照样能连白名单里的主机，分级挡不住；
+          白名单里有主机时，跑测试也照常确认（可以另写 allow 规则）；
+        - 沙箱里只能写工作区与临时目录，写前有快照，所以写操作兜得住；
+        - 高危命令不放行：有人在场时值得看一眼。申请沙箱外执行的走人工门，不归这里。"""
+        if not self.auto_allow_sandboxed or tool.name != "bash" or analysis is None:
+            return None
+        if not (self.boundary.active and self.boundary.closed_network) or args.get("outside_sandbox"):
+            return None
+        if analysis.level in ("write", "external"):
+            return f"沙箱里的命令自动放行（系统沙箱 {self.boundary.level}，只能写工作区与临时目录，网络完全关闭）"
+        return None
 
 
 def grant_for(tool: Tool, args: dict[str, Any]) -> Rule:

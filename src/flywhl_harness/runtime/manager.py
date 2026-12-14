@@ -44,7 +44,7 @@ from ..llm.base import Provider
 from ..llm.native import native_for
 from ..policy.approvals import ApprovalBroker, ApprovalDecision, Resolver
 from ..policy.hooks import CommandHook, Hook, HookBus, HookEvent, HookInput
-from ..policy.permissions import Decision, PermissionPolicy, Rule, outside_rule
+from ..policy.permissions import Boundary, Decision, Mode, PermissionPolicy, Rule, outside_rule
 from ..policy.supply_chain import unpinned_in
 from ..prompts import SUBAGENT_PROMPT, build_project_context, build_system_prompt
 from ..tools import default_tools
@@ -67,6 +67,10 @@ _RUN_HERE = "不在这里开跑：要在那个目录里工作，把它添加为�
 
 class ForeignWorkspace(RuntimeError):
     """会话库在工作区里，会话记录的工作区却在项目外：不在这里开跑、续跑或回放（判定见 ``Harness.foreign_workspace``）。"""
+
+
+class AutonomyUnavailable(RuntimeError):
+    """会话是全自主模式，系统沙箱却没有实际生效：不开跑、不续跑（判定见 ``Harness.autonomy_problem``）。"""
 
 
 _CLOSED = object()   # 枢纽关闭：Run 结束
@@ -584,6 +588,9 @@ class Harness:
         不给时按 ``[web].default`` 算。联网工具只在能力允许时钉进工具名单。"""
         ws = Path(workspace).expanduser().resolve() if workspace else self.workspace_root
         cfg = self.config
+        if (mode or cfg.permissions.mode) == Mode.AUTONOMOUS and system_prompt is None and (why := self.autonomy_problem()):
+            # 子代理、回放（自带系统提示）不在这里拦：子代理跟着父会话，父会话开跑前已经查过；回放用 bypass
+            raise ValueError(f"不能新建全自主模式的会话：{why}")
         sp = system_prompt or build_system_prompt(ws, override=cfg.system_prompt, append=cfg.append_system_prompt)
         trusted = self.workspace_trusted(ws)
         # 技能清单不再放进项目指令：它有自己的前缀消息（skills/context.py），按会话冻结、变化时追加提醒
@@ -669,7 +676,37 @@ class Harness:
     def set_mode(self, session_id: str, mode: str) -> None:
         s = self._session(session_id)
         PermissionPolicy(mode)  # 校验
+        if mode == Mode.AUTONOMOUS and (why := self.autonomy_problem()):
+            raise ValueError(f"不能切换到全自主模式：{why}")
         self.store.update_session(session_id, meta={**s.meta, "mode": mode})
+
+    # ================================================================== 全自主模式
+    def autonomy_problem(self) -> str:
+        """全自主模式现在用不了的原因，能用时为空串：系统沙箱要实际生效（不是配置里写了）。见 ``Confinement.unenforced``。"""
+        return self.confinement.unenforced()
+
+    def autonomy_warnings(self) -> list[str]:
+        """全自主模式能用，但沙箱兜不全的地方：启动横幅、控制台给人看。"""
+        box, pc, out = self.confinement, self.config.permissions, []
+        if box.network == "allow":
+            out.append("沙箱网络没有限制（sandbox_network = allow）：命令能连任何主机，外部操作可能真的生效")
+        elif box.rules:
+            out.append(f"出站白名单里有 {len(box.rules)} 条规则：没有污点的会话可以对这些主机产生外部操作（比如推送）")
+        if box.sockets:
+            out.append(f"放行了 Unix 套接字 {'、'.join(p for p, _ in box.sockets)}：连着的守护进程（如 docker）能绕开沙箱")
+        if not self.config.snapshots:
+            out.append("写前快照已关闭（snapshots = false）：工作区里被改坏、删掉的文件没法从快照恢复")
+        if pc.on_ask == "allow":
+            out.append("on_ask = allow 在全自主模式下不起作用：要问人的操作按沙箱能否兜住放行或拒绝")
+        loose = [n for n, spec in self.config.mcp_servers.items() if isinstance(spec, dict) and spec.get("sandbox") == "off"]
+        if loose:
+            out.append(f"MCP 服务器 {'、'.join(loose)} 不在沙箱里运行：它们的非只读工具在全自主模式下一律拒绝")
+        return out
+
+    def refuse_unconfined(self, session: SessionRecord) -> None:
+        """会话是全自主模式而沙箱没生效时抛 ``AutonomyUnavailable``：开跑、续跑之前调用。"""
+        if session.meta.get("mode") == Mode.AUTONOMOUS and (why := self.autonomy_problem()):
+            raise AutonomyUnavailable(f"这个会话是全自主模式，但{why}。换成有人值守的模式（如 default）再运行，或者修好沙箱")
 
     def _session(self, session_id: str) -> SessionRecord:
         s = self.store.get_session(session_id)
@@ -689,6 +726,7 @@ class Harness:
         self._check_live()
         s = self._session(session_id)
         self.refuse_foreign(s)   # 先于建 Run：拒绝时不留下排队的孤儿记录
+        self.refuse_unconfined(s)
         if (busy := self.active_run_of(session_id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}：请用 steer / follow_up 追加输入，或等待其结束")
         invocation = self.expand_invocation(s, skill) if skill else None
@@ -758,7 +796,9 @@ class Harness:
         cfg = self.config
         ws = self.workspace(s)
         policy = PermissionPolicy(s.meta.get("mode", cfg.permissions.mode), cfg.permissions.rules, workspace=ws,
-                                  auto_approve=cfg.permissions.auto_approve, approve_outside=self.approve_outside)
+                                  auto_approve=cfg.permissions.auto_approve, approve_outside=self.approve_outside,
+                                  auto_allow_sandboxed=cfg.permissions.auto_allow_sandboxed,
+                                  boundary=Boundary.of(self.confinement))
         grants = [Rule.parse(g, "session") for g in s.meta.get("grants", [])]
         ctxm = ContextManager(cfg.context, self.model_info)
         if tools is None:
@@ -1031,6 +1071,7 @@ class Harness:
             raise RuntimeError("该 Run 正在执行中")
         s = self._session(run.session_id)
         self.refuse_foreign(s)
+        self.refuse_unconfined(s)
         if (busy := self.active_run_of(s.id)) is not None:
             raise RuntimeError(f"会话中已有运行中的任务 {busy}")
         note = self._resume_note(run, s)
@@ -1162,6 +1203,8 @@ class Harness:
         """恢复时能不能自动继续：会话的工作区在项目外的不继续（每个 Run 只记一次日志），手动续跑同样会被拒绝。"""
         s = s or self.store.get_session(run.session_id)
         why = self.foreign_workspace(s, "恢复时没有自动继续") if s is not None else None
+        if why is None and s is not None and s.meta.get("mode") == Mode.AUTONOMOUS and (bad := self.autonomy_problem()):
+            why = f"会话是全自主模式，但{bad}，恢复时没有自动继续"
         if why and run.id not in self._held:
             self._held.add(run.id)
             log.warning("Run %s：%s", run.id, why)

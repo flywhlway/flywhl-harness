@@ -264,13 +264,14 @@ class ProjectRegistry:
 # ====================================================================== 命令行覆盖项
 @dataclass(frozen=True)
 class ServeOverrides:
-    """命令行上的覆盖项（``--provider`` ``--model`` ``--mode`` ``--yes`` ``--sandbox`` ``--network`` ``--net-allow``
+    """命令行上的覆盖项（``--profile`` ``--provider`` ``--model`` ``--mode`` ``--yes`` ``--sandbox`` ``--network`` ``--net-allow``
     ``--approve``）。serve 启动时收集一次，对默认项目和之后打开的每个项目都生效。"""
 
     provider: str | None = None
     model: str | None = None
     mode: str | None = None
     yes: bool = False
+    profile: str | None = None
     sandbox: str | None = None
     net_allow: tuple[str, ...] = ()
     network: str | None = None
@@ -280,12 +281,13 @@ class ServeOverrides:
     def from_args(cls, args: Any) -> "ServeOverrides":
         return cls(provider=getattr(args, "provider", None), model=getattr(args, "model", None),
                    mode=getattr(args, "mode", None), yes=bool(getattr(args, "yes", False)),
+                   profile=getattr(args, "profile", None),
                    sandbox=getattr(args, "sandbox", None), net_allow=tuple(getattr(args, "net_allow", None) or ()),
                    network=getattr(args, "network", None), approve=tuple(getattr(args, "approve", None) or ()))
 
     def load_kwargs(self) -> dict[str, Any]:
         """在 ``HarnessConfig.load`` 里作为显式参数生效的部分。"""
-        return {"provider": self.provider, "model": self.model}
+        return {"provider": self.provider, "model": self.model, "profile": self.profile}
 
     def keys(self) -> set[str]:
         """被命令行改写的配置项（点分路径）：控制台把它们的来源标成“命令行”。"""

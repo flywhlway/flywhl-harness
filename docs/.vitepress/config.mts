@@ -200,7 +200,8 @@ export default withMermaid(
     description: "从零手写 Agent Harness：原理、设计取舍与源码精读",
     cleanUrls: true,
     // quality-audit/ 是仓库内部的审计记录：链接指向目录、测试脚本与证据文件，按 GitHub 浏览写的，不进站点
-    srcExclude: ["quality-audit/**"],
+    // research/ 放本机的调研笔记，不提交，也不能被构建意外带进站点
+    srcExclude: ["quality-audit/**", "research/**"],
     lastUpdated: true,
     sitemap: { hostname: "https://flywhlway.github.io/flywhl-harness/" },
     head: [["link", { rel: "icon", href: `${base}favicon.svg` }]],

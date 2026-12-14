@@ -90,7 +90,9 @@ TAINTING = frozenset({HookEvent.PRE_TOOL_USE, HookEvent.POST_TOOL_USE, HookEvent
 CC_TOOLS = {"read": "Read", "write": "Write", "edit": "Edit", "bash": "Bash", "grep": "Grep", "ls": "LS",
             "todo_write": "TodoWrite", "task": "Task", "web_fetch": "WebFetch", "web_search": "WebSearch", "skill": "Skill"}
 _PATH_TOOLS = frozenset({"read", "write", "edit"})   # Claude Code 里这三个工具的路径参数叫 file_path
-CC_MODES = {"default": "default", "accept_edits": "acceptEdits", "plan": "plan", "bypass": "bypassPermissions"}
+# autonomous 没有对应的取值：按最接近的 bypassPermissions 告诉插件 hook“不会停下来问人”
+CC_MODES = {"default": "default", "accept_edits": "acceptEdits", "plan": "plan", "bypass": "bypassPermissions",
+            "autonomous": "bypassPermissions"}
 UNSUPPORTED_KEYS = {"agents": "子代理（agents）", "outputStyles": "输出风格（outputStyles）", "lspServers": "LSP 服务器",
                     "monitors": "监视器（monitors）", "themes": "主题（themes）", "workflows": "工作流（workflows）",
                     "userConfig": "安装时的用户配置（userConfig）", "dependencies": "依赖的其他插件（dependencies）",

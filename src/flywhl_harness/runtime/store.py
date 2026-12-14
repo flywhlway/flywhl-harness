@@ -625,8 +625,8 @@ class Store:
         return n == 1
 
     def list_approvals(self, status: str | None = "pending", run_id: str | None = None,
-                       limit: int | None = None) -> list[ApprovalRecord]:
-        """按创建时间从早到晚；给了 limit 时只取最近的 limit 条。"""
+                       limit: int | None = None, decided_by: str | None = None) -> list[ApprovalRecord]:
+        """按创建时间从早到晚；给了 limit 时只取最近的 limit 条（筛选条件之后再截）。"""
         sql, params = "SELECT id FROM approvals WHERE 1=1", []
         if status:
             sql += " AND status=?"
@@ -634,6 +634,9 @@ class Store:
         if run_id:
             sql += " AND run_id=?"
             params.append(run_id)
+        if decided_by:
+            sql += " AND decided_by=?"
+            params.append(decided_by)
         if limit is not None:
             sql = f"SELECT id FROM ({sql} ORDER BY created_at DESC LIMIT ?)"
             params.append(limit)
