@@ -353,3 +353,31 @@ def test_autonomous_warnings(ws, linux_box):
     text = "；".join(h.autonomy_warnings())
     assert "没有限制" in text and "docker.sock" in text
 
+
+# ====================================================================== 控制台入口
+async def test_console_entry(ws, linux_box):
+    """控制台：/info 说明能不能用和原因；沙箱关着时新建、切换都是 400；审批页能按 by 只看全自主裁决。"""
+    import httpx
+
+    from flywhl_harness.server.app import create_app
+
+    h, s, _ = _autonomous(ws, [{"tool_calls": [{"name": "bash", "args": {"command": "pytest -q"}}]}, "完成"], linux_box)
+    rec = await _run(h, s)
+    app = create_app(h, auto_recover=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as c:
+        info = (await c.get("/api/info")).json()
+        assert info["autonomy"]["available"] is True and info["autonomy"]["reason"] == ""
+        rows = (await c.get("/api/approvals", params={"status": "", "by": AUTONOMOUS_BY})).json()
+        assert [(r["tool"], r["status"], r["run_id"]) for r in rows] == [("bash", "approved", rec.id)]
+        assert (await c.get("/api/approvals", params={"status": "", "by": OUTSIDE_BY})).json() == []
+
+        h.confinement = Confinement()    # 沙箱关掉
+        info = (await c.get("/api/info")).json()
+        assert info["autonomy"]["available"] is False and "已关闭" in info["autonomy"]["reason"]
+        r = await c.post("/api/sessions", json={"title": "x", "mode": "autonomous"})
+        assert r.status_code == 400 and "全自主" in r.json()["detail"]
+        other = h.create_session("有人值守")
+        r = await c.post(f"/api/sessions/{other.id}/mode", json={"mode": "autonomous"})
+        assert r.status_code == 400 and "全自主" in r.json()["detail"]
+        r = await c.post(f"/api/sessions/{s.id}/runs", json={"prompt": "再做一次"})
+        assert r.status_code == 409 and "全自主" in r.json()["detail"]

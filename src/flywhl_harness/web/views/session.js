@@ -292,15 +292,26 @@ export function mountSession(root, app, sid, { pendingPrompt = null, compact = f
   function openModeMenu(anchor) {
     if (!V.sid) { toast("权限模式属于会话：发送第一条任务后可以调整。", { title: "尚未创建会话" }); return; }
     const cur = V.detail?.session?.meta?.mode || app.info.mode;
-    openMenu(anchor, [{ head: "权限模式（下一次运行生效）" }, ...MODES.map((m) => ({
-      label: m.label, desc: m.desc, icon: m.icon, checked: m.id === cur, danger: m.danger,
-      onSelect: () => setMode(m),
-    }))], { label: "权限模式" });
+    const auto = app.info.autonomy || { available: false, reason: "当前版本的服务端不支持全自主模式" };
+    openMenu(anchor, [{ head: "权限模式（下一次运行生效）" }, ...MODES.map((m) => {
+      // 全自主要求系统沙箱实际生效：用不了时置灰，说明写原因（当前就是全自主的会话照常显示勾选）
+      const off = m.id === "autonomous" && !auto.available && m.id !== cur;
+      return {
+        label: m.label, desc: off ? `用不了：${auto.reason}` : m.desc, icon: m.icon, checked: m.id === cur, danger: m.danger,
+        disabled: off, onSelect: () => setMode(m),
+      };
+    })], { label: "权限模式" });
   }
+
+  const DANGER_CONFIRM = {
+    bypass: { title: "切换到完全放行？", desc: "所有操作（写文件、执行命令、外部调用）都将直接执行，不再请求确认。仅应在隔离的沙箱环境中使用。灾难性命令仍会被拒绝。" },
+    autonomous: { title: "切换到全自主？", desc: "运行中不再停下来问你：系统沙箱兜得住的操作直接执行，离开沙箱、写沙箱外、托管基线要求确认的操作直接拒绝。每次放行和拒绝都记入审批记录，可以在「审批」页查看。灾难性命令与凭证位置仍会被拒绝。" },
+  };
 
   async function setMode(m) {
     if (m.danger) {
-      const ok = await confirmDialog({ title: "切换到完全放行？", desc: "所有操作（写文件、执行命令、外部调用）都将直接执行，不再请求确认。仅应在隔离的沙箱环境中使用。灾难性命令仍会被拒绝。", confirmText: "仍然切换", danger: true });
+      const c = DANGER_CONFIRM[m.id] || DANGER_CONFIRM.bypass;
+      const ok = await confirmDialog({ title: c.title, desc: c.desc, confirmText: "仍然切换", danger: true });
       if (!ok) return;
     }
     try {

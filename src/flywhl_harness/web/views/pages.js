@@ -159,7 +159,8 @@ export function mountApprovals(root, app) {
   const { inner, actions } = pageShell(root, { title: "审批", iconName: "shieldCheck" });
   inner.innerHTML = `<div class="page-intro"><p>所有会话中等待人工确认的操作。批准、修改参数后批准或拒绝，结果会立即回到对应的运行中；超时未处理的审批会被自动拒绝。</p></div>
     <section class="ap-fatigue" id="ap-stats" aria-label="审批疲劳指标" hidden></section>
-    <div class="approval-inbox" id="ap-list"></div>`;
+    <div class="approval-inbox" id="ap-list"></div>
+    <section class="ap-auto" id="ap-auto" aria-labelledby="ap-auto-h" hidden></section>`;
   actions.append(refreshBtn(() => { load(true); loadStats(); }));
   const list = $("#ap-list", inner);
   const stats = $("#ap-stats", inner);
@@ -202,9 +203,31 @@ export function mountApprovals(root, app) {
       list.append(card);
     }
   }
+  // 全自主模式的裁决：没人当场看，事后在这里查。只列最近的，跟着刷新按钮与轮询一起更新
+  const auto = $("#ap-auto", inner);
+  let autoSig = "";
+  async function loadAuto() {
+    let recs;
+    try { recs = await api.get("/api/approvals?status=&by=policy:autonomous"); } catch { return; }
+    const sig = recs.map((a) => a.id).join(",");
+    if (sig === autoSig) return;
+    autoSig = sig;
+    auto.hidden = !recs.length;
+    if (!recs.length) return;
+    const rows = recs.slice(-50).reverse().map((a) => `<tr>
+        <td class="nowrap" title="${esc(new Date((a.decided_at || a.created_at) * 1000).toLocaleString("zh-CN"))}">${esc(fmt.ago(a.decided_at || a.created_at))}</td>
+        <td>${a.status === "approved" ? `<span class="badge success">放行</span>` : `<span class="badge danger">拒绝</span>`}</td>
+        <td class="mono">${esc(a.summary || a.tool)}</td>
+        <td>${esc(a.decision_reason || "")}</td>
+        <td><a href="${app.link("/s/" + a.session_id)}">${esc(a.session_title || a.session_id)}</a></td></tr>`).join("");
+    auto.innerHTML = `<h2 id="ap-auto-h">全自主裁决 <small class="muted">最近 ${Math.min(recs.length, 50)} 条，共 ${recs.length} 条</small></h2>
+      <p class="muted">全自主模式的会话不停下来问你：系统沙箱兜得住的操作直接放行，兜不住的直接拒绝。每一次都记在这里。</p>
+      <div class="table-card"><div class="table-scroll"><table class="table"><thead><tr><th>时间</th><th>结果</th><th>操作</th><th>依据</th><th>会话</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  }
   load(true);
   loadStats();
-  const stop = poller(load, 3000);
+  loadAuto();
+  const stop = poller(() => { load(); loadAuto(); }, 3000);
   return { dispose: stop };
 }
 

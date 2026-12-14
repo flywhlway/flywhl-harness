@@ -316,7 +316,10 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
             "model_info": {"context_window": h.config.context.context_window or mi.context_window,
                            "max_output": mi.max_output, "input_price": mi.input_price, "output_price": mi.output_price,
                            "currency": mi.currency},
-            "workspace": str(h.workspace_root), "mode": h.config.permissions.mode,
+            "workspace": str(h.workspace_root), "mode": h.config.permissions.mode, "profile": h.config.profile,
+            # 全自主模式能不能用：系统沙箱要实际生效。不能用时控制台把这一项置灰并显示原因
+            "autonomy": {"available": not (why := h.autonomy_problem()), "reason": why,
+                         "warnings": h.autonomy_warnings() if not why else []},
             "tools": [{"name": t.name, "description": t.description, "effect": str(t.effect)} for t in h.tools],
             "budget": h.config.budget.__dict__, "worker_id": h.worker_id,
             **more,
@@ -351,7 +354,9 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
                       # 单价（每百万 token）：都是 0 时界面说明费用按 0 计，时间线上的费用显示“—”而不是“$0”
                       "price": {"input": h.model_info.input_price, "output": h.model_info.output_price,
                                 "currency": h.model_info.currency}},
+            "profile": c.profile,
             "permissions": {"mode": pc.mode, "on_ask": pc.on_ask, "approval_timeout": pc.approval_timeout,
+                            "auto_allow_sandboxed": pc.auto_allow_sandboxed,
                             "rules": list(pc.rules), "baseline": len(MANAGED_BASELINE),
                             "strip_secret_env": pc.strip_secret_env, "require_pinned": pc.require_pinned,
                             "auto_approve": list(pc.auto_approve)},
@@ -389,7 +394,10 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
         if want is not None and want not in WEB_LEVELS:
             raise HTTPException(400, f"capabilities.web 只能是 {'、'.join(WEB_LEVELS)}")
         cap = h.web_capability(want)
-        s = h.create_session(body.title or "新会话", mode=body.mode, capabilities=cap)
+        try:
+            s = h.create_session(body.title or "新会话", mode=body.mode, capabilities=cap)
+        except ValueError as e:   # 全自主模式而沙箱没生效、模式名写错
+            raise HTTPException(400, str(e))
         out = {**s.to_dict(), "meta": {k: v for k, v in s.meta.items() if k not in _BULKY_META}}
         if cap is not None:
             out["capabilities"] = {"web": cap["web"], "requested": cap["requested"], "reason": cap["reason"]}
@@ -695,8 +703,16 @@ def _api_router(dep: Callable[..., Any], *, token: str | None, hosts: set[str],
 
     # ------------------------------------------------------------------ 审批
     @r.get("/approvals")
-    async def approvals(status: str = "pending", h: Harness = Depends(dep)) -> list[dict[str, Any]]:
-        return [_approval_dict(h, a) for a in h.store.list_approvals(status or None)]
+    async def approvals(status: str = "pending", by: str | None = None, h: Harness = Depends(dep)) -> list[dict[str, Any]]:
+        """``by`` 按决定者筛选，如 ``policy:autonomous``（全自主模式的裁决）：只看最近 500 条里的，不现算预览（已经定了的不用再审）。"""
+        if by is None:
+            return [_approval_dict(h, a) for a in h.store.list_approvals(status or None)]
+        out = []
+        for a in h.store.list_approvals(status or None, limit=500):
+            if a.decided_by == by:
+                s = h.store.get_session(a.session_id)
+                out.append({**a.to_dict(), "session_title": s.title if s else None})
+        return out
 
     @r.get("/approvals/stats")
     async def approvals_stats(h: Harness = Depends(dep)) -> dict[str, Any]:

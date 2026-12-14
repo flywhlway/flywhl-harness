@@ -106,6 +106,7 @@ export const MODES = [
   { id: "accept_edits", label: "自动接受编辑", icon: "filePen", desc: "工作区内的文件编辑自动放行；命令与外部操作仍需确认。" },
   { id: "plan", label: "规划", icon: "eye", desc: "只允许只读工具，适合先给出方案、再决定是否执行。" },
   { id: "bypass", label: "完全放行", icon: "zap", danger: true, desc: "所有操作直接执行、不再确认。仅应在隔离沙箱中使用。" },
+  { id: "autonomous", label: "全自主", icon: "bot", danger: true, desc: "不再停下来问：系统沙箱兜得住的操作直接执行，兜不住的（离开沙箱、写沙箱外、托管基线要确认的）直接拒绝，每次都记入审批记录。只在系统沙箱实际生效时可用。" },
 ];
 export const modeOf = (id) => MODES.find((m) => m.id === id) || MODES[0];
 
