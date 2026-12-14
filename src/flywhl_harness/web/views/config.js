@@ -12,7 +12,7 @@ import { onEvents } from "../ide/events.js";
 import { pageShell } from "./pages.js";
 import { manageProjects } from "./projects.js";
 
-const GROUP_ICON = { model: "cpu", prompt: "compose", runtime: "zap", context: "layers", budget: "gauge", loop_guard: "retry",
+const GROUP_ICON = { profile: "sliders", model: "cpu", prompt: "compose", runtime: "zap", context: "layers", budget: "gauge", loop_guard: "retry",
   permissions: "shield", sandbox: "box", web: "globe", extensions: "hook" };
 const ENUM_LABEL = {
   "permissions.on_ask": { wait: "等待人工审批", deny: "自动拒绝", allow: "自动放行（等同 --yes）" },

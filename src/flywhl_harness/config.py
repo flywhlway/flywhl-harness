@@ -97,6 +97,9 @@ class PermissionConfig:
     # 无人值守（on_ask = "deny"）时自动批准的操作，写成 工具(模式)：bash(npm test*)、write(src/**)。其余需要审批的照旧拒绝；
     # 高危命令、托管基线要求确认的、读过不可信内容后的外部操作不在此列，见 PermissionPolicy.auto_approval
     auto_approve: list[str] = field(default_factory=list)
+    # 系统沙箱实际生效时，写级 bash 命令（跑测试、运行脚本、建目录）不再确认；网络完全关闭时外部级命令也不确认。
+    # 高危、实际执行的程序不在命令文本里、写技能目录、会话有污点的照常确认，见 PermissionPolicy._sandboxed_allow
+    auto_allow_sandboxed: bool = False
 
     def __post_init__(self) -> None:
         from .policy.permissions import auto_approve_rule   # 延迟导入，与 _describe 同理
@@ -290,8 +293,43 @@ class HookConfig:
         return self.fail_closed if self.fail_closed is not None else self.event == "pre_tool_use"
 
 
+# 档位：一组默认值。教学档就是各字段声明的默认值；生产力档在它之上改下面这些。档位只改“默认值”这一层，
+# 用户配置、项目配置、环境变量、命令行里显式写出的字段都盖过它。沙箱、网络、密钥剥离、托管基线不随档位变
+PROFILE_NAMES = ("teaching", "productivity")
+PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "teaching": {},
+    "productivity": {
+        "enable_demo_tools": False,      # 演示外部副作用的道具，日常使用只多一个要确认的外部工具
+        "max_stop_blocks": 5,            # 长任务里验收命令第一次跑红是常态
+        "tool_timeout": 300.0,           # 完整测试、构建常超过 2 分钟
+        "budget": {"max_turns": 200, "max_tool_calls": 1000},
+        "permissions": {"mode": "accept_edits", "auto_allow_sandboxed": True, "approval_timeout": 1800.0},
+        "web": {"fetch_scope": "cited"},  # 没出现过的网址直接拒绝并给出路（先搜索），不停下来问
+    },
+}
+
+
+def check_profile(value: Any) -> str:
+    if value not in PROFILE_NAMES:
+        raise ValueError(f"profile 只能是 {'、'.join(PROFILE_NAMES)}，实际是 {value!r}")
+    return value
+
+
+def apply_profile(cfg: "HarnessConfig", name: str) -> "HarnessConfig":
+    """把档位的默认值写进一份还没叠加任何配置层的 HarnessConfig。先于各层调用：各层显式写的字段随后照常覆盖。"""
+    import copy
+
+    _merge(cfg, copy.deepcopy(PROFILE_DEFAULTS[check_profile(name)]))
+    cfg.profile = name
+    return cfg
+
+
 @dataclass
 class HarnessConfig:
+    # ---- 档位 ----
+    # teaching（默认，教学演示的默认值）| productivity（日常使用）。只认用户配置、-c 文件、FLYWHL_PROFILE 与 --profile，
+    # 项目配置写的丢弃。直接构造 HarnessConfig() 是教学档；要别的档位用 HarnessConfig.load(profile=...) 或 apply_profile
+    profile: str = "teaching"
     # ---- 模型 ----
     provider: str = "auto"                 # auto | deepseek | dashscope | kimi | zhipu | minimax | openrouter | openai | ollama | anthropic | mock
     model: str | None = None               # "<供应商>:<模型>"（如 deepseek:deepseek-flash）或只写模型名
@@ -342,6 +380,7 @@ class HarnessConfig:
 
     def __post_init__(self) -> None:
         check_durability(self.durability)
+        check_profile(self.profile)
 
     # ------------------------------------------------------------------ 加载
     @classmethod
@@ -349,6 +388,9 @@ class HarnessConfig:
              project_root: str | Path | None = None, user_data: dict[str, Any] | None = None,
              trace: dict[str, Any] | None = None, **overrides: Any) -> "HarnessConfig":
         """加载顺序（后者覆盖前者）：默认值 → 用户配置 → 项目配置 → 环境变量 → 显式参数。
+
+        - 默认值按档位取（``profile``，见 ``PROFILE_DEFAULTS``）：显式参数 > ``FLYWHL_PROFILE`` > ``path`` 指定的文件 >
+          用户配置 > 教学档。启动目录里找到的项目配置写的档位丢弃并告警；
 
         - 用户配置 ``~/.flywhl/config.toml``（目录见 ``flywhl_home()``）与 ``path`` 显式指定的文件视为可信；
         - 不给 ``path`` 时从启动目录找 ``flywhl.toml`` / ``.flywhl/config.toml``。其中的高危设置只在这份文件的
@@ -365,23 +407,30 @@ class HarnessConfig:
         """
         if path and project_root is not None:
             raise ValueError("path 与 project_root 只能给一个：path 指定的文件按可信加载，project_root 下找到的要过滤")
-        cfg = cls()
         trace = trace if trace is not None else {}
         user_file = (flywhl_home() / "config.toml").resolve()
         if user_data is None and user_file.is_file():
             user_data = tomllib.loads(user_file.read_text(encoding="utf-8"))
-        if user_data:
-            _merge(cfg, user_data, layer=True)
-        trace["user"] = user_data or {}
         explicit = {k: v for k, v in overrides.items() if v is not None}
         base = Path(project_root).expanduser().resolve() if project_root is not None else Path()
         if project_root is not None:
             explicit.setdefault("workspace", str(base))   # 项目的工作区就是项目根：环境变量 FLYWHL_WORKSPACE 也不能把它改走
         project = Path(path) if path else next((p for p in (base / f for f in PROJECT_CONFIG_FILES) if p.is_file()), None)
+        raw: bytes | None = None
+        data: dict[str, Any] | None = None
         if project is not None and project.is_file() and project.resolve() != user_file:
             raw = project.read_bytes()      # 只读一次：哈希与解析的必须是同一份内容
             data = tomllib.loads(raw.decode("utf-8"))
+        # 先定档位，再从这个档位的默认值开始叠加各层。项目配置（不是 -c 指定的）里的档位不算，见 _no_project_profile
+        profile, profile_env = _pick_profile(explicit, user_data, data if path else None)
+        cfg = apply_profile(cls(), profile)
+        trace["profile"] = profile
+        if user_data:
+            _merge(cfg, user_data, layer=True)
+        trace["user"] = user_data or {}
+        if data is not None and raw is not None and project is not None:
             if not path:
+                data = _no_project_profile(data, project.resolve())
                 data = _no_self_trust(_only_turn_off(_keep_sandbox_on(data, project.resolve())), project.resolve())
                 data = _keep_web_tight(data, cfg.web, project.resolve())
                 data = _keep_memory_off(data, cfg.memory, project.resolve())
@@ -416,6 +465,8 @@ class HarnessConfig:
         if os.environ.get("FLYWHL_PERMISSION_MODE"):
             cfg.permissions.mode = os.environ["FLYWHL_PERMISSION_MODE"]
             from_env["permissions.mode"] = "FLYWHL_PERMISSION_MODE"
+        if profile_env:
+            from_env["profile"] = "FLYWHL_PROFILE"
         trace["env"], trace["explicit"] = from_env, dict(explicit)
         if explicit.get("provider", "auto") != "auto" and "model" not in explicit:
             from .llm.profiles import pinned_provider   # 延迟导入：llm 包反过来依赖本模块
@@ -425,6 +476,7 @@ class HarnessConfig:
                 cfg.model = None
                 trace["env"].pop("model", None)
         _merge(cfg, explicit)
+        cfg.profile = profile    # 各层写的 profile 已经在 _pick_profile 里比过先后，这里以选中的为准
         check_web(cfg.web)
         SkillsConfig.__post_init__(cfg.skills)   # _merge 用 setattr 赋值，不经过 __post_init__
         return cfg
@@ -519,6 +571,7 @@ _SAFE_PERMISSIONS: dict[str, tuple[Any, ...]] = {
     "unix_sockets": ([],),   # 放行的套接字可能连着 docker.sock 这类能绕开沙箱的守护进程
     "require_pinned": (True,),
     "auto_approve": ([],),   # 无人值守时多批准哪些操作，由仓库自己说了算就等于没有审批
+    "auto_allow_sandboxed": (False,),   # 沙箱里的命令免确认是放宽，仓库要先被信任
 }
 _TIGHTENING_RULE = re.compile(r"^\s*(deny|ask)\s*:")
 
@@ -658,6 +711,29 @@ def _keep_skills_tight(data: dict[str, Any], path: Path) -> dict[str, Any]:
         warnings.warn(f"{path} 里的 {'、'.join(dropped)} 不生效：项目配置里的 [skills] 只能写 project = false。"
                       f"其余设置只认用户配置 {flywhl_home() / 'config.toml'} 或 -c 指定的文件", UntrustedConfigWarning, stacklevel=3)
     return {**data, "skills": out}
+
+
+def _pick_profile(explicit: dict[str, Any], user: dict[str, Any] | None,
+                  given: dict[str, Any] | None) -> tuple[str, bool]:
+    """(档位, 是否来自环境变量)。先后：显式参数 > FLYWHL_PROFILE > -c 指定的文件 > 用户配置 > 教学档。
+    启动目录里找到的项目配置不在其中，见 ``_no_project_profile``。"""
+    if explicit.get("profile"):
+        return check_profile(explicit["profile"]), False
+    if os.environ.get("FLYWHL_PROFILE"):
+        return check_profile(os.environ["FLYWHL_PROFILE"]), True
+    for layer in (given, user):
+        if layer and layer.get("profile") is not None:
+            return check_profile(layer["profile"]), False
+    return "teaching", False
+
+
+def _no_project_profile(data: dict[str, Any], path: Path) -> dict[str, Any]:
+    """项目配置里的档位一律不生效，信任过也一样：生产力档放宽审批，选哪一档是使用者的事，不是仓库的。"""
+    if "profile" not in data:
+        return data
+    warnings.warn(f"{path} 里的 profile = {data['profile']!r} 不生效：档位只认用户配置 {flywhl_home() / 'config.toml'}、"
+                  "-c 指定的文件、环境变量 FLYWHL_PROFILE 和 --profile", UntrustedConfigWarning, stacklevel=3)
+    return {k: v for k, v in data.items() if k != "profile"}
 
 
 def _no_self_trust(data: dict[str, Any], path: Path) -> dict[str, Any]:

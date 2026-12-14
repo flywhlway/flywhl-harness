@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
-from .config import (HarnessConfig, TrustRequest, flywhl_home, is_workspace_trusted, load_dotenv, read_dotenv,
-                     record_workspace_trust, trust_root)
+from .config import (PROFILE_NAMES, HarnessConfig, TrustRequest, flywhl_home, is_workspace_trusted, load_dotenv,
+                     read_dotenv, record_workspace_trust, trust_root)
 from .events import E, Event
 from .llm.profiles import PROFILES
 from .policy.approvals import ApprovalDecision
@@ -669,6 +669,8 @@ def main(argv: list[str] | None = None) -> None:
     common.add_argument("-c", "--config", help="配置文件，视为可信（默认 ./flywhl.toml，其中的高危设置需要信任）")
     common.add_argument("--trust", action="store_true",
                         help="信任这个工作区和当前目录 flywhl.toml 的这一版内容（含 hook、MCP、放宽审批等设置）并记录下来")
+    common.add_argument("--profile", choices=list(PROFILE_NAMES),
+                        help="档位：teaching（默认，教学演示的默认值）| productivity（日常使用：自动接受编辑、沙箱里的命令免确认、预算放宽）")
     common.add_argument("--provider", choices=["auto", *PROFILES])
     common.add_argument("--model", help="模型，写成 <供应商>:<模型>（如 deepseek:deepseek-flash）或只写模型名")
     common.add_argument("--env-file", help="启动前加载的 .env 文件（默认当前目录的 .env）")

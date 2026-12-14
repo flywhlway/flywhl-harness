@@ -44,7 +44,7 @@ from ..llm.base import Provider
 from ..llm.native import native_for
 from ..policy.approvals import ApprovalBroker, ApprovalDecision, Resolver
 from ..policy.hooks import CommandHook, Hook, HookBus, HookEvent, HookInput
-from ..policy.permissions import Decision, PermissionPolicy, Rule, outside_rule
+from ..policy.permissions import Boundary, Decision, PermissionPolicy, Rule, outside_rule
 from ..policy.supply_chain import unpinned_in
 from ..prompts import SUBAGENT_PROMPT, build_project_context, build_system_prompt
 from ..tools import default_tools
@@ -758,7 +758,9 @@ class Harness:
         cfg = self.config
         ws = self.workspace(s)
         policy = PermissionPolicy(s.meta.get("mode", cfg.permissions.mode), cfg.permissions.rules, workspace=ws,
-                                  auto_approve=cfg.permissions.auto_approve, approve_outside=self.approve_outside)
+                                  auto_approve=cfg.permissions.auto_approve, approve_outside=self.approve_outside,
+                                  auto_allow_sandboxed=cfg.permissions.auto_allow_sandboxed,
+                                  boundary=Boundary.of(self.confinement))
         grants = [Rule.parse(g, "session") for g in s.meta.get("grants", [])]
         ctxm = ContextManager(cfg.context, self.model_info)
         if tools is None:

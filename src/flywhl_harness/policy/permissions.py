@@ -199,12 +199,34 @@ def auto_approve_rule(text: str) -> Rule:
         raise ValueError(f"无法解析自动批准规则：{text!r}（格式：工具(模式)，如 bash(npm test*)、write(src/**)）") from None
 
 
+@dataclass(frozen=True)
+class Boundary:
+    """系统沙箱实际生效的状态（不是配置里写的）：权限层据此判断哪些调用沙箱兜得住。"""
+
+    active: bool = False            # bash 等子进程实际跑在沙箱里
+    closed_network: bool = False    # 沙箱里完全连不出去：网络 deny，或白名单为空，且没放行 Unix 套接字
+    level: str = "off"
+    problem: str = ""               # 配置要沙箱却用不了时的原因
+
+    @classmethod
+    def of(cls, box: Any) -> "Boundary":
+        """从 ``tools.confine.Confinement`` 算出来。"""
+        if box is None:
+            return cls()
+        active = box.level != "off" and not box.problem
+        closed = active and not box.sockets and (box.network == "deny" or (box.network == "allowlist" and not box.rules))
+        return cls(active, closed, box.level, box.problem)
+
+
 class PermissionPolicy:
     def __init__(self, mode: str | Mode = Mode.DEFAULT, rules: Iterable[str | Rule] = (), *, workspace: Any = None,
-                 baseline: bool = True, auto_approve: Iterable[str | Rule] = (), approve_outside: Iterable[Rule] = ()):
+                 baseline: bool = True, auto_approve: Iterable[str | Rule] = (), approve_outside: Iterable[Rule] = (),
+                 auto_allow_sandboxed: bool = False, boundary: Boundary | None = None):
         self.mode = Mode(mode)
         self.workspace = workspace
         self.baseline = baseline
+        self.auto_allow_sandboxed = auto_allow_sandboxed
+        self.boundary = boundary or Boundary()
         parsed = [r if isinstance(r, Rule) else Rule.parse(r) for r in rules]
         # FLYWHL_HOME 在别处时，令牌与密钥文件不在 */.flywhl/ 下：按实际目录补上同样的拒绝
         # flywhl 自己的令牌、密钥文件，长期记忆目录与用户指令文件（只能经 memory 工具或控制台读写，见 sensitive.py）
@@ -275,7 +297,7 @@ class PermissionPolicy:
 
         # 2) 模式默认姿态
         if decision is None:
-            decision, reason = self._mode_default(tool, args, effect, session)
+            decision, reason = self._mode_default(tool, args, effect, session, analysis)
         elif self.mode == Mode.PLAN and effect != Effect.READ and decision != Decision.DENY:
             # plan 模式是只读的硬上限：allow 规则、会话授权放行不了副作用，托管基线的 ask 也不能变成“批准后执行”——
             # 模型常写 find . -not -path './.flywhl/*' -exec ...，命中 ask:bash(*.flywhl*) 后经自动审批就在规划阶段跑了写操作
@@ -397,7 +419,7 @@ class PermissionPolicy:
         return (r, "") if r else (None, "没有匹配的 --approve-outside 模式")
 
     def _mode_default(self, tool: Tool, args: dict[str, Any], effect: Effect,
-                      session: str | None = None) -> tuple[Decision, str]:
+                      session: str | None = None, analysis: Any = None) -> tuple[Decision, str]:
         if self.mode == Mode.BYPASS:
             return Decision.ALLOW, "bypass 模式：全部放行"
         if self.mode == Mode.PLAN:
@@ -413,7 +435,25 @@ class PermissionPolicy:
             return Decision.ALLOW, "accept_edits 模式：自动接受工作区内的文件编辑"
         if (auto := getattr(tool, "auto_allow", None)) is not None and (why := auto(args, session)):
             return Decision.ALLOW, why   # 工具自己声明的低风险写入（项目范围的记忆）；污点、人工门照样在后面升级
+        if (why := self._sandboxed_allow(tool, args, analysis)) is not None:
+            return Decision.ALLOW, why   # 高危、不透明、写技能目录、污点、人工门照样在后面升级
         return Decision.ASK, {Effect.WRITE: "写操作需要确认", Effect.EXTERNAL: "外部副作用操作需要确认"}[effect]
+
+    def _sandboxed_allow(self, tool: Tool, args: dict[str, Any], analysis: Any) -> str | None:
+        """``auto_allow_sandboxed``：系统沙箱实际生效时，bash 命令里沙箱兜得住的那些不再确认，返回放行理由。
+
+        - 写级命令（跑测试、运行脚本、建目录）：沙箱里只能写工作区与临时目录，写前有快照；
+        - 外部级命令只在沙箱完全连不出去时放行（``Boundary.closed_network``）：白名单里有主机时 ``git push`` 真的会推出去；
+        - 高危命令不放行：有人在场时值得看一眼。申请沙箱外执行的走人工门，不归这里。"""
+        if not self.auto_allow_sandboxed or tool.name != "bash" or analysis is None or not self.boundary.active:
+            return None
+        if args.get("outside_sandbox"):
+            return None
+        if analysis.level == "write":
+            return f"沙箱里的写级命令自动放行（系统沙箱 {self.boundary.level}，只能写工作区与临时目录）"
+        if analysis.level == "external" and self.boundary.closed_network:
+            return f"沙箱里的命令自动放行（系统沙箱 {self.boundary.level}，网络完全关闭）"
+        return None
 
 
 def grant_for(tool: Tool, args: dict[str, Any]) -> Rule:
