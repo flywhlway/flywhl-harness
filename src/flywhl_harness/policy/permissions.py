@@ -419,11 +419,13 @@ class PermissionPolicy:
         5. 文件工具读写工作区之外：文件工具在进程里运行，不在沙箱里，读也一样（读到的内容会进上下文、发给模型）；
         6. 命令分析为高危（risk = critical，如丢弃未提交的修改、强制推送、下载后直接执行）：沙箱里也可能造成难以恢复的损失；
         7. 工具声明自己不在沙箱里（``Tool.unconfined``，如 ``sandbox = "off"`` 的 MCP 服务器）；
-        8. 会话读过不可信内容之后：外部操作；沙箱网络没有完全关闭时执行代码的命令；改会被工具自动执行的文件
-           （``.envrc``、编辑器任务、CI、提交钩子……）。提示注入要把数据送出去、或者留下以后在沙箱外运行的东西，走的就是这几条路。
+        8. 会话读过不可信内容之后：外部操作；沙箱网络没有完全关闭时执行代码的命令；实际执行的程序不在命令文本里的命令；
+           改会被工具自动执行的文件（``.envrc``、编辑器任务、CI、提交钩子……）。提示注入要把数据送出去、或者留下以后在
+           沙箱外运行的东西，走的就是这几条路。
 
-        其余的放行：写入受沙箱与快照约束，外部级 bash 受沙箱网络白名单约束。命令替换这类“不透明”的命令也放行：
-        系统沙箱包住的是整个进程树，不透明只影响按文本匹配的规则。"""
+        其余的放行：写入受沙箱与快照约束，外部级 bash 受沙箱网络白名单约束。没有污点时，命令替换这类“不透明”的命令
+        也放行：系统沙箱包住的是整个进程树，``.flywhl/``、``.git/config`` 这些位置在内核层只读；技能目录与自动执行文件
+        只有文本检查，但没有污点就没有注入来源。有污点时，按文本认的检查看不见脚本里写的文件，见文档的残余风险。"""
         if perm.human_only:
             rule, why = self.outside_approval(tool, args, perm, tainted=tainted)
             if rule is not None:
@@ -444,6 +446,10 @@ class PermissionPolicy:
             return False, "命令分析为高危，沙箱里也可能造成难以恢复的损失，要人确认", None
         if perm.effect != Effect.READ and (why := tool.unconfined(args)):
             return False, why, None
+        if tainted and tool.name == "bash" and analyze(tool.permission_target(args), self._root()).opaque:
+            # 技能目录、自动执行文件只有按文本的检查，命令替换拼出来的路径看不见。命令分析眼下把它们定为外部级，
+            # 下一条也会拒绝；单列出来是为了理由说得准，也不依赖分级
+            return False, "会话读取过不可信内容，实际执行的程序不在命令文本里的命令要人确认（防止提示注入借它绕过按文本的检查）", None
         if tainted and perm.effect == Effect.EXTERNAL:
             return False, "会话读取过不可信内容，外部操作要人确认（防止提示注入把数据带出去）", None
         if tainted and tool.name == "bash" and perm.effect != Effect.READ and not self.boundary.closed_network:

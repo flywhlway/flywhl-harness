@@ -138,6 +138,10 @@ def test_verdict_hook_taint_and_unconfined(tmp_path):
         assert "自动执行" in _verdict(policy, t[tool], args, tainted=True)[1], args
         assert _verdict(policy, t[tool], args)[0] == "allow", args          # 没有污点：照常放行
     assert _verdict(policy, t["write"], {"path": "src/a.py", "content": "x"}, tainted=True)[0] == "allow"   # 普通源码：残余风险，见文档
+    # 8 污点 + 不透明：命令替换拼出来的路径，按文本的检查看不见；没有污点时照常放行（沙箱包住整个进程树）
+    hidden = {"command": "touch $(cat name.txt)"}
+    assert "不在命令文本里" in _verdict(policy, t["bash"], hidden, tainted=True)[1]
+    assert _verdict(policy, t["bash"], hidden)[0] == "allow"
 
     from flywhl_harness.tools.mcp import MCPTool
 
