@@ -366,8 +366,24 @@ def test_autonomous_warnings(ws, linux_box):
     assert h.autonomy_problem() == "" and h.autonomy_warnings() == ["写前快照已关闭（snapshots = false）：工作区里被改坏、删掉的文件没法从快照恢复",
                                                                       "on_ask = allow 在全自主模式下不起作用：要问人的操作按沙箱能否兜住放行或拒绝"]
     h.confinement = Confinement("linux", "allow", sockets=[("/run/docker.sock", "/run/docker.sock")])
+    h.config.mcp_servers = {"loose": {"command": "x", "sandbox": "off"}, "boxed": {"command": "y"}}
     text = "；".join(h.autonomy_warnings())
-    assert "没有限制" in text and "docker.sock" in text
+    assert "没有限制" in text and "docker.sock" in text and "MCP 服务器 loose 不在沙箱里" in text and "boxed" not in text
+    assert Boundary.of(None) == Boundary()
+
+
+def test_untrusted_workspace_is_not_asked_about_in_autonomy(ws, linux_box, capsys, monkeypatch):
+    """全自主不停下来问“信任这个工作区吗”：照不信任处理，横幅里说明后果和 --trust。"""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda: pytest.fail("全自主模式不该问人"))
+    cfg = HarnessConfig.load(workspace=str(ws))
+    cfg.permissions.mode = "autonomous"
+    cli.confirm_workspace(Namespace(trust=False, json=False), cfg)
+    h = make_harness(ws, ["好"], trust_workspace=False)
+    h.config.permissions.mode = "autonomous"
+    h.confinement = linux_box
+    cli._print_autonomy(h)
+    assert "工作区没有信任过" in capsys.readouterr().err
 
 
 # ====================================================================== 控制台入口
@@ -412,3 +428,22 @@ def test_page_pollers_get_a_promise():
            for m in re.finditer(r"poller\(\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{[^}]*\}", p.read_text(encoding="utf-8"))
            if "return" not in m.group(0)]
     assert bad == []
+
+
+def test_chat_mode_command(tmp_path, monkeypatch, capsys):
+    """终端里 /mode autonomous：沙箱没生效时拒绝并说明，会话模式不变；切到别的模式照常。不发任务，不执行命令。"""
+    monkeypatch.chdir(tmp_path)
+    lines = iter(["/help", "/mode autonomous", "/mode accept_edits"])
+
+    def fake_input(prompt=""):
+        try:
+            return next(lines)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["chat", "--provider", "mock", "--trust", "-w", str(tmp_path)])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "autonomous" in out and "不能切换到全自主模式" in out and "权限模式：accept_edits" in out
