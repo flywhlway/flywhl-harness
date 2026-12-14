@@ -97,7 +97,7 @@ class PermissionConfig:
     # 无人值守（on_ask = "deny"）时自动批准的操作，写成 工具(模式)：bash(npm test*)、write(src/**)。其余需要审批的照旧拒绝；
     # 高危命令、托管基线要求确认的、读过不可信内容后的外部操作不在此列，见 PermissionPolicy.auto_approval
     auto_approve: list[str] = field(default_factory=list)
-    # 系统沙箱实际生效时，写级 bash 命令（跑测试、运行脚本、建目录）不再确认；网络完全关闭时外部级命令也不确认。
+    # 系统沙箱实际生效、沙箱网络完全关闭（deny，或白名单为空且没放行 Unix 套接字）时，写级与外部级 bash 命令不再确认。
     # 高危、实际执行的程序不在命令文本里、写技能目录、会话有污点的照常确认，见 PermissionPolicy._sandboxed_allow
     auto_allow_sandboxed: bool = False
 

@@ -171,10 +171,12 @@ CLOSED = Boundary(active=True, closed_network=True, level="linux")
 
 
 @pytest.mark.parametrize("cmd,boundary,want", [
-    ("pytest -q", ACTIVE, Decision.ALLOW),                 # 写级：沙箱兜得住
-    ("python3 calc.py", ACTIVE, Decision.ALLOW),
-    ("mkdir -p build && touch build/x", ACTIVE, Decision.ALLOW),
-    ("pip install requests", ACTIVE, Decision.ASK),        # 外部级：白名单里有主机时可能真的出去
+    ("pytest -q", CLOSED, Decision.ALLOW),                 # 写级：沙箱兜得住
+    ("python3 calc.py", CLOSED, Decision.ALLOW),
+    ("mkdir -p build && touch build/x", CLOSED, Decision.ALLOW),
+    ("python3 calc.py", ACTIVE, Decision.ASK),             # 白名单里有主机：脚本能连出去，分级挡不住，照问
+    ("pytest -q", ACTIVE, Decision.ASK),
+    ("pip install requests", ACTIVE, Decision.ASK),
     ("pip install requests", CLOSED, Decision.ALLOW),      # 网络完全关闭：出不去
     ("python3 -c 'print(1)'", CLOSED, Decision.ALLOW),
     ("git push --force origin main", CLOSED, Decision.ASK),   # 高危照问

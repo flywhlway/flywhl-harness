@@ -204,7 +204,7 @@ class Boundary:
     """系统沙箱实际生效的状态（不是配置里写的）：权限层据此判断哪些调用沙箱兜得住。"""
 
     active: bool = False            # bash 等子进程实际跑在沙箱里
-    closed_network: bool = False    # 沙箱里完全连不出去：网络 deny，或白名单为空，且没放行 Unix 套接字
+    closed_network: bool = False    # 沙箱生效且完全连不出去：网络 deny，或白名单为空，且没放行 Unix 套接字
     level: str = "off"
     problem: str = ""               # 配置要沙箱却用不了时的原因
 
@@ -440,19 +440,19 @@ class PermissionPolicy:
         return Decision.ASK, {Effect.WRITE: "写操作需要确认", Effect.EXTERNAL: "外部副作用操作需要确认"}[effect]
 
     def _sandboxed_allow(self, tool: Tool, args: dict[str, Any], analysis: Any) -> str | None:
-        """``auto_allow_sandboxed``：系统沙箱实际生效时，bash 命令里沙箱兜得住的那些不再确认，返回放行理由。
+        """``auto_allow_sandboxed``：系统沙箱实际生效、而且沙箱里完全连不出去时（``Boundary.closed_network``），
+        写级与外部级 bash 命令不再确认，返回放行理由。
 
-        - 写级命令（跑测试、运行脚本、建目录）：沙箱里只能写工作区与临时目录，写前有快照；
-        - 外部级命令只在沙箱完全连不出去时放行（``Boundary.closed_network``）：白名单里有主机时 ``git push`` 真的会推出去；
+        - 只看网络关没关，不看命令分级：``python3 x.py`` 判为写级，脚本里照样能连白名单里的主机，分级挡不住；
+          白名单里有主机时，跑测试也照常确认（可以另写 allow 规则）；
+        - 沙箱里只能写工作区与临时目录，写前有快照，所以写操作兜得住；
         - 高危命令不放行：有人在场时值得看一眼。申请沙箱外执行的走人工门，不归这里。"""
-        if not self.auto_allow_sandboxed or tool.name != "bash" or analysis is None or not self.boundary.active:
+        if not self.auto_allow_sandboxed or tool.name != "bash" or analysis is None:
             return None
-        if args.get("outside_sandbox"):
+        if not (self.boundary.active and self.boundary.closed_network) or args.get("outside_sandbox"):
             return None
-        if analysis.level == "write":
-            return f"沙箱里的写级命令自动放行（系统沙箱 {self.boundary.level}，只能写工作区与临时目录）"
-        if analysis.level == "external" and self.boundary.closed_network:
-            return f"沙箱里的命令自动放行（系统沙箱 {self.boundary.level}，网络完全关闭）"
+        if analysis.level in ("write", "external"):
+            return f"沙箱里的命令自动放行（系统沙箱 {self.boundary.level}，只能写工作区与临时目录，网络完全关闭）"
         return None
 
 

@@ -86,7 +86,7 @@ _RO_PATH = "改了会换会话库和工作区的位置：用启动参数 -w 或�
 FIELDS: tuple[dict[str, Any], ...] = (
     # ---- 档位 ----
     _f("profile", "profile", "档位",
-       "teaching：教学演示的默认值（默认）；productivity：日常使用——自动接受工作区内的编辑，系统沙箱生效时沙箱里的命令免确认，"
+       "teaching：教学演示的默认值（默认）；productivity：日常使用——自动接受工作区内的编辑，系统沙箱生效且网络关闭时沙箱里的命令免确认，"
        "预算放宽到 200 轮、1000 次工具调用，去掉演示工具。只改默认值：下面显式写了的项不受影响", kind="enum"),
     # ---- 模型 ----
     _f("provider", "model", "供应商", "auto：按 DeepSeek、Anthropic、OpenAI……的顺序找第一个有密钥的供应商，都没有就用内置演示模型",
@@ -182,8 +182,8 @@ FIELDS: tuple[dict[str, Any], ...] = (
        "wait：等人审；allow：全部放行；deny：拒绝（自动批准规则命中的照常放行）", kind="enum"),
     _f("permissions.approval_timeout", "permissions", "审批超时（秒）", "超时按拒绝处理", **_POS),
     _f("permissions.auto_allow_sandboxed", "permissions", "沙箱里的命令免确认",
-       "系统沙箱实际生效时，写级 bash 命令（跑测试、运行脚本）不再确认；网络完全关闭时外部级命令也不确认。"
-       "高危命令、读过不可信内容之后的操作照常确认"),
+       "系统沙箱实际生效、沙箱网络完全关闭（出站白名单为空）时，bash 命令（跑测试、运行脚本、装依赖）不再确认。"
+       "白名单里有主机时照常确认；高危命令、读过不可信内容之后的操作照常确认"),
     _f("permissions.auto_approve", "permissions", "自动批准规则",
        "无人审批（deny）时仍自动批准的操作，写成 工具(模式)：bash(npm test*)、write(src/**)"),
     _f("permissions.strip_secret_env", "sandbox", "子进程剥离密钥变量", "bash、hook、MCP 拿不到 *KEY*、*TOKEN*、*SECRET* 这类环境变量"),
